@@ -37,10 +37,14 @@ explain the next useful action and fit inside a small pane. Search narrows
 variables without concealing controller health. Graphical editors share the
 same typography, selection and command conventions as the text editor.
 
-Lime indicates selection or agent activity. Runtime health uses separate green,
-amber and red signals. A selected tab is not a healthy controller. Running,
+Use neutral gray for navigation selection and reserve lime for agent activity
+and highlighted actions. Runtime health uses green, amber and red signals. Running,
 paused, stepping, disconnected, stale and faulted states must remain distinct.
-Show device failures and watchdog output locks explicitly.
+Show device failures and watchdog output locks explicitly. Monitor and Edge
+Debug show the cumulative scan-overrun count and its increase across up to
+60 seconds of observed running time. A failed poll, paused loop, changed run,
+counter reset or gap over five seconds starts a new observation window. An
+older runtime may omit the counter.
 
 Pause, resume, step, force and alarm acknowledgment show pending feedback until
 the server responds. A failed request keeps the last confirmed state and shows
@@ -56,6 +60,11 @@ Keep Fit, 100% and zoom controls outside the scrolling document. Fit considers
 both available dimensions so the entire authored screen is visible. At 100%,
 the document retains its authored size and the viewport scrolls. Trends,
 legends and axes stay inside their assigned node.
+
+In Operate, **Controls** places the same inputs, actions, readouts, trends and
+alarms in a wrapping grid. Touch targets are at least 44 CSS px. Fit returns to
+the process drawing. Switching views or resizing preserves drafts and trend
+scale. Tap a trend to inspect a point or focus it and use the arrow keys.
 
 Operate enables live actions and locks layout. Arrange enables layout editing
 and disables operator actions. Changing mode or screen clears outstanding
@@ -82,14 +91,8 @@ running-controller protection.
 
 ## Sources
 
-The implementation uses the Product surface of
-[Tier0 Design System, commit 52e01e9](https://github.com/FREEZONEX/Tier0-Design-System/tree/52e01e94c18188668f47dfe7664f27cfde1690f6):
-`SKILL.md`, `DESIGN.md`, `surfaces/tier0-product/README.md` and
-`sources/spec.product-ui.md`.
-
-Concrete theme values were checked against
-[Tier0 Frontend, commit 9073779](https://github.com/FREEZONEX/Tier0-Frontend/tree/9073779711ee2201ae3207489a45ef96055dee9b),
-especially `packages/theme/src/themes.scss`, `variables.scss`, `tailwind.css`
-and `token.ts`. IA2 maps those roles onto its existing components and reserves
-separate colors for controller health. Repository API and safety contracts take
-precedence over visual examples.
+IA2 follows the product colors, interaction sizes and navigation guidance in
+[Tier0 Design System at 286d630](https://github.com/FREEZONEX/Tier0-Design-System/tree/286d6307ab23b38c325d293ce50d3b35ad4c514b).
+The source roles live in `01-tokens/` and `02-components/guidelines/`.
+IA2 keeps its bundled Plex typography and Carbon icons, with explicit
+colors and text for controller, alarm and communication states.

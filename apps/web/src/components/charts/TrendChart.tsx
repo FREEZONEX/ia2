@@ -47,7 +47,6 @@ const Y_INSET = 2
 export function TrendChart({ series, height = 130, fit = false, windowS }: Props) {
   const [shared, setShared] = useState(false)
   const [hoverFrac, setHoverFrac] = useState<number | null>(null)
-  const plotRef = useRef<HTMLDivElement | null>(null)
   const containerRef = useRef<HTMLDivElement | null>(null)
   const legendRef = useRef<HTMLDivElement | null>(null)
   const [fittedHeight, setFittedHeight] = useState(height)
@@ -148,10 +147,19 @@ export function TrendChart({ series, height = 130, fit = false, windowS }: Props
     return best
   }
 
+  const readings = series.map(s => {
+    const index = hoverFrac === null ? s.points.length - 1 : nearestIndex(s, hoverFrac)
+    return s.points[index]?.v
+  })
   const hoverTimeLabel =
     hoverFrac != null && timed && tStart != null
       ? relTime(tStart + hoverFrac * tRange - tEnd)
       : null
+
+  function inspect(event: React.PointerEvent<HTMLDivElement>) {
+    const rect = event.currentTarget.getBoundingClientRect()
+    if (rect.width > 0) setHoverFrac(clamp((event.clientX - rect.left) / rect.width, 0, 1))
+  }
 
   // ---- render -------------------------------------------------------
   const yTicks = labeledRange ? axisTicks(labeledRange) : []
@@ -161,11 +169,10 @@ export function TrendChart({ series, height = 130, fit = false, windowS }: Props
       {/* Legend + hover readout + scale toggle */}
       <div ref={legendRef} className="flex flex-wrap items-center gap-x-4 gap-y-1 px-1 pb-2 text-xs">
         {series.map((s, i) => {
-          const idx = hoverFrac != null ? nearestIndex(s, hoverFrac) : s.points.length - 1
-          const val = idx >= 0 ? s.points[idx]?.v : undefined
+          const val = readings[i]
           const [mn, mx] = ranges[i]
           return (
-            <div key={s.name} className="flex items-center gap-1.5">
+            <div key={s.name} className="flex min-w-0 flex-wrap items-center gap-1.5 [overflow-wrap:anywhere]">
               <span
                 className="inline-block size-2 rounded-full"
                 style={{ background: s.color }}
@@ -226,16 +233,29 @@ export function TrendChart({ series, height = 130, fit = false, windowS }: Props
         </div>
 
         <div
-          ref={plotRef}
-          className="relative min-w-0 flex-1"
-          onMouseMove={(e) => {
-            const el = plotRef.current
-            if (!el) return
-            const r = el.getBoundingClientRect()
-            if (r.width === 0) return
-            setHoverFrac(clamp((e.clientX - r.left) / r.width, 0, 1))
+          role="slider"
+          tabIndex={0}
+          aria-label="Inspect trend"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.round((hoverFrac ?? 1) * 100)}
+          aria-valuetext={[hoverTimeLabel ?? (hoverFrac === null ? "Latest sample" : undefined),
+            ...series.map((s, i) => `${s.name} ${readings[i] == null ? "unavailable" : fmtVal(readings[i])}`),
+          ].filter(Boolean).join(", ")}
+          className="relative min-w-0 flex-1 touch-pan-y focus-visible:outline-2 focus-visible:outline-ring"
+          onPointerMove={event => {
+            if (event.pointerType === "mouse") inspect(event)
           }}
-          onMouseLeave={() => setHoverFrac(null)}
+          onPointerUp={inspect}
+          onPointerLeave={event => { if (event.pointerType === "mouse") setHoverFrac(null) }}
+          onKeyDown={event => {
+            const position = hoverFrac ?? 1
+            const next = { ArrowLeft: position - 0.01, ArrowRight: position + 0.01,
+              ArrowDown: position - 0.01, ArrowUp: position + 0.01, Home: 0, End: 1 }[event.key]
+            if (next === undefined) return
+            event.preventDefault()
+            setHoverFrac(clamp(next, 0, 1))
+          }}
         >
           <svg
             viewBox={`0 0 ${W} ${plotH}`}

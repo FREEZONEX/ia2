@@ -224,7 +224,11 @@ ops); to change a screen, edit it in the project and redeploy.
 
 Use **Fit** to inspect the entire authored screen, then **100%** to check text and
 controls at their authored size. Both axes must fit without a stray scrollbar;
-100% may scroll. **Operate** permits configured writes, while **Arrange** only
+100% may scroll. In a narrow operator pane choose **Controls** for touch-sized
+actions, inputs and a vertically scrolling layout. Switch back to **Fit** for
+equipment and pipe geometry. A draft input or trend scale survives a resize or
+view switch. On a trend, tap a point or focus the plot and use the arrow keys.
+**Operate** permits configured writes, while **Arrange** only
 edits layout. Switching modes clears pending write confirmations. An unsuccessful
 write, layout save or alarm acknowledgment stays visibly failed.
 

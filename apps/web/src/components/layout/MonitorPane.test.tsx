@@ -11,7 +11,9 @@ const mocks = vi.hoisted(() => ({
   forceVariable: vi.fn(), unforceVariable: vi.fn(), writeVariable: vi.fn(), ackRuntimeAlarm: vi.fn(),
 }))
 vi.mock("@/state/runtime", () => ({ useRuntime: mocks.runtime }))
-vi.mock("@/state/live-feed", () => ({ useLastSnapshot: mocks.snapshot }))
+vi.mock("@/state/live-feed", async importOriginal => ({
+  ...await importOriginal<typeof import("@/state/live-feed")>(), useLastSnapshot: mocks.snapshot,
+}))
 vi.mock("@/lib/api", () => mocks)
 
 const level = { name: "level", type_name: "REAL", value: "2.5", bits: 1075838976 }

@@ -12,7 +12,7 @@ function applyTheme(theme: Theme) {
   document.documentElement.classList.toggle("dark", theme === "dark")
   document.documentElement.style.colorScheme = theme
   for (const [name, content] of [
-    ["theme-color", theme === "dark" ? "#151a19" : "#ffffff"],
+    ["theme-color", theme === "dark" ? "#050b14" : "#ffffff"],
     ["color-scheme", theme],
   ]) {
     let meta = document.head.querySelector<HTMLMetaElement>(`meta[name="${name}"]`)

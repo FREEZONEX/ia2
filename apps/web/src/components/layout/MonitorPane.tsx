@@ -46,7 +46,8 @@ import {
   type VarCategory,
 } from "@/lib/var-history"
 import { useRuntime, type RunningInfo } from "@/state/runtime"
-import { useLastSnapshot } from "@/state/live-feed"
+import { ScanOverruns, useScanOverruns } from "./ScanOverruns"
+import { liveFeedStore, useLastSnapshot } from "@/state/live-feed"
 import type { AlarmState } from "@/types/generated/AlarmState"
 import type { VarValue } from "@/types/generated/VarValue"
 
@@ -76,11 +77,18 @@ export function MonitorPane({ collapsed, onToggleCollapse }: { collapsed: boolea
   const commandRef = useRef(false)
   const revisionRef = useRef(0)
 
+  const { observation, observe } = useScanOverruns()
+  const issuedPoll = useRef(0)
+  const appliedPoll = useRef(0)
   const refreshStatus = useCallback(async () => {
     const revision = revisionRef.current
+    const poll = ++issuedPoll.current
+    const generation = liveFeedStore.getGeneration()
     try {
       const data = await fetchRuntimeStatus()
-      if (revision !== revisionRef.current) return
+      if (revision !== revisionRef.current || poll <= appliedPoll.current) return
+      appliedPoll.current = poll
+      if (generation === liveFeedStore.getGeneration()) observe(data.running ? data : null, `${data.project}/${generation}`)
       const retain = data.retain
       setRetainAttention(!!retain?.attention)
       setRetainNotice(retain && retain.recovery.kind !== "disabled" ? `RETAIN ${retain.recovery.kind}: ${retain.attention ?? retain.recovery.reason} · durable scan ${retain.persistence.last_durable?.scan_count ?? "not yet"} · pending ${retain.persistence.pending_age_ms ?? 0} ms${retain.persistence.writing ? " · saving" : ""}${retain.persistence.queued ? " · queued" : ""} · final ${retain.persistence.final_save}` : null)
@@ -93,12 +101,17 @@ export function MonitorPane({ collapsed, onToggleCollapse }: { collapsed: boolea
         || (failedDevices.length ? `Device connection lost: ${failedDevices.join(", ")}` : null))
       setStatusError(null)
     } catch (error) {
-      if (revision === revisionRef.current) setStatusError(`Runtime status unavailable: ${String(error)}`)
+      if (revision === revisionRef.current && poll > appliedPoll.current) {
+        appliedPoll.current = poll
+        observe(null)
+        setStatusError(`Runtime status unavailable: ${String(error)}`)
+      }
       throw error
     }
-  }, [])
+  }, [observe])
 
   useEffect(() => {
+    observe(null)
     if (attached) {
       setRetainNotice(null)
       setMode(null)
@@ -111,7 +124,7 @@ export function MonitorPane({ collapsed, onToggleCollapse }: { collapsed: boolea
     tick()
     const timer = setInterval(tick, 1000)
     return () => { clearInterval(timer); revisionRef.current++ }
-  }, [isRunning, attached, refreshStatus])
+  }, [isRunning, attached, refreshStatus, observe])
 
   // A click is pending until the request succeeds and status is read back.
   // A failed command never changes the displayed scan mode or force state.
@@ -290,6 +303,7 @@ export function MonitorPane({ collapsed, onToggleCollapse }: { collapsed: boolea
             <input aria-label="Search variables" placeholder="Search variables" value={query} onChange={event => setQuery(event.target.value)} className="min-w-0 flex-1 bg-transparent text-[13px] outline-none" />
             <span className="text-xs text-muted-foreground">{visibleVars.length}</span>
           </label>}
+          {isRunning && !attached && <ScanOverruns observation={observation} />}
           {isRunning && !attached && <DebugToolbar mode={mode} pending={pendingCommand} disabled={!!pendingCommand || !!statusError || !mode}
             onPause={() => void command("Pause", pauseRuntime)} onResume={() => void command("Resume", resumeRuntime)} onStep={() => void command("Step", () => stepRuntime(1))} />}
           {attached && <span className="text-xs text-muted-foreground">Remote values · read only</span>}

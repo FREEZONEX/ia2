@@ -81,3 +81,12 @@ Set `IA2_TEST_SERVER_LOG_DIR` to keep the startup fault fixtures' original
 IA2_TEST_SERVER_LOG_DIR="$PWD/target/startup-fault-evidence" \
   cargo test --locked -p ia2-cli --test sim_e2e test_server_fixtures:: -- --nocapture
 ```
+
+### Operator panel in WebKit
+
+Build the UI with `pnpm --dir apps/web build` and the local runtime with
+`cargo build --locked -p ia2-runtime`. Install WebKit once with
+`pnpm --dir apps/web exec playwright-core install webkit`, then run
+`pnpm --dir apps/web test:operator-panel`. The check starts a device-free
+runtime on its own loopback port, resizes a setpoint entry, cancels it, then
+confirms one write and reads the value back from the running program.

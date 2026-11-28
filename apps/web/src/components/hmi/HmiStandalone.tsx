@@ -217,7 +217,7 @@ export function HmiStandalone() {
             <button
               type="button"
               onClick={() => navigate(null)}
-              className="shrink-0 font-mono text-xs text-muted-foreground hover:text-foreground"
+              className="min-h-11 shrink-0 font-mono text-xs text-muted-foreground hover:text-foreground"
             >
               ← Screens
             </button>
@@ -245,7 +245,7 @@ export function HmiStandalone() {
                   ?.scrollIntoView({ behavior: "smooth", block: "center" })
               }
               title="Standing alarms — jump to the alarm list if this screen has one"
-              className="rounded bg-warn/15 px-1.5 py-0.5 font-mono text-xs text-warn"
+              className="min-h-11 min-w-11 rounded bg-warn/15 px-1.5 py-0.5 font-mono text-xs text-warn"
             >
               {alarmsStanding} {alarmsStanding === 1 ? "alarm" : "alarms"}
             </button>
@@ -272,7 +272,7 @@ export function HmiStandalone() {
             type="button"
             onClick={toggle}
             title="Toggle theme"
-            className="grid size-8 place-items-center rounded text-muted-foreground hover:bg-accent/50 hover:text-foreground"
+            className="grid size-11 place-items-center rounded text-muted-foreground hover:bg-accent/50 hover:text-foreground"
           >
             {theme === "dark" ? <Sun className="size-3.5" /> : <Moon className="size-3.5" />}
           </button>

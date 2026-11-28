@@ -14,6 +14,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { EmptyState } from "@/components/ui/empty-state"
 import { fitCanvasScale } from "./canvas-viewport"
 
@@ -185,7 +186,7 @@ export function HmiCanvas({
   // The scaled footprint owns scrolling; the transformed document is
   // positioned inside it so its unscaled box cannot create phantom overflow.
   const wrapRef = useRef<HTMLDivElement | null>(null)
-  const [zoom, setZoom] = useState<"fit" | number>("fit")
+  const [zoom, setZoom] = useState<"fit" | "controls" | number>("fit")
   const [viewport, setViewport] = useState({ width: 0, height: 0 })
   useEffect(() => {
     const element = wrapRef.current
@@ -197,9 +198,10 @@ export function HmiCanvas({
     return () => observer.disconnect()
   }, [doc?.grid.w, doc?.grid.h])
   useEffect(() => { setZoom("fit") }, [path])
-  const scale = zoom === "fit" && doc
-    ? fitCanvasScale(viewport.width, viewport.height, doc.grid.w, doc.grid.h)
-    : zoom === "fit" ? 1 : zoom
+  const controlsView = mode === "operate" && zoom === "controls"
+  const fitSelected = !controlsView && typeof zoom !== "number"
+  const fit = doc ? fitCanvasScale(viewport.width, viewport.height, doc.grid.w, doc.grid.h) : 1
+  const scale = typeof zoom === "number" ? zoom : fit
 
   // ---- trend history (one timed ring buffer per referenced variable,
   // retained for the widest window_s among the nodes referencing it;
@@ -523,22 +525,35 @@ export function HmiCanvas({
 
   return (
     <div className="relative flex h-full min-h-0 min-w-0 flex-col bg-muted">
-      <div className="flex min-h-10 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-background px-3 py-1" aria-label="Canvas view controls">
+      <div className="flex min-h-10 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-background px-3 py-1" role="group" aria-label="Canvas view controls">
         <span className="text-xs text-muted-foreground">{mode === "operate" ? "Live controls · layout locked" : "Edit layout · controls disabled"}{stale && <span className="ml-2 text-warn">Live connection lost · values frozen</span>}</span>
-        <div className="flex items-center gap-1">
-          <Button size="sm" variant={zoom === "fit" ? "highlight" : "ghost"} aria-pressed={zoom === "fit"} onClick={() => setZoom("fit")} title="Fit the whole screen">Fit</Button>
-          <Button size="sm" variant={zoom === 1 ? "highlight" : "ghost"} aria-pressed={zoom === 1} onClick={() => setZoom(1)} title="Actual size · scroll to pan">100%</Button>
-          <Button size="icon-sm" variant="ghost" aria-label="Zoom out" disabled={scale <= 0.1} onClick={() => setZoom(Math.max(0.1, Math.round((scale - 0.1) * 10) / 10))}>−</Button>
-          <span className="min-w-10 text-center font-mono text-xs" aria-label="Canvas zoom">{Math.round(scale * 100)}%</span>
-          <Button size="icon-sm" variant="ghost" aria-label="Zoom in" disabled={scale >= 2} onClick={() => setZoom(Math.min(2, Math.round((scale + 0.1) * 10) / 10))}>+</Button>
+        <div className="flex flex-wrap items-center gap-1 [&_button]:min-h-11 [&_button]:min-w-11 [&_button[aria-pressed=true]]:bg-accent [&_button[aria-pressed=true]]:ring-1 [&_button[aria-pressed=true]]:ring-inset [&_button[aria-pressed=true]]:ring-input">
+          {mode === "operate" && (
+            <Button size="sm" variant="ghost" aria-pressed={controlsView} onClick={() => setZoom("controls")}
+              title="Show controls and readings at touch size">Controls</Button>
+          )}
+          <Button size="sm" variant="ghost" aria-pressed={fitSelected} onClick={() => setZoom("fit")}
+            title="Fit the whole screen">Fit</Button>
+          <Button size="sm" variant="ghost" aria-pressed={zoom === 1} onClick={() => setZoom(1)}
+            title="Actual size · scroll to pan">100%</Button>
+          {!controlsView && (
+            <>
+              <Button size="icon-sm" variant="ghost" aria-label="Zoom out" disabled={scale <= 0.1}
+                onClick={() => setZoom(Math.max(0.1, Math.round((scale - 0.1) * 10) / 10))}>−</Button>
+              <span className="min-w-10 text-center font-mono text-xs" aria-label="Canvas zoom">{Math.round(scale * 100)}%</span>
+              <Button size="icon-sm" variant="ghost" aria-label="Zoom in" disabled={scale >= 2}
+                onClick={() => setZoom(Math.min(2, Math.round((scale + 0.1) * 10) / 10))}>+</Button>
+            </>
+          )}
         </div>
       </div>
       <div ref={wrapRef} data-testid="hmi-viewport" className="relative min-h-0 min-w-0 flex-1 overflow-auto p-3" onPointerMove={onPointerMove} onPointerUp={onPointerUp}
         onClick={event => { if (event.target === event.currentTarget) onSelect(null) }}>
-        <div data-testid="hmi-footprint" className="relative mx-auto overflow-hidden" style={{ width: doc.grid.w * scale, height: doc.grid.h * scale }}>
-          <div data-testid="hmi-screen" className={cn("absolute left-0 top-0 origin-top-left bg-background", stale && "opacity-60")}
-            style={{ width: doc.grid.w, height: doc.grid.h, transform: `scale(${scale})` }}
+        <div data-testid="hmi-footprint" className="relative mx-auto" style={controlsView ? undefined : { width: doc.grid.w * scale, height: doc.grid.h * scale, overflow: "hidden" }}>
+          <div data-testid="hmi-screen" className={cn(controlsView ? "hmi-controls-view" : "absolute left-0 top-0 origin-top-left bg-background", stale && "opacity-60")}
+            style={controlsView ? undefined : { width: doc.grid.w, height: doc.grid.h, transform: `scale(${scale})` }}
             onClick={event => { if (event.target === event.currentTarget) onSelect(null) }}>
+        {controlsView && <p className="hmi-controls-empty text-sm text-muted-foreground">This screen has no controls or readings. Choose Fit to see the diagram.</p>}
         {rootChildren.map((n) => (
           <CanvasNode
             key={n.id}
@@ -548,6 +563,7 @@ export function HmiCanvas({
             spawn={spawnRef.current}
             selected={selected}
             mode={mode}
+            controlsView={controlsView}
             dragPos={dragPos}
             historyRef={historyRef}
             onPointerDown={onNodePointerDown}
@@ -558,7 +574,7 @@ export function HmiCanvas({
             the element so they're visible while it is still fading in.
             Coordinates are accumulated to canvas space: a node inside a
             nested group carries group-relative x/y. */}
-        {[...spawnRef.current.entries()].map(([id, sp]) => {
+        {!controlsView && [...spawnRef.current.entries()].map(([id, sp]) => {
           const hit = findNodeAbs(doc.root, id, 0, 0)
           if (!hit) return null
           const { node: n, x, y } = hit
@@ -611,6 +627,7 @@ function CanvasNode({
   spawn,
   selected,
   mode,
+  controlsView,
   dragPos,
   historyRef,
   onPointerDown,
@@ -622,6 +639,7 @@ function CanvasNode({
   spawn: Map<string, { until: number; order: number }>
   selected: string | null
   mode: CanvasMode
+  controlsView: boolean
   dragPos: { id: string; x: number; y: number } | null
   historyRef: React.MutableRefObject<Map<string, TimedSample[]>>
   onPointerDown: (n: HmiNode, e: React.PointerEvent) => void
@@ -636,7 +654,9 @@ function CanvasNode({
   const spawning = spawn.get(node.id)
   // Only control-surface node types fire gestures (mirrors validate_hmi's
   // action-host rule) — a tap on a text label must never reach the plant.
-  const tapAction = canHostAction(node.type) ? node.action["tap"] : undefined
+  const navigation: HmiAction | undefined = node.type === "nav" && node.target
+    ? { kind: "nav", target: node.target } : undefined
+  const tapAction = canHostAction(node.type) ? node.action.tap ?? navigation : undefined
 
   // `visible` bind: 0 hides the element in Operate; Arrange keeps it
   // ghosted so it can still be selected and edited.
@@ -664,19 +684,21 @@ function CanvasNode({
     onAction(node.id, tapAction)
   }
   const keyboardActionable =
-    mode === "operate" && tapAction !== undefined && node.type !== "button"
+    mode === "operate" && tapAction && node.type !== "button"
 
   return (
     <div
       data-hmi-id={node.id}
       data-hmi-type={node.type}
+      data-hmi-geometry={node.type === "shape" || (node.type === "symbol" && !tapAction) || undefined}
+      aria-label={keyboardActionable && node.type === "symbol" ? String(node.props.label ?? node.id) : undefined}
       data-stale-input={staleInputs.length > 0 ? "true" : undefined}
       role={keyboardActionable ? "button" : undefined}
       tabIndex={keyboardActionable ? 0 : undefined}
       onKeyDown={
         keyboardActionable
           ? (e) => {
-              if (e.key === "Enter" || e.key === " ") {
+              if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
                 e.preventDefault()
                 fireTap()
               }
@@ -684,14 +706,14 @@ function CanvasNode({
           : undefined
       }
       className={cn(
-        "absolute",
-        spawning !== undefined && "hmi-spawn",
+        !controlsView && "absolute",
+        !controlsView && spawning !== undefined && "hmi-spawn",
         mode === "arrange" && "cursor-grab active:cursor-grabbing",
         mode === "operate" && tapAction && "cursor-pointer",
         selected === node.id &&
           "outline outline-1 outline-offset-2 outline-ring",
       )}
-      style={{
+      style={controlsView ? undefined : {
         left: pos.x,
         top: pos.y,
         width: node.w > 0 ? node.w : undefined,
@@ -714,6 +736,7 @@ function CanvasNode({
       }}
     >
       {body}
+      {controlsView && node.type === "symbol" && tapAction && <span className="text-sm">{String(node.props.label ?? node.id)}</span>}
       {staleInputs.length > 0 && <span className="pointer-events-none absolute left-0 top-full z-10 max-w-full truncate rounded bg-warn/15 px-1 text-[10px] text-warn"
         title={`Last-known input, not live feedback: ${staleInputs.join(", ")}`}>Stale · {staleInputs.join(", ")}</span>}
       {node.type === "group" &&
@@ -726,6 +749,7 @@ function CanvasNode({
             spawn={spawn}
             selected={selected}
             mode={mode}
+            controlsView={controlsView}
             dragPos={dragPos}
             historyRef={historyRef}
             onPointerDown={onPointerDown}
@@ -897,7 +921,7 @@ function renderKind(
     case "nav":
       return (
         <div className="flex h-full w-full items-center justify-center rounded-md border border-border bg-secondary px-3 font-mono text-[12px] text-foreground hover:bg-accent/50">
-          {node.label} →
+          {node.label} <span aria-hidden="true">→</span>
         </div>
       )
     case "shape": {
@@ -994,6 +1018,7 @@ function InputNode({
       )}
       <input
         value={text}
+        aria-label={node.label || (b === undefined ? node.id : bindingVariable(b))}
         disabled={disabled}
         onChange={(e) => setText(e.target.value)}
         onClick={(e) => e.stopPropagation()}
@@ -1001,6 +1026,7 @@ function InputNode({
         onKeyDown={(e) => {
           if (e.key === "Enter" && commit && !disabled) {
             // Number("") is 0, not NaN — an empty field must not commit.
+            e.preventDefault()
             const v = parseCommitText(text)
             if (v !== null) onAction(node.id, commit, v)
             setText("")
@@ -1234,48 +1260,24 @@ function ConfirmCard({
   // land IN it: focus starts on Cancel (the safe answer — Enter never
   // fires a plant write by accident) and Escape dismisses.
   const cancelRef = useRef<HTMLButtonElement | null>(null)
-  useEffect(() => {
-    cancelRef.current?.focus()
-  }, [])
+  const triggerRef = useRef(document.activeElement)
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label={`Confirm action: ${summary}`}
-      className="absolute inset-0 z-20 grid place-items-center bg-black/20"
-      onKeyDown={(e) => {
-        if (e.key === "Escape") {
-          e.stopPropagation()
-          onCancel()
-        }
-      }}
-    >
-      <div className="w-[360px] max-w-[calc(100%_-_32px)] rounded border border-border bg-popover p-5 shadow-lg">
-        <div className="text-xs font-medium text-muted-foreground">
-          Confirm action
+    <Dialog open onOpenChange={open => { if (!open) onCancel() }}>
+      <DialogContent showCloseButton={false} className="sm:max-w-sm"
+        onOpenAutoFocus={event => { event.preventDefault(); cancelRef.current?.focus() }}
+        onCloseAutoFocus={event => {
+          event.preventDefault()
+          const trigger = triggerRef.current
+          if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus()
+        }}>
+        <DialogTitle>Confirm action</DialogTitle>
+        <DialogDescription className="break-words font-mono text-sm text-foreground">{summary}</DialogDescription>
+        <div className="flex justify-end gap-2">
+          <Button ref={cancelRef} variant="outline" className="min-h-11" onClick={onCancel}>Cancel</Button>
+          <Button className="min-h-11" onClick={onConfirm}>Confirm</Button>
         </div>
-        <div className="mt-2 font-mono text-[13px] text-foreground">
-          {summary}
-        </div>
-        <div className="mt-4 flex justify-end gap-2">
-          <button
-            ref={cancelRef}
-            type="button"
-            onClick={onCancel}
-            className="rounded-md border border-border bg-card px-3 py-1 text-[12px] text-muted-foreground hover:text-foreground"
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            onClick={onConfirm}
-            className="rounded-md bg-primary px-3 py-1 text-[12px] font-medium text-primary-foreground hover:bg-primary/90"
-          >
-            Confirm
-          </button>
-        </div>
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   )
 }
 

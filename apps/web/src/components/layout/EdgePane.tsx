@@ -18,8 +18,9 @@ import {
   ScrollText,
   StepForward,
 } from "@/components/ui/icons"
-import { useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 
+import { ScanOverruns, useScanOverruns } from "./ScanOverruns"
 import { StatusBadge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { ErrorBox } from "@/components/ui/error-box"
@@ -684,27 +685,32 @@ function DebugPanel({ name }: { name: string }) {
   const [forceVar, setForceVar] = useState("")
   const [forceVal, setForceVal] = useState("")
 
-  const refresh = async () => {
+  const { observation, observe } = useScanOverruns()
+  const issuedPoll = useRef(0)
+  const appliedPoll = useRef(0)
+  const refresh = useCallback(async () => {
+    const poll = ++issuedPoll.current
     try {
-      setStatus(await fetchEdgeStatus(name))
+      const next = await fetchEdgeStatus(name)
+      if (poll <= appliedPoll.current) return
+      appliedPoll.current = poll
+      setStatus(next)
+      observe(next, `${name}/${next.runtime_id ?? next.project}`)
       setError(null)
     } catch (e) {
+      if (poll <= appliedPoll.current) return
+      appliedPoll.current = poll
+      observe(null)
       setError(String(e))
     }
-  }
+  }, [name, observe])
   useEffect(() => {
-    let cancelled = false
-    const tick = async () => {
-      if (!cancelled) await refresh()
-    }
-    void tick()
-    const h = window.setInterval(tick, 1500)
-    return () => {
-      cancelled = true
-      window.clearInterval(h)
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [name])
+    setStatus(null)
+    observe(null)
+    void refresh()
+    const timer = window.setInterval(refresh, 1500)
+    return () => { appliedPoll.current = ++issuedPoll.current; window.clearInterval(timer) }
+  }, [refresh, observe])
 
   const op = async (
     o: "pause" | "resume" | "step" | "force" | "unforce",
@@ -721,14 +727,14 @@ function DebugPanel({ name }: { name: string }) {
     }
   }
 
-  const mode = status?.mode.kind ?? "—"
+  const mode = status?.mode?.kind ?? "—"
   const halted = mode === "paused" || mode === "step"
   const forced = new Set((status?.forces ?? []).map((f) => f.name))
   const vars = status?.last_snapshot?.vars ?? []
 
   return (
     <div className="flex-1 space-y-4 overflow-auto p-4">
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <StatusBadge
           className={
             mode === "running"
@@ -737,11 +743,12 @@ function DebugPanel({ name }: { name: string }) {
           }
         >
           {mode}
-          {status?.mode.remaining != null ? ` ${status.mode.remaining}` : ""}
+          {status?.mode?.remaining != null ? ` ${status.mode.remaining}` : ""}
         </StatusBadge>
         <span className="text-xs text-muted-foreground">
           scan {status ? status.scan_count.toLocaleString() : "—"}
         </span>
+        <ScanOverruns observation={observation} />
         <div className="ml-auto flex gap-1.5">
           {halted ? (
             <Button size="sm" variant="outline" disabled={busy} onClick={() => void op("resume")}>

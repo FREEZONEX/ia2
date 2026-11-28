@@ -476,12 +476,19 @@ deployments rather than speculation now.
 
 The IDE and standalone HMI expose **Fit**, **100%**, and zoom controls above
 the scrollable canvas. Fit considers both width and height; 100% preserves the
-authored size with scrolling. Trend plots stay within the bounds of their node.
+authored size with scrolling. **Controls** in Operate uses the panel's available
+width for actions, readings, text, trends and alarms. Passive process symbols
+and shapes belong to the spatial views. The same widgets keep their bindings,
+input drafts and trend scale when the view or window size changes. The screen
+file and authored coordinates remain the source for Arrange. Controls targets
+are at least 44 CSS px. Tap a plot to inspect a value or focus it and use the
+arrow keys. Trend plots stay within the bounds of their node.
 
 **Operate** enables configured actions and locks the layout. **Arrange** enables
 layout editing and suppresses operator writes. Changing mode or screen cancels
 pending action confirmations. Failed writes, layout saves and alarm acknowledgments
-remain visible and do not imply success. A runtime watchdog lock disables writes.
+remain visible. A runtime watchdog lock disables writes. While a confirmation is
+open, Tab and Shift+Tab stay in the dialog and Escape cancels the request.
 
 Alarm lists initially show active or unacknowledged alarms. **Show all** includes
 cleared and never-raised definitions; never-raised timestamps display a dash.
