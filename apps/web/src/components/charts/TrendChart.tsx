@@ -242,7 +242,7 @@ export function TrendChart({ series, height = 130, fit = false, windowS }: Props
           aria-valuetext={[hoverTimeLabel ?? (hoverFrac === null ? "Latest sample" : undefined),
             ...series.map((s, i) => `${s.name} ${readings[i] == null ? "unavailable" : fmtVal(readings[i])}`),
           ].filter(Boolean).join(", ")}
-          className="relative min-w-0 flex-1 touch-pan-y focus-visible:outline-2 focus-visible:outline-ring"
+          className="relative min-w-0 flex-1 focus-visible:outline-2 focus-visible:outline-ring"
           onPointerMove={event => {
             if (event.pointerType === "mouse") inspect(event)
           }}
