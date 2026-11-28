@@ -818,10 +818,12 @@ export interface EdgeSnapshotVar {
   value: string
 }
 export interface EdgeStatus {
+  runtime_id?: string
+  scan_overruns?: number
   project: string
   scan_count: number
   uptime_secs: number
-  mode: EdgeRuntimeMode
+  mode?: EdgeRuntimeMode | null
   forces: EdgeForce[]
   last_snapshot: { scan_count: number; vars: EdgeSnapshotVar[] } | null
 }

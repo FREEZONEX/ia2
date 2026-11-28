@@ -144,9 +144,9 @@ describe("derivePanelHealth", () => {
     expect(derivePanelHealth(null, COMMS_LOST_POLLS).kind).toBe("unreachable")
   })
 
-  it("reports stopped before any state arrives", () => {
+  it("waits for the first confirmed runtime status", () => {
     const h = derivePanelHealth(null, 0)
-    expect(h.kind).toBe("stopped")
+    expect(h.kind).toBe("unknown")
     expect(h.tone).toBe("idle")
   })
 })

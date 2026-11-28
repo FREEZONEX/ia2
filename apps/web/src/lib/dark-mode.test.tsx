@@ -24,7 +24,7 @@ afterEach(() => {
 function expectTheme(theme: "light" | "dark") {
   expect(document.documentElement.classList.contains("dark")).toBe(theme === "dark")
   expect(document.documentElement.style.colorScheme).toBe(theme)
-  expect(document.head.querySelector('meta[name="theme-color"]')?.getAttribute("content")).toBe(theme === "dark" ? "#151a19" : "#ffffff")
+  expect(document.head.querySelector('meta[name="theme-color"]')?.getAttribute("content")).toBe(theme === "dark" ? "#050b14" : "#ffffff")
   expect(document.head.querySelector('meta[name="color-scheme"]')?.getAttribute("content")).toBe(theme)
 }
 function storage(key: string | null, newValue: string | null, storageArea = localStorage) {

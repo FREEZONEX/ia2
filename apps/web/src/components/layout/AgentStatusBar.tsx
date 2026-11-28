@@ -28,7 +28,7 @@ export function AgentStatusBar() {
   }, [active, inSession, pending])
   if (!active) return null
   return (
-    <div data-testid="agent-status-bar" className="relative z-[710] flex min-h-8 shrink-0 items-center gap-2 border-t border-border bg-selection px-4 text-xs text-selection-foreground">
+    <div data-testid="agent-status-bar" className="relative z-[710] flex min-h-8 shrink-0 items-center gap-2 border-t border-border bg-[var(--tier0-highlight-bg-tertiary)] px-4 text-xs text-[var(--tier0-highlight-text-deep)]">
       <Bot className="size-4 shrink-0" />
       <span className="shrink-0 font-medium">Agent working</span>
       <span className="min-w-0 flex-1 truncate">{activityLabel(agent)}</span>

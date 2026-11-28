@@ -35,6 +35,7 @@ export type PanelHealth = {
   kind:
     | "running"
     | "stopped"
+    | "unknown"
     | "paused"
     | "degraded"
     | "fault"
@@ -84,7 +85,8 @@ export function derivePanelHealth(
       text: "COMMS LOST — runtime unreachable, values stale",
     }
   }
-  if (state?.alarm) {
+  if (!state) return { kind: "unknown", tone: "idle", badge: "WAITING", text: "Waiting for runtime status" }
+  if (state.alarm) {
     return { kind: "fault", tone: "alert", badge: "FAULT", text: state.alarm }
   }
   // The runtime answers and its program runs, but the task that feeds the alarm

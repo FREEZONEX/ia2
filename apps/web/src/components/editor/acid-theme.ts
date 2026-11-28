@@ -20,8 +20,8 @@ const LIGHT = {
 } as const
 
 const DARK = {
-  bg: "#151A19",
-  fg: "#F9F9F9",
+  bg: "#050B14",
+  fg: "#FAFAFA",
   comment: "#ABB5AF",
   keyword: "#C49AD8",
   type: "#6FC1A8",
@@ -31,7 +31,7 @@ const DARK = {
   lineNr: "#88958D",
   lineNrActive: "#CDD5D0",
   selection: "#354528",
-  lineHighlight: "#1C211F",
+  lineHighlight: "#151A19",
 } as const
 
 export const ACID_LIGHT = "ia2-acid-light"
