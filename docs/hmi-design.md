@@ -58,14 +58,13 @@ always valid and reviewable in a diff.
 low-saturation base, color reserved exclusively for abnormal or actionable
 states, display hierarchy from L1 plant overview down to L4 diagnostic
 detail) is not a style preference — it is the operator-safety result the
-standard exists to encode. It also happens to be exactly the philosophy the
-IA2 design system already implements for the IDE: warm neutrals everywhere,
-`--highlight` green only for running/healthy, `--warn` ochre only for
-attention, `--destructive` red only for faults, acid green reserved for
-agent presence. So the HMI does not get a theming system in v1; it gets the
-IA2 token set with an ISA-101 interpretation baked into every built-in
-symbol, and generated screens are high-performance-compliant by
-construction. This is a genuine differentiator: most tools make ISA-101
+standard exists to encode. It also matches the philosophy of the Tier0
+design system the IDE is built on: cool neutrals everywhere, colour
+reserved for meaning, lime kept for accents. So the HMI does not get a
+theming system; it gets a small `--hmi-*` token layer on top of the Tier0
+neutrals (see "Visual language" below) with an ISA-101 interpretation
+baked into every built-in symbol, and generated screens are
+high-performance-compliant by construction. This is a genuine differentiator: most tools make ISA-101
 compliance the user's homework.
 
 **Ignition Perspective (binding taxonomy).** Perspective's view.json proves
@@ -225,8 +224,10 @@ generic bind keys on top of each node's own: `visible` on every node
 led digits, pipe stream), `text` on `text` nodes (a mapped state label:
 0→"STOPPED", 1→"RUNNING"), and `fill`/`stroke` on shapes. Color outputs
 speak the token vocabulary — `ok`, `warn`, `alarm`, `info`, `muted`, `fg`,
-`agent` map to the design system's CSS variables so screens follow theme
-changes; any other string passes through as a literal CSS color as the
+`agent`, `process`, `ink` map to the design system's CSS variables so
+screens follow theme changes (`warn` and `alarm` resolve to the same
+`--hmi-warn` / `--hmi-alarm` the built-in symbols use, `process` to the
+product tone, `ink` to the "running / open / on" fill); any other string passes through as a literal CSS color as the
 deliberate escape hatch. `%s` as a format shows the raw snapshot text,
 which is how STRING variables reach a screen.
 
@@ -239,15 +240,16 @@ library doesn't ship, without opening an arbitrary-SVG door.
 against a named competitor feature rather than padding the count: `analog`
 (the moving analog indicator ISA-101 actually prefers over gauges — scale,
 shaded normal band, live pointer, setpoint tick), `bar` (linear fill, h/v),
-`led` (headline numeric on a dark plate), `sparkline` (axis-less inline
+`led` (headline numeric on a quiet plate), `sparkline` (axis-less inline
 history), `pipe` (process line whose `flow` bind animates travel, sign =
 direction), `fan` (blades spin while running) and `conveyor` (stripes
 travel while running). Sixteen total.
 
-**Motion.** Running equipment spins (`pump`, `fan`), flowing lines travel
+**Motion.** Kept slow and sparse: fan blades turn (2.4 s per revolution),
+flowing lines carry travel streaks and running conveyors move their cleats
 (`pipe`, `conveyor`), levels ease between samples (tank fill, bar, analog
 pointer). Motion is state, not decoration — everything it says is also said
-by color/shape, and `prefers-reduced-motion` turns all of it off.
+by fill and shape, and `prefers-reduced-motion` turns all of it off.
 
 **Binding reliability, hardened.** Tail-name resolution
 (`level` matching `feeder.level`) now requires the tail to be *unique* in
@@ -256,6 +258,46 @@ whichever serialized first, and `cs check hmi/<slug>` warns "exists in N POUs �
 qualify as instance.variable" at authoring time. Non-finite results
 (`x / 0`, STRING parsed as number) resolve to null, never to "Infinity" on
 an operator screen.
+
+## Visual language: high-performance graphics on Tier0
+
+Every built-in symbol and node kind follows one grammar, implemented in
+`apps/web/src/components/hmi/symbols.tsx` and `HmiCanvas.tsx` on the
+`--hmi-*` tokens in `apps/web/src/styles.css` (light and dark values):
+
+| Token | Role |
+|---|---|
+| `--hmi-canvas` | the screen field — a light cool gray, never white or black |
+| `--hmi-surface`, `--hmi-faint`, `--hmi-line`, `--hmi-line-strong` | equipment bodies, tracks, outlines |
+| `--hmi-ink` | the "running / open / on" fill |
+| `--hmi-process`, `--hmi-process-line` | product inside vessels and bars (muted steel blue) |
+| `--hmi-band` | the normal operating band on analog scales |
+| `--hmi-setpoint` | setpoint markers and the SP tag |
+| `--hmi-alarm`, `--hmi-warn` (+ `-soft`, `-foreground`) | abnormal states only |
+| `--hmi-series-1..3` | trend pens, chosen to never collide with alarm colours |
+
+- **State by form, not hue.** Equipment is gray. Running, open and on are a
+  dark ink fill; stopped, closed and off are a hollow outline. There are no
+  red-green pairs, gradients, bevels or gloss.
+- **Colour only for abnormal states, always with a shape.** A fault or alarm
+  turns the outline to `--hmi-alarm` *and* adds the alarm badge (a filled
+  square with "!"), so the state survives colour blindness and grayscale
+  panels. The alarm bar and alarm list use priority shapes: square =
+  critical, triangle = high / warn, ink dot = running normally, hollow
+  ring = idle or informational.
+- **ISA-5.1 glyphs.** Valve = bowtie with stem and diaphragm actuator
+  (`orientation: v` turns it for vertical lines); pump = centrifugal casing
+  with tangential discharge and foot; motor = circle with M; tank = vessel
+  with dished heads and quarter ticks; fan = housing with three blades.
+- **Analog values the HPHMI way.** `analog` shows the scale, the shaded
+  normal band, a pointer with its reading and a hollow setpoint marker;
+  leaving the band turns pointer and reading to the alarm colour with a
+  badge. Nothing flashes.
+- **Type.** Measured values are IBM Plex Mono with tabular figures; tag
+  numbers are small mono captions under the glyph; labels and controls are
+  IBM Plex Sans; section headers are small tracked capitals; titles use the
+  Tier0 heading face. Controls take the Tier0 4 px radius, framed panels
+  (trend, alarm list, controls-view tiles) the 10 px card radius.
 
 ## Architecture: who does what
 

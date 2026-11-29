@@ -252,7 +252,10 @@ describe("displayBinding + colorBinding", () => {
 describe("cssColor", () => {
   it("maps tokens and passes literals through", () => {
     expect(cssColor("ok")).toBe("var(--highlight)")
-    expect(cssColor("alarm")).toBe("var(--destructive)")
+    expect(cssColor("alarm")).toBe("var(--hmi-alarm)")
+    expect(cssColor("warn")).toBe("var(--hmi-warn)")
+    expect(cssColor("process")).toBe("var(--hmi-process-line)")
+    expect(cssColor("ink")).toBe("var(--hmi-ink)")
     expect(cssColor("#b2ed1d")).toBe("#b2ed1d")
     expect(cssColor("oklch(0.6 0.1 200)")).toBe("oklch(0.6 0.1 200)")
   })
