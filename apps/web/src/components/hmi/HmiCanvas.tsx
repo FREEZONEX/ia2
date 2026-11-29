@@ -13,6 +13,7 @@
  */
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { ChevronRight } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { EmptyState } from "@/components/ui/empty-state"
@@ -550,7 +551,7 @@ export function HmiCanvas({
       <div ref={wrapRef} data-testid="hmi-viewport" className="relative min-h-0 min-w-0 flex-1 overflow-auto p-3" onPointerMove={onPointerMove} onPointerUp={onPointerUp}
         onClick={event => { if (event.target === event.currentTarget) onSelect(null) }}>
         <div data-testid="hmi-footprint" className="relative mx-auto" style={controlsView ? undefined : { width: doc.grid.w * scale, height: doc.grid.h * scale, overflow: "hidden" }}>
-          <div data-testid="hmi-screen" className={cn(controlsView ? "hmi-controls-view" : "absolute left-0 top-0 origin-top-left bg-background", stale && "opacity-60")}
+          <div data-testid="hmi-screen" className={cn(controlsView ? "hmi-controls-view" : "absolute left-0 top-0 origin-top-left bg-hmi-canvas", stale && "opacity-60")}
             style={controlsView ? undefined : { width: doc.grid.w, height: doc.grid.h, transform: `scale(${scale})` }}
             onClick={event => { if (event.target === event.currentTarget) onSelect(null) }}>
         {controlsView && <p className="hmi-controls-empty text-sm text-muted-foreground">This screen has no controls or readings. Choose Fit to see the diagram.</p>}
@@ -737,7 +738,7 @@ function CanvasNode({
     >
       {body}
       {controlsView && node.type === "symbol" && tapAction && <span className="text-sm">{String(node.props.label ?? node.id)}</span>}
-      {staleInputs.length > 0 && <span className="pointer-events-none absolute left-0 top-full z-10 max-w-full truncate rounded bg-warn/15 px-1 text-[10px] text-warn"
+      {staleInputs.length > 0 && <span className="pointer-events-none absolute left-0 top-full z-10 max-w-full truncate rounded-[3px] border border-hmi-warn/50 bg-hmi-warn-soft px-1 text-[10px] text-hmi-warn-foreground"
         title={`Last-known input, not live feedback: ${staleInputs.join(", ")}`}>Stale · {staleInputs.join(", ")}</span>}
       {node.type === "group" &&
         node.children.map((c) => (
@@ -774,11 +775,11 @@ function renderKind(
     case "text": {
       const cls =
         node.style === "title"
-          ? "text-[16px] font-semibold text-foreground"
+          ? "font-heading text-[16px] font-semibold tracking-[-0.01em] text-foreground"
           : node.style === "section"
-            ? "text-xs font-medium text-muted-foreground"
+            ? "text-[11px] font-medium uppercase tracking-[0.08em] text-hmi-text-muted"
             : node.style === "caption"
-              ? "text-xs text-muted-foreground"
+              ? "text-[11px] text-hmi-text-muted"
               : "text-[12px] text-foreground"
       // Live text (a mapped state label) wins over the static string;
       // a live color (map output) wins over the prop color.
@@ -810,19 +811,19 @@ function renderKind(
       const liveColor =
         colorB !== undefined ? colorBinding(snapshot, colorB) : null
       return (
-        <div className="flex h-full w-full items-baseline justify-between gap-2 overflow-hidden">
+        <div className="flex h-full w-full items-center justify-between gap-3 overflow-hidden border-b border-hmi-faint">
           {node.label && (
-            <span className="truncate font-mono text-xs text-muted-foreground">
+            <span className="truncate text-[12px] text-hmi-text-muted">
               {node.label}
             </span>
           )}
           <span
-            className="font-mono text-[13px] text-foreground"
+            className="ml-auto whitespace-nowrap font-mono text-[13px] font-medium tabular-nums text-foreground"
             style={liveColor ? { color: cssColor(liveColor) } : undefined}
           >
             {display ?? "—"}
             {node.unit && (
-              <span className="ml-0.5 text-xs text-muted-foreground">
+              <span className="ml-1 text-[10px] font-normal text-hmi-text-muted">
                 {node.unit}
               </span>
             )}
@@ -872,7 +873,7 @@ function renderKind(
         }
       })
       return (
-        <div className="h-full w-full rounded border border-border bg-card/60 p-2">
+        <div className="h-full w-full rounded-[10px] border border-hmi-faint bg-hmi-surface p-2">
           <TrendChart
             series={series}
             fit
@@ -905,11 +906,12 @@ function renderKind(
           type="button"
           disabled={disabled}
           className={cn(
-            "h-full w-full rounded-md border px-3 font-mono text-[12px]",
+            "h-full w-full rounded-[4px] border px-3 text-[12px] font-medium tracking-[0.02em] transition-colors",
+            "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
             lit
-              ? "border-highlight bg-highlight/80 text-highlight-foreground hover:bg-highlight/70"
-              : "border-border bg-card text-foreground hover:bg-accent/50",
-            disabled && "cursor-not-allowed opacity-40 hover:bg-card",
+              ? "border-hmi-ink bg-hmi-ink text-hmi-ink-foreground hover:bg-hmi-ink/90"
+              : "border-hmi-line/60 bg-hmi-surface text-foreground hover:border-hmi-line-strong active:bg-hmi-faint",
+            disabled && "cursor-not-allowed opacity-40 hover:border-hmi-line/60",
           )}
         >
           {node.label}
@@ -920,8 +922,9 @@ function renderKind(
       return <InputNode node={node} snapshot={snapshot} onAction={onAction} />
     case "nav":
       return (
-        <div className="flex h-full w-full items-center justify-center rounded-md border border-border bg-secondary px-3 font-mono text-[12px] text-foreground hover:bg-accent/50">
-          {node.label} <span aria-hidden="true">→</span>
+        <div className="flex h-full w-full items-center justify-between gap-2 rounded-[4px] border border-hmi-line/60 bg-hmi-surface pl-3 pr-2 text-[12px] font-medium text-foreground transition-colors hover:border-hmi-line-strong">
+          <span className="truncate">{node.label}</span>
+          <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 text-hmi-text-muted" />
         </div>
       )
     case "shape": {
@@ -949,7 +952,7 @@ function renderKind(
           <div
             className={cn(
               "h-full w-full border",
-              !stroke && "border-muted-foreground/40",
+              !stroke && "border-hmi-line",
             )}
             style={{
               borderRadius: node.shape === "ellipse" ? "50%" : rx,
@@ -975,7 +978,7 @@ function renderKind(
         >
           <path
             d={path}
-            className={cn("fill-none", !stroke && "stroke-muted-foreground/40")}
+            className={cn("fill-none", !stroke && "stroke-hmi-line")}
             style={stroke ? { stroke: cssColor(stroke) } : undefined}
             strokeWidth={strokeW ?? 3}
             strokeDasharray={dash ?? undefined}
@@ -987,7 +990,9 @@ function renderKind(
   }
 }
 
-const TREND_COLORS = ["var(--trend)", "var(--highlight)", "var(--warn)"]
+/** Trend pens: three calm, distinguishable hues that never collide with
+ *  the alarm / warn colours (ISA-101). */
+const TREND_COLORS = ["var(--hmi-series-1)", "var(--hmi-series-2)", "var(--hmi-series-3)"]
 
 function InputNode({
   node,
@@ -1012,7 +1017,7 @@ function InputNode({
   return (
     <div className="flex h-full w-full items-center gap-1.5 overflow-hidden">
       {node.label && (
-        <span className="truncate font-mono text-xs text-muted-foreground">
+        <span className="truncate text-[12px] text-hmi-text-muted">
           {node.label}
         </span>
       )}
@@ -1034,12 +1039,12 @@ function InputNode({
         }}
         placeholder={current == null ? "—" : String(current)}
         className={cn(
-          "h-full min-w-0 flex-1 rounded border border-input bg-background px-1.5 font-mono text-[12px] text-foreground outline-none focus:border-ring",
+          "h-full min-w-0 flex-1 rounded-[4px] border border-hmi-line/60 bg-hmi-surface px-2 text-right font-mono text-[12px] tabular-nums text-foreground outline-none transition-colors placeholder:text-hmi-text-muted hover:border-hmi-line-strong focus:border-ring focus:ring-2 focus:ring-ring/25",
           disabled && "cursor-not-allowed opacity-40",
         )}
       />
       {node.unit && (
-        <span className="font-mono text-xs text-muted-foreground">
+        <span className="font-mono text-[10px] text-hmi-text-muted">
           {node.unit}
         </span>
       )}
@@ -1052,23 +1057,41 @@ function InputNode({
  *  its runtime status, the edge panel from the runtime's /status. A
  *  failing poll counts toward an explicit COMMS LOST state instead of
  *  keeping the last green state over frozen values. */
-const ALARM_TONES: Record<PanelTone, { bar: string; dot: string }> = {
+const ALARM_TONES: Record<PanelTone, { bar: string; mark: PriorityShape }> = {
   ok: {
-    bar: "border-border bg-card/50 text-xs text-muted-foreground",
-    dot: "bg-highlight",
+    bar: "border-hmi-faint bg-hmi-surface text-[11px] text-hmi-text-muted",
+    mark: "dot",
   },
   idle: {
-    bar: "border-border bg-card/50 text-xs text-muted-foreground",
-    dot: "bg-muted-foreground/40",
+    bar: "border-hmi-faint bg-hmi-surface text-[11px] text-hmi-text-muted",
+    mark: "ring",
   },
   warn: {
-    bar: "border-warn/50 bg-warn/10 text-[12px] text-warn",
-    dot: "bg-warn",
+    bar: "border-hmi-warn/60 bg-hmi-warn-soft text-[12px] font-medium text-foreground",
+    mark: "triangle",
   },
   alert: {
-    bar: "border-destructive/50 bg-destructive/10 text-[12px] text-destructive",
-    dot: "bg-destructive",
+    bar: "border-hmi-alarm/60 bg-hmi-alarm-soft text-[12px] font-medium text-hmi-alarm",
+    mark: "square",
   },
+}
+
+/** Redundant shape coding for priority (ISA-101 / ISA-18.2 practice):
+ *  every coloured state also has its own shape, so priority survives
+ *  colour blindness and grayscale panels. square = critical (alarm
+ *  colour), triangle = high / warn (warn colour), dot = running normally
+ *  (ink), ring = idle or informational (hollow). */
+type PriorityShape = "square" | "triangle" | "dot" | "ring"
+
+function PriorityMark({ shape, className }: { shape: PriorityShape; className?: string }) {
+  return (
+    <svg width={10} height={10} viewBox="0 0 10 10" aria-hidden="true" className={cn("shrink-0", className)}>
+      {shape === "square" && <rect x={0.5} y={0.5} width={9} height={9} rx={1.5} className="fill-hmi-alarm" />}
+      {shape === "triangle" && <path d="M5 0.6 L9.6 9.2 L0.4 9.2 Z" strokeLinejoin="round" className="fill-hmi-warn stroke-hmi-warn" strokeWidth={0.8} />}
+      {shape === "dot" && <circle cx={5} cy={5} r={4} className="fill-hmi-ink" />}
+      {shape === "ring" && <circle cx={5} cy={5} r={3.75} className="fill-none stroke-hmi-line-strong" strokeWidth={1.5} />}
+    </svg>
+  )
 }
 
 function AlarmBar({ host }: { host: HmiHost }) {
@@ -1101,11 +1124,11 @@ function AlarmBar({ host }: { host: HmiHost }) {
   return (
     <div
       className={cn(
-        "flex h-full w-full items-center gap-2 rounded border px-3 font-mono",
+        "flex h-full w-full items-center gap-2.5 rounded-[4px] border px-3 font-mono tracking-[0.01em]",
         tone.bar,
       )}
     >
-      <span className={cn("size-2 shrink-0 rounded-full", tone.dot)} />
+      <PriorityMark shape={tone.mark} />
       <span className="truncate">{health.text}</span>
     </div>
   )
@@ -1116,16 +1139,10 @@ function AlarmBar({ host }: { host: HmiHost }) {
  *  backend pre-sorts standing-first. Calm until something stands
  *  (ISA-101): muted rows, severity colour only on standing ones, and ACK
  *  buttons only in Operate. `maxRows` caps visible rows (0 = 8). */
-const CANVAS_ALARM_TONE: Record<AlarmTone, { chip: string; text: string }> = {
-  muted: {
-    chip: "bg-muted/60 text-muted-foreground",
-    text: "text-muted-foreground",
-  },
-  warn: { chip: "bg-warn/15 text-warn", text: "text-foreground" },
-  alert: {
-    chip: "bg-destructive/15 text-destructive",
-    text: "text-foreground",
-  },
+const CANVAS_ALARM_TONE: Record<AlarmTone, { mark: PriorityShape; sev: string; text: string }> = {
+  muted: { mark: "ring", sev: "text-hmi-text-muted", text: "text-hmi-text-muted" },
+  warn: { mark: "triangle", sev: "text-foreground", text: "text-foreground" },
+  alert: { mark: "square", sev: "text-hmi-alarm", text: "text-foreground" },
 }
 
 function AlarmList({
@@ -1181,18 +1198,19 @@ function AlarmList({
   const hidden = displayed.length - rows.length
 
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden rounded border border-border bg-card/60">
-      <div className="flex shrink-0 items-center justify-between border-b border-border/70 px-2 py-1 text-xs font-medium text-muted-foreground">
-        <span>Alarms{standing > 0 && <span className="ml-2 font-mono">{standing} standing</span>}</span>
-        {alarms.length > standing && <Button variant="ghost" size="sm" aria-expanded={showAll} onClick={() => setShowAll(value => !value)}>{showAll ? "Standing only" : `Show all ${alarms.length}`}</Button>}
+    <div className="flex h-full w-full flex-col overflow-hidden rounded-[10px] border border-hmi-faint bg-hmi-surface">
+      <div className="flex min-h-8 shrink-0 items-center justify-between gap-2 border-b border-hmi-faint pl-3 pr-1 text-[11px] font-medium uppercase tracking-[0.08em] text-hmi-text-muted">
+        <span className="flex items-center gap-2">Alarms{standing > 0 && <span className="rounded-[3px] bg-hmi-alarm px-1.5 font-mono text-[10px] leading-4 tracking-normal text-hmi-alarm-foreground">{standing} standing</span>}</span>
+        {alarms.length > standing && <Button variant="ghost" size="sm" className="h-6 px-2 text-[11px] normal-case tracking-normal" aria-expanded={showAll} onClick={() => setShowAll(value => !value)}>{showAll ? "Standing only" : `Show all ${alarms.length}`}</Button>}
       </div>
-      {(ackError || failed) && <div role="alert" className="shrink-0 border-b border-border px-2 py-1 text-xs text-destructive">{ackError || "Alarm status unavailable · showing last known values"}</div>}
+      {(ackError || failed) && <div role="alert" className="shrink-0 border-b border-hmi-faint bg-hmi-alarm-soft px-3 py-1 text-xs text-hmi-alarm">{ackError || "Alarm status unavailable · showing last known values"}</div>}
       {rows.length === 0 ? (
-        <div className="flex flex-1 items-center px-2 py-1 text-xs text-muted-foreground/60">
+        <div className="flex flex-1 items-center gap-2 px-3 py-1.5 text-xs text-hmi-text-muted">
+          <PriorityMark shape="ring" />
           {failed ? "Alarms unavailable" : "No standing alarms"}
         </div>
       ) : (
-        <ul className="min-h-0 flex-1 divide-y divide-border/50 overflow-auto">
+        <ul className="min-h-0 flex-1 divide-y divide-hmi-faint overflow-auto">
           {rows.map((a) => {
             const standing = alarmStanding(a)
             const tone = CANVAS_ALARM_TONE[severityTone(a.severity, standing)]
@@ -1200,25 +1218,26 @@ function AlarmList({
               <li
                 key={a.id}
                 className={cn(
-                  "flex items-center gap-2 px-2 py-1 text-xs",
+                  "flex min-h-7 items-center gap-2 px-3 py-1 text-xs",
                   !standing && "opacity-60",
                 )}
               >
+                <PriorityMark shape={tone.mark} />
                 <span
                   className={cn(
-                    "shrink-0 rounded px-1 py-px font-mono text-xs",
-                    tone.chip,
+                    "w-[4.5rem] shrink-0 font-mono text-[10px] font-medium uppercase tracking-[0.06em]",
+                    tone.sev,
                   )}
                 >
                   {a.severity}
                 </span>
                 <span
-                  className={cn("min-w-0 flex-1 truncate", tone.text)}
+                  className={cn("min-w-0 flex-1 truncate", tone.text, standing && !a.acked && "font-medium")}
                   title={`${a.variable} — ${a.message}`}
                 >
                   {a.message}
                 </span>
-                <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
+                <span className="shrink-0 font-mono text-[11px] tabular-nums text-hmi-text-muted">
                   {a.count === 0 ? "Never raised" : fmtAlarmClock(a.raised_at_us)}
                 </span>
                 {operate && !a.acked && (
@@ -1226,7 +1245,7 @@ function AlarmList({
                     type="button"
                     onClick={() => void ack(a.id)}
                     disabled={acking !== null}
-                    className="shrink-0 rounded border border-border bg-card px-1.5 py-px font-mono text-xs text-muted-foreground hover:text-foreground"
+                    className="shrink-0 rounded-[4px] border border-hmi-line/60 bg-hmi-surface px-2 py-px text-[10px] font-medium uppercase tracking-[0.06em] text-foreground transition-colors hover:border-hmi-line-strong disabled:opacity-40"
                     title="Acknowledge"
                   >
                     ack
@@ -1238,7 +1257,7 @@ function AlarmList({
         </ul>
       )}
       {hidden > 0 && (
-        <div className="shrink-0 border-t border-border/60 px-2 py-0.5 text-xs text-muted-foreground/60">
+        <div className="shrink-0 border-t border-hmi-faint px-3 py-1 font-mono text-[11px] text-hmi-text-muted">
           +{hidden} more
         </div>
       )}

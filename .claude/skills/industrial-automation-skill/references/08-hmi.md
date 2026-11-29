@@ -159,8 +159,8 @@ scripting. Generic bind keys the renderer honors on top of each node's
 own: `visible` on every node (0 hides the element), `color` on
 `text`/`value`/`tank`/`bar`/`led`/`pipe`, `text` on text nodes, and
 `fill`/`stroke` on shapes. Color outputs should speak tokens — `ok`,
-`warn`, `alarm`, `info`, `muted`, `fg`, `agent` — which track the design
-system; any other string passes through as a literal CSS color when a
+`warn`, `alarm`, `info`, `muted`, `fg`, `agent`, `process` (product tone),
+`ink` (the running/open fill) — which track the design system; any other string passes through as a literal CSS color when a
 brand truly needs it. `"format":"%s"` shows the raw value text, which is
 how STRING variables reach a screen.
 
@@ -181,10 +181,13 @@ echo '[{"op":"add_node","node":{"id":"phase_lbl","type":"text","text":"—",
 
 ## Style: high-performance HMI, already built in
 
-The built-in symbols implement ISA-101 on IA2's design tokens, so a
-generated screen is compliant by construction: calm gray-on-warm-neutral
-in the normal state, color only when it means something (running/healthy
-green, attention ochre, fault red). Preserve that when you compose —
+The built-in symbols implement ISA-101 / high-performance HMI with
+ISA-5.1 glyph shapes on the Tier0 neutrals, so a generated screen is
+compliant by construction: gray equipment on a light gray field, state
+carried by form (dark ink fill = running / open / on, hollow = stopped /
+closed / off), product in a muted blue, and colour only for abnormal
+states — always paired with a shape (alarm red + the "!" badge, warn amber
++ a triangle). Preserve that when you compose —
 resist decorating. One alarm bar per screen at the top; group by process
 area, reading left-to-right in flow order; use `level` honestly (1 plant
 overview → 4 diagnostic detail) and `nav` nodes to descend, rather than
@@ -194,14 +197,17 @@ Seventeen symbols (see `cs get hmi-symbols` for each one's contract). Beyond the
 original nine, reach for: `analog` — the moving analog indicator ISA-101
 prefers over gauges (scale + shaded normal band via `lo`/`hi` props + live
 pointer + `sp` bind for the setpoint tick); `bar` — linear fill, `h`/`v`;
-`led` — headline numeric on a dark plate for the one number the room reads
+`led` — headline numeric on a quiet plate for the one number the room reads
 from across the floor; `sparkline` — axis-less inline history; `pipe` —
 process line whose `flow` bind animates travel (sign flips direction, zero
-is still); `fan` and `conveyor` — spin/travel while running. Text nodes
+is still); `fan` and `conveyor` — turn/travel while running. `valve` takes
+`orientation: v` for vertical lines; `tank` takes a `color` bind/prop to
+recolour the product. Text nodes
 take `color`/`size`/`align`/`weight` props; shapes take
 `fill`/`stroke`/`stroke_width`/`rx`/`dash`. Motion is state, not
-decoration: running equipment spins, flowing lines travel, levels ease —
-and all of it is also legible from color alone (reduced-motion clients
+decoration: fan blades turn slowly, flowing lines and running conveyors
+travel, levels ease — and all of it is also legible from fill and shape
+alone (reduced-motion clients
 drop the animation, not the meaning).
 
 ## The screens travel with the project — the edge serves them

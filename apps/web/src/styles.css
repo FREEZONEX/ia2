@@ -73,6 +73,31 @@
   --sidebar-accent-foreground: var(--selection-foreground);
   --sidebar-border: var(--border);
   --sidebar-ring: var(--ring);
+  /* HMI — high-performance operator graphics on Tier0 neutrals (ISA-101).
+     A gray field and gray equipment; dark "ink" fill marks running / open /
+     on, hollow marks stopped / closed / off. Hue is reserved for abnormal
+     states (alarm, warn), the setpoint marker and the product itself. */
+  --hmi-canvas: #eceef1;
+  --hmi-surface: #fbfbfc;
+  --hmi-line: #8e9298;
+  --hmi-line-strong: #585c62;
+  --hmi-faint: #d6d9dd;
+  --hmi-band: #c3cad2;
+  --hmi-ink: #3a3f46;
+  --hmi-ink-foreground: #ffffff;
+  --hmi-process: #c3d3e1;
+  --hmi-process-line: #56738f;
+  --hmi-setpoint: #2563ab;
+  --hmi-alarm: #c62828;
+  --hmi-alarm-soft: #fbeaea;
+  --hmi-alarm-foreground: #ffffff;
+  --hmi-warn: #c47f00;
+  --hmi-warn-soft: #fbf1df;
+  --hmi-warn-foreground: #2b1c00;
+  --hmi-text-muted: #6b7076;
+  --hmi-series-1: #3b6ea8;
+  --hmi-series-2: #3c8a82;
+  --hmi-series-3: #8a6fb0;
 }
 
 .dark {
@@ -104,6 +129,27 @@
   --chart-3: #ffd16a;
   --chart-4: #cbb1e1;
   --chart-5: #ffaaa7;
+  --hmi-canvas: #0b1117;
+  --hmi-surface: #121920;
+  --hmi-line: #6a737c;
+  --hmi-line-strong: #a9b0b6;
+  --hmi-faint: #253039;
+  --hmi-band: #3b4855;
+  --hmi-ink: #d4d9de;
+  --hmi-ink-foreground: #0b1117;
+  --hmi-process: #26394b;
+  --hmi-process-line: #8fb4d4;
+  --hmi-setpoint: #6ea8ec;
+  --hmi-alarm: #ff7a70;
+  --hmi-alarm-soft: #3a1a1a;
+  --hmi-alarm-foreground: #1a0505;
+  --hmi-warn: #f0b03c;
+  --hmi-warn-soft: #33280f;
+  --hmi-warn-foreground: #241800;
+  --hmi-text-muted: #9aa2a9;
+  --hmi-series-1: #7fb0e8;
+  --hmi-series-2: #6cc5bb;
+  --hmi-series-3: #b9a3dd;
 }
 
 @theme inline {
@@ -162,6 +208,24 @@
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
+  --color-hmi-canvas: var(--hmi-canvas);
+  --color-hmi-surface: var(--hmi-surface);
+  --color-hmi-line: var(--hmi-line);
+  --color-hmi-line-strong: var(--hmi-line-strong);
+  --color-hmi-faint: var(--hmi-faint);
+  --color-hmi-band: var(--hmi-band);
+  --color-hmi-ink: var(--hmi-ink);
+  --color-hmi-ink-foreground: var(--hmi-ink-foreground);
+  --color-hmi-process: var(--hmi-process);
+  --color-hmi-process-line: var(--hmi-process-line);
+  --color-hmi-setpoint: var(--hmi-setpoint);
+  --color-hmi-alarm: var(--hmi-alarm);
+  --color-hmi-alarm-soft: var(--hmi-alarm-soft);
+  --color-hmi-alarm-foreground: var(--hmi-alarm-foreground);
+  --color-hmi-warn: var(--hmi-warn);
+  --color-hmi-warn-soft: var(--hmi-warn-soft);
+  --color-hmi-warn-foreground: var(--hmi-warn-foreground);
+  --color-hmi-text-muted: var(--hmi-text-muted);
   --color-chart-1: var(--chart-1);
   --color-chart-2: var(--chart-2);
   --color-chart-3: var(--chart-3);
@@ -301,7 +365,7 @@ input, textarea { font: inherit; }
 .hmi-spawn-overlay { display: none; }
 @media (prefers-reduced-motion: reduce) { .hmi-spawn { animation: none; } }
 
-/* Live process motion — running equipment spins, flowing lines travel,
+/* Live process motion — fan blades turn, flowing lines travel,
    levels ease between samples. State is legible from stillness vs
    motion at a glance (and legible without it: color/shape carry the
    same states when reduced-motion turns these off). */
@@ -311,31 +375,31 @@ input, textarea { font: inherit; }
   }
 }
 .hmi-spin {
-  animation: hmi-rotate 1.4s linear infinite;
+  animation: hmi-rotate 2.4s linear infinite;
   transform-box: fill-box;
   transform-origin: center;
 }
 @keyframes hmi-travel-x {
   to {
-    background-position-x: 14px;
+    background-position-x: 18px;
   }
 }
 @keyframes hmi-travel-y {
   to {
-    background-position-y: 14px;
+    background-position-y: 18px;
   }
 }
 .hmi-flow {
-  animation: hmi-travel-x 0.45s linear infinite;
+  animation: hmi-travel-x 0.9s linear infinite;
 }
 .hmi-flow-rev {
-  animation: hmi-travel-x 0.45s linear infinite reverse;
+  animation: hmi-travel-x 0.9s linear infinite reverse;
 }
 .hmi-flow-v {
-  animation: hmi-travel-y 0.45s linear infinite;
+  animation: hmi-travel-y 0.9s linear infinite;
 }
 .hmi-flow-v-rev {
-  animation: hmi-travel-y 0.45s linear infinite reverse;
+  animation: hmi-travel-y 0.9s linear infinite reverse;
 }
 .hmi-ease-geom {
   transition:
@@ -434,10 +498,11 @@ input, textarea { font: inherit; }
 .hmi-controls-view [data-hmi-type="alarmlist"] { max-height: 20rem; overflow: auto; }
 .hmi-controls-view :is([data-hmi-type="value"], [data-hmi-type="input"], [data-hmi-type="symbol"][role="button"]) {
   padding: 8px 12px;
-  background: var(--card);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
+  background: var(--hmi-surface);
+  border: 1px solid var(--hmi-faint);
+  border-radius: 10px;
 }
+.hmi-controls-view [data-hmi-type="value"] > div { border-bottom: 0; }
 .hmi-controls-view [data-hmi-type="symbol"][role="button"] {
   display: flex;
   align-items: center;

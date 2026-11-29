@@ -193,14 +193,21 @@ export function colorBinding(
  *  other string passes through as a literal CSS color. Screens SHOULD
  *  speak tokens (they follow theme changes); literals are the escape
  *  hatch for brand/one-off needs. */
+/** Color vocabulary for map outputs and `color` props. `warn` / `alarm`
+ *  resolve to the HMI's own abnormal-state colours (the ones the built-in
+ *  symbols use for alarm badges), `process` is the muted product tone,
+ *  `ink` the "running / open / on" equipment fill — so a mapped colour
+ *  can never drift from what the symbols themselves say. */
 const COLOR_TOKENS: Record<string, string> = {
   ok: "var(--highlight)",
-  warn: "var(--warn)",
-  alarm: "var(--destructive)",
+  warn: "var(--hmi-warn)",
+  alarm: "var(--hmi-alarm)",
   info: "var(--trend)",
   muted: "var(--muted-foreground)",
   fg: "var(--foreground)",
   agent: "var(--agent)",
+  process: "var(--hmi-process-line)",
+  ink: "var(--hmi-ink)",
 }
 
 export function cssColor(c: string): string {

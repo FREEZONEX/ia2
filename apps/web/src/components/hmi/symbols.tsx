@@ -1,14 +1,27 @@
 /**
- * The built-in HMI symbol library — ISA-101 high-performance style on the
- * IA2 design tokens. The discipline every symbol follows: calm neutral
- * outlines in the normal state; colour appears only when it carries state
- * (running/open = --highlight, attention = --warn, fault/alarm =
- * --destructive). No gradients, no gloss, no decoration.
+ * The built-in HMI symbol library — high-performance operator graphics
+ * (ISA-101, the High Performance HMI Handbook) drawn with ISA-5.1 glyph
+ * shapes on the Tier0 neutrals (`--hmi-*` tokens in styles.css).
+ *
+ * One grammar for every symbol:
+ * - Equipment is gray. State is carried by form, not hue: dark "ink" fill
+ *   means running / open / on, a hollow outline means stopped / closed /
+ *   off. No red-green pairs, no gradients, no gloss.
+ * - Hue appears only when it means something: the alarm colour (always
+ *   with the alarm badge, so the state survives colour blindness and
+ *   grayscale screens), the warn colour, the setpoint marker and the
+ *   product itself (a muted steel blue).
+ * - Measured values are IBM Plex Mono with tabular figures; tag numbers
+ *   are small mono captions; descriptive labels are IBM Plex Sans.
+ * - Strokes are 1.5 px, fault outlines 2 px, corners follow the Tier0
+ *   4 px control radius.
  *
  * Contract per symbol (mirrored by the server's /api/hmi-symbols catalog):
  * a `live` map with the resolved numeric value per bind key (null when
  * unresolved), and the node's static `props`.
  */
+
+import { useId } from "react"
 
 import { cn } from "@/lib/utils"
 import { cssColor } from "@/lib/hmi-binding"
@@ -29,6 +42,19 @@ type Props = {
   history?: (number | null)[]
 }
 
+type SymProps = {
+  w: number
+  h: number
+  live: SymbolLive
+  props: Record<string, unknown>
+  liveColor?: string | null
+}
+
+const STROKE = 1.5
+const FAULT_STROKE = 2
+/** Height reserved under a glyph for its tag caption. */
+const TAG_H = 15
+
 const on = (v: number | null | undefined) => (v ?? 0) !== 0
 
 function label(props: Record<string, unknown>): string | null {
@@ -44,6 +70,11 @@ function num(props: Record<string, unknown>, key: string, dflt: number): number 
 function str(props: Record<string, unknown>, key: string): string | null {
   const v = props[key]
   return typeof v === "string" && v.length > 0 ? v : null
+}
+
+/** Compact numeric text: integers stay whole, everything else one decimal. */
+function fmt(v: number): string {
+  return Number.isInteger(v) ? String(v) : v.toFixed(1)
 }
 
 /** Effective accent color for a symbol: live map output, then the static
@@ -63,328 +94,451 @@ export function HmiSymbol({ symbol, w, h, live, props, liveColor, history }: Pro
     case "valve":
       return <Valve w={w} h={h} live={live} props={props} />
     case "pump":
-      return <RoundMachine w={w} h={h} live={live} props={props} kind="pump" />
+      return <Pump w={w} h={h} live={live} props={props} />
     case "motor":
-      return <RoundMachine w={w} h={h} live={live} props={props} kind="motor" />
+      return <Motor w={w} h={h} live={live} props={props} />
     case "pipe_h":
-      return <Pipe live={live} props={{ ...props, orientation: "h" }} liveColor={liveColor} />
+      return <Pipe w={w} h={h} live={live} props={{ ...props, orientation: "h" }} liveColor={liveColor} />
     case "pipe_v":
-      return <Pipe live={live} props={{ ...props, orientation: "v" }} liveColor={liveColor} />
+      return <Pipe w={w} h={h} live={live} props={{ ...props, orientation: "v" }} liveColor={liveColor} />
     case "pipe":
-      return <Pipe live={live} props={props} liveColor={liveColor} />
+      return <Pipe w={w} h={h} live={live} props={props} liveColor={liveColor} />
     case "gauge":
       return <Gauge w={w} h={h} live={live} props={props} />
     case "indicator":
-      return <Indicator live={live} props={props} />
+      return <Indicator w={w} h={h} live={live} props={props} />
     case "setpoint":
-      return <SetpointChip live={live} props={props} />
+      return <SetpointChip w={w} h={h} live={live} props={props} />
     case "analog":
       return <Analog w={w} h={h} live={live} props={props} />
     case "bar":
-      return <Bar h={h} live={live} props={props} liveColor={liveColor} />
+      return <Bar w={w} h={h} live={live} props={props} liveColor={liveColor} />
     case "led":
-      return <Led live={live} props={props} liveColor={liveColor} />
+      return <Led w={w} h={h} live={live} props={props} liveColor={liveColor} />
     case "sparkline":
       return <Sparkline w={w} h={h} live={live} props={props} history={history ?? []} />
     case "fan":
       return <Fan w={w} h={h} live={live} props={props} />
     case "conveyor":
-      return <Conveyor h={h} live={live} props={props} />
+      return <Conveyor w={w} h={h} live={live} props={props} />
     case "switch":
-      return <Switch live={live} props={props} />
+      return <Switch w={w} h={h} live={live} props={props} />
     default:
       // Unknown symbol: visible placeholder, never a silent hole —
       // validate warns about it too.
       return (
-        <div className="flex h-full w-full items-center justify-center rounded border border-dashed border-warn/60 font-mono text-[10px] text-warn">
+        <div className="flex h-full w-full items-center justify-center rounded border border-dashed border-hmi-warn/70 font-mono text-[10px] text-hmi-warn">
           {symbol}?
         </div>
       )
   }
 }
 
-/** Vessel with a live fill (0-100) and an alarm ring. The fill level
- *  eases between samples; a `color` bind/prop recolors the liquid. */
-function Tank({
-  w,
-  h,
-  live,
-  props,
-  liveColor,
-}: {
-  w: number
-  h: number
-  live: SymbolLive
-  props: Record<string, unknown>
-  liveColor?: string | null
-}) {
-  const pct = Math.max(0, Math.min(100, live["value"] ?? 0))
+// ---- shared pieces --------------------------------------------------
+
+/** Tag caption under a glyph: small mono, muted, tracked out like a
+ *  P&ID tag number. */
+function Tag({ text }: { text: string | null }) {
+  if (!text) return null
+  return (
+    <div className="h-[15px] max-w-full truncate pt-[2px] text-center font-mono text-[10px] leading-none tracking-[0.04em] text-hmi-text-muted">
+      {text}
+    </div>
+  )
+}
+
+/** The alarm indicator: a filled rounded square with an exclamation
+ *  mark. Colour plus shape, so an alarm reads on any screen and for any
+ *  viewer (ISA-101 redundant coding). Drawn in SVG user units. */
+function AlarmBadge({ x, y, size = 13 }: { x: number; y: number; size?: number }) {
+  return (
+    <g data-hmi-alarm="true" transform={`translate(${x} ${y})`}>
+      <rect width={size} height={size} rx={2.5} className="fill-hmi-alarm" />
+      <rect x={size / 2 - 0.9} y={size * 0.2} width={1.8} height={size * 0.38} rx={0.9} className="fill-hmi-alarm-foreground" />
+      <circle cx={size / 2} cy={size * 0.76} r={1.05} className="fill-hmi-alarm-foreground" />
+    </g>
+  )
+}
+
+/** HTML twin of AlarmBadge for symbols laid out with CSS boxes. */
+function AlarmBadgeBox({ className }: { className?: string }) {
+  return (
+    <svg data-hmi-alarm="true" width={13} height={13} viewBox="0 0 13 13" className={cn("shrink-0", className)} aria-hidden="true">
+      <rect width={13} height={13} rx={2.5} className="fill-hmi-alarm" />
+      <rect x={5.6} y={2.6} width={1.8} height={4.9} rx={0.9} className="fill-hmi-alarm-foreground" />
+      <circle cx={6.5} cy={9.9} r={1.05} className="fill-hmi-alarm-foreground" />
+    </svg>
+  )
+}
+
+/** Equipment paint by state: ink fill when active, hollow otherwise;
+ *  the outline turns to the alarm colour on fault. */
+function equipment(active: boolean, fault: boolean) {
+  return {
+    body: active ? "fill-hmi-ink" : "fill-hmi-surface",
+    outline: fault ? "stroke-hmi-alarm" : active ? "stroke-hmi-ink" : "stroke-hmi-line-strong",
+    width: fault ? FAULT_STROKE : STROKE,
+    detail: active ? "fill-hmi-ink-foreground" : "fill-hmi-line-strong",
+    detailStroke: active ? "stroke-hmi-ink-foreground" : "stroke-hmi-line-strong",
+  }
+}
+
+/** Glyph box for square equipment symbols: the drawing area above the
+ *  tag caption, and the side of the largest centred square in it. */
+function glyphBox(w: number, h: number, props: Record<string, unknown>) {
+  const gh = Math.max(8, h - (label(props) ? TAG_H : 0))
+  return { gw: w, gh, s: Math.max(8, Math.min(w, gh)) }
+}
+
+// ---- vessels & equipment -------------------------------------------
+
+/** Vertical vessel with dished heads (the P&ID vessel outline). The
+ *  product fills from the bottom in the muted process tone with a crisp
+ *  surface line; a `color` bind/prop recolors the product; ticks mark the
+ *  quarters; `alarm` turns the shell red and adds the alarm badge. */
+function Tank({ w, h, live, props, liveColor }: SymProps) {
+  const clipId = useId()
+  const raw = live["value"]
+  const pct = Math.max(0, Math.min(100, raw ?? 0))
   const alarm = on(live["alarm"])
   const unit = typeof props["unit"] === "string" ? (props["unit"] as string) : "%"
-  const liquid = liveColor ?? str(props, "color")
-  const bodyH = h - 18
-  const fillH = (bodyH - 4) * (pct / 100)
+  const product = liveColor ?? str(props, "color")
+  const { gw, gh } = glyphBox(w, h, props)
+  const pad = alarm ? FAULT_STROKE : STROKE
+  const x0 = pad, x1 = gw - pad, y0 = pad, y1 = gh - pad
+  const head = Math.max(4, Math.min(14, (x1 - x0) * 0.16, (y1 - y0) * 0.2))
+  const rx = (x1 - x0) / 2
+  const shell = `M${x0} ${y0 + head} A${rx} ${head} 0 0 1 ${x1} ${y0 + head} L${x1} ${y1 - head} A${rx} ${head} 0 0 1 ${x0} ${y1 - head} Z`
+  const inner0 = y0 + head * 0.35, inner1 = y1 - head * 0.35
+  const surfaceY = inner1 - (inner1 - inner0) * (pct / 100)
+  const tickX = x1 - 6
   return (
     <div className="flex h-full w-full flex-col items-center">
-      <svg width={w} height={bodyH} viewBox={`0 0 ${w} ${bodyH}`}>
-        <rect
-          x={1}
-          y={1}
-          width={w - 2}
-          height={bodyH - 2}
-          rx={8}
-          className={cn(
-            "fill-card stroke-muted-foreground/60",
-            alarm && "stroke-destructive",
-          )}
-          strokeWidth={alarm ? 2 : 1.5}
-        />
-        <rect
-          x={3}
-          y={bodyH - 3 - fillH}
-          width={w - 6}
-          height={fillH}
-          rx={6}
-          className={cn(
-            "hmi-ease-geom",
-            !liquid && (alarm ? "fill-destructive/20" : "fill-trend/25"),
-          )}
-          style={liquid ? { fill: cssColor(liquid), opacity: 0.3 } : undefined}
-        />
-        <text
-          x={w / 2}
-          y={bodyH / 2 + 4}
-          textAnchor="middle"
-          className="fill-foreground font-mono text-[13px]"
-        >
-          {live["value"] == null ? "—" : `${pct.toFixed(0)}${unit}`}
-        </text>
-      </svg>
-      {label(props) && (
-        <div className="mt-0.5 font-mono text-[10px] text-muted-foreground">
-          {label(props)}
-        </div>
-      )}
-    </div>
-  )
-}
-
-/** Bowtie block valve — filled when open, destructive ring on fault. */
-function Valve({
-  w,
-  h,
-  live,
-  props,
-}: {
-  w: number
-  h: number
-  live: SymbolLive
-  props: Record<string, unknown>
-}) {
-  const openState = on(live["open"])
-  const fault = on(live["fault"])
-  const s = Math.min(w, h - (label(props) ? 14 : 0))
-  const half = s / 2
-  return (
-    <div className="flex h-full w-full flex-col items-center justify-center">
-      <svg width={s} height={s} viewBox={`0 0 ${s} ${s}`}>
+      <svg width={gw} height={gh} viewBox={`0 0 ${gw} ${gh}`} className="overflow-visible">
+        <defs>
+          <clipPath id={clipId}>
+            <path d={shell} />
+          </clipPath>
+        </defs>
+        <path d={shell} className="fill-hmi-surface" />
+        {raw != null && (
+          <g clipPath={`url(#${clipId})`}>
+            <rect
+              x={0}
+              y={surfaceY}
+              width={gw}
+              height={Math.max(0, gh - surfaceY)}
+              className={cn("hmi-ease-geom", !product && "fill-hmi-process")}
+              style={product ? { fill: cssColor(product), fillOpacity: 0.26 } : undefined}
+            />
+            <rect
+              x={0}
+              y={surfaceY - 0.75}
+              width={gw}
+              height={1.5}
+              className={cn("hmi-ease-geom", !product && "fill-hmi-process-line")}
+              style={product ? { fill: cssColor(product) } : undefined}
+            />
+          </g>
+        )}
+        {[25, 50, 75].map((q) => {
+          const y = inner1 - (inner1 - inner0) * (q / 100)
+          return <line key={q} x1={tickX} y1={y} x2={x1 - 1} y2={y} className="stroke-hmi-line" strokeWidth={1} />
+        })}
         <path
-          d={`M2 4 L${half} ${half} L2 ${s - 4} Z M${s - 2} 4 L${half} ${half} L${s - 2} ${s - 4} Z`}
-          className={cn(
-            openState
-              ? "fill-highlight/80 stroke-highlight"
-              : "fill-card stroke-muted-foreground/70",
-            fault && "stroke-destructive",
-          )}
-          strokeWidth={fault ? 2 : 1.5}
+          d={shell}
+          className={cn("fill-none", alarm ? "stroke-hmi-alarm" : "stroke-hmi-line-strong")}
+          strokeWidth={alarm ? FAULT_STROKE : STROKE}
           strokeLinejoin="round"
         />
+        <text
+          x={gw / 2}
+          y={(y0 + y1) / 2 + 4.5}
+          textAnchor="middle"
+          className="fill-foreground stroke-hmi-surface font-mono text-[13px] font-medium tabular-nums"
+          style={{ paintOrder: "stroke", strokeWidth: 3, strokeLinejoin: "round" }}
+        >
+          {raw == null ? "—" : Math.round(pct)}
+          {raw != null && <tspan className="fill-hmi-text-muted text-[10px] font-normal" dx={1.5}>{unit}</tspan>}
+        </text>
+        {alarm && <AlarmBadge x={x1 - 6.5} y={Math.max(0, y0 - 2)} />}
       </svg>
-      {label(props) && (
-        <div className="font-mono text-[10px] text-muted-foreground">
-          {label(props)}
-        </div>
-      )}
+      <Tag text={label(props)} />
     </div>
   )
 }
 
-/** Pump (impeller tick) / motor (M) — filled when running. */
-function RoundMachine({
-  w,
-  h,
-  live,
-  props,
-  kind,
-}: {
-  w: number
-  h: number
-  live: SymbolLive
-  props: Record<string, unknown>
-  kind: "pump" | "motor"
-}) {
+/** ISA-5.1 actuated block valve: bowtie body centred on the line, a stem
+ *  and a diaphragm actuator above. Open = ink body, closed = hollow.
+ *  `orientation: "v"` turns the body for vertical lines. */
+function Valve({ w, h, live, props }: SymProps) {
+  const open = on(live["open"])
+  const fault = on(live["fault"])
+  const vertical = str(props, "orientation") === "v"
+  const { gw, gh, s } = glyphBox(w, h, props)
+  const cx = gw / 2, cy = gh / 2
+  const half = s * 0.42
+  const bodyH = s * 0.27
+  const paint = equipment(open, fault)
+  const body = `M${cx - half} ${cy - bodyH} L${cx} ${cy} L${cx - half} ${cy + bodyH} Z M${cx + half} ${cy - bodyH} L${cx} ${cy} L${cx + half} ${cy + bodyH} Z`
+  const stemTop = cy - s * 0.32
+  const dome = Math.max(3, s * 0.15)
+  return (
+    <div className="flex h-full w-full flex-col items-center">
+      <svg width={gw} height={gh} viewBox={`0 0 ${gw} ${gh}`} className="overflow-visible">
+        <g transform={vertical ? `rotate(90 ${cx} ${cy})` : undefined}>
+          <line x1={cx} y1={cy} x2={cx} y2={stemTop} className={paint.outline} strokeWidth={STROKE} />
+          <path
+            d={`M${cx - dome} ${stemTop} A${dome} ${dome} 0 0 1 ${cx + dome} ${stemTop} Z`}
+            className={cn("fill-hmi-surface", fault ? "stroke-hmi-alarm" : "stroke-hmi-line-strong")}
+            strokeWidth={STROKE}
+            strokeLinejoin="round"
+          />
+          <path d={body} className={cn(paint.body, paint.outline)} strokeWidth={paint.width} strokeLinejoin="round" />
+        </g>
+        {fault && <AlarmBadge x={cx + half - 4} y={Math.max(0, cy - s / 2 - 2)} />}
+      </svg>
+      <Tag text={label(props)} />
+    </div>
+  )
+}
+
+/** ISA-5.1 centrifugal pump: a casing circle with a tangential discharge
+ *  nozzle and a foot. Running = ink casing, stopped = hollow. */
+function Pump({ w, h, live, props }: SymProps) {
   const running = on(live["running"])
   const fault = on(live["fault"])
-  const s = Math.min(w, h - (label(props) ? 14 : 0))
-  const r = s / 2 - 2
+  const { gw, gh, s } = glyphBox(w, h, props)
+  const cx = gw / 2, cy = gh / 2 - s * 0.03
+  const r = s * 0.33
+  const paint = equipment(running, fault)
+  const nozzleH = r * 0.5
+  const casing = `M${cx} ${cy - r} L${cx + r * 1.32} ${cy - r} L${cx + r * 1.32} ${cy - r + nozzleH} L${cx + r * 0.86} ${cy - r + nozzleH} A${r} ${r} 0 1 1 ${cx} ${cy - r} Z`
+  const foot = `M${cx - r * 0.5} ${cy + r * 0.86} L${cx - r * 0.86} ${cy + r * 1.32} L${cx + r * 0.86} ${cy + r * 1.32} L${cx + r * 0.5} ${cy + r * 0.86}`
   return (
-    <div className="flex h-full w-full flex-col items-center justify-center">
-      <svg width={s} height={s} viewBox={`0 0 ${s} ${s}`}>
-        <circle
-          cx={s / 2}
-          cy={s / 2}
-          r={r}
-          className={cn(
-            running
-              ? "fill-highlight/80 stroke-highlight"
-              : "fill-card stroke-muted-foreground/70",
-            fault && "stroke-destructive",
-          )}
-          strokeWidth={fault ? 2 : 1.5}
-        />
-        {kind === "motor" ? (
-          <text
-            x={s / 2}
-            y={s / 2 + 4}
-            textAnchor="middle"
-            className={cn(
-              "font-mono text-[12px] font-bold",
-              running ? "fill-highlight-foreground" : "fill-muted-foreground",
-            )}
-          >
-            M
-          </text>
-        ) : (
-          <path
-            d={`M${s / 2} ${s / 2} L${s / 2 + r * 0.8} ${s / 2 - r * 0.45} M${s / 2} ${s / 2} L${s / 2 - r * 0.2} ${s / 2 - r * 0.85}`}
-            className={cn(
-              "stroke-[1.5]",
-              running
-                ? "hmi-spin stroke-highlight-foreground"
-                : "stroke-muted-foreground",
-            )}
-            strokeLinecap="round"
-          />
-        )}
+    <div className="flex h-full w-full flex-col items-center">
+      <svg width={gw} height={gh} viewBox={`0 0 ${gw} ${gh}`} className="overflow-visible">
+        <path d={foot} className="fill-none stroke-hmi-line-strong" strokeWidth={STROKE} strokeLinejoin="round" />
+        <path d={casing} className={cn(paint.body, paint.outline)} strokeWidth={paint.width} strokeLinejoin="round" />
+        <circle cx={cx} cy={cy} r={Math.max(1.6, r * 0.2)} className={paint.detail} />
+        {fault && <AlarmBadge x={cx + r * 0.7} y={Math.max(0, cy + r * 0.45)} />}
       </svg>
-      {label(props) && (
-        <div className="font-mono text-[10px] text-muted-foreground">
-          {label(props)}
-        </div>
-      )}
+      <Tag text={label(props)} />
     </div>
   )
 }
 
-/** Radial 0-100 gauge — ISA says use sparingly; we oblige with restraint. */
-function Gauge({
-  w,
-  h,
-  live,
-  props,
-}: {
-  w: number
-  h: number
-  live: SymbolLive
-  props: Record<string, unknown>
-}) {
-  const pct = Math.max(0, Math.min(100, live["value"] ?? 0))
-  const s = Math.min(w, h - (label(props) ? 14 : 0))
-  const r = s / 2 - 6
-  const a0 = Math.PI * 0.75
-  const a1 = Math.PI * 0.75 + Math.PI * 1.5 * (pct / 100)
-  const arc = (a: number) => ({
-    x: s / 2 + r * Math.cos(a),
-    y: s / 2 + r * Math.sin(a),
-  })
-  const p0 = arc(a0)
-  const p1 = arc(a1)
-  const large = a1 - a0 > Math.PI ? 1 : 0
+/** ISA-5.1 motor: a circle with "M". Running = ink, stopped = hollow. */
+function Motor({ w, h, live, props }: SymProps) {
+  const running = on(live["running"])
+  const fault = on(live["fault"])
+  const { gw, gh, s } = glyphBox(w, h, props)
+  const cx = gw / 2, cy = gh / 2
+  const r = s * 0.38
+  const paint = equipment(running, fault)
   return (
-    <div className="flex h-full w-full flex-col items-center justify-center">
-      <svg width={s} height={s} viewBox={`0 0 ${s} ${s}`}>
-        <circle
-          cx={s / 2}
-          cy={s / 2}
-          r={r}
-          className="fill-none stroke-muted-foreground/25"
-          strokeWidth={5}
-        />
-        {pct > 0 && (
-          <path
-            d={`M${p0.x} ${p0.y} A${r} ${r} 0 ${large} 1 ${p1.x} ${p1.y}`}
-            className="fill-none stroke-trend"
-            strokeWidth={5}
-            strokeLinecap="round"
-          />
-        )}
+    <div className="flex h-full w-full flex-col items-center">
+      <svg width={gw} height={gh} viewBox={`0 0 ${gw} ${gh}`} className="overflow-visible">
+        <circle cx={cx} cy={cy} r={r} className={cn(paint.body, paint.outline)} strokeWidth={paint.width} />
         <text
-          x={s / 2}
-          y={s / 2 + 5}
+          x={cx}
+          y={cy + r * 0.34}
           textAnchor="middle"
-          className="fill-foreground font-mono text-[14px]"
+          className={cn("font-sans font-semibold", paint.detail)}
+          style={{ fontSize: Math.max(8, r * 0.95) }}
         >
-          {live["value"] == null ? "—" : pct.toFixed(0)}
+          M
         </text>
+        {fault && <AlarmBadge x={cx + r * 0.55} y={Math.max(0, cy - r - 4)} />}
       </svg>
-      {label(props) && (
-        <div className="font-mono text-[10px] text-muted-foreground">
-          {label(props)}
-        </div>
-      )}
+      <Tag text={label(props)} />
     </div>
   )
 }
 
-/** Status dot + label row. Calm gray off; highlight on; destructive alarm. */
-function Indicator({
-  live,
-  props,
-}: {
-  live: SymbolLive
-  props: Record<string, unknown>
-}) {
-  const isOn = on(live["on"])
-  const alarm = on(live["alarm"])
+/** Fan / blower: housing circle with three swept blades that turn slowly
+ *  while running. Running = ink blades, stopped = hollow blades. */
+function Fan({ w, h, live, props }: SymProps) {
+  const running = on(live["running"])
+  const fault = on(live["fault"])
+  const { gw, gh, s } = glyphBox(w, h, props)
+  const c = { x: gw / 2, y: gh / 2 }
+  const r = s * 0.42
+  const blade = `M${c.x} ${c.y} C${c.x - r * 0.34} ${c.y - r * 0.2} ${c.x - r * 0.42} ${c.y - r * 0.74} ${c.x - r * 0.06} ${c.y - r * 0.82} C${c.x + r * 0.22} ${c.y - r * 0.74} ${c.x + r * 0.2} ${c.y - r * 0.3} ${c.x} ${c.y} Z`
   return (
-    <div className="flex h-full w-full items-center gap-2 overflow-hidden">
-      <span
-        className={cn(
-          "size-[10px] shrink-0 rounded-full border",
-          alarm
-            ? "border-destructive bg-destructive"
-            : isOn
-              ? "border-highlight bg-highlight"
-              : "border-muted-foreground/50 bg-transparent",
-        )}
-      />
-      <span
-        className={cn(
-          "truncate font-mono text-[12px]",
-          alarm ? "text-destructive" : "text-foreground",
-        )}
-      >
-        {label(props) ?? "—"}
-      </span>
+    <div className="flex h-full w-full flex-col items-center">
+      <svg width={gw} height={gh} viewBox={`0 0 ${gw} ${gh}`} className="overflow-visible">
+        <circle
+          cx={c.x}
+          cy={c.y}
+          r={r}
+          className={cn("fill-hmi-surface", fault ? "stroke-hmi-alarm" : "stroke-hmi-line-strong")}
+          strokeWidth={fault ? FAULT_STROKE : STROKE}
+        />
+        <g
+          className={cn(running && "hmi-spin")}
+          style={running ? { transformBox: "view-box", transformOrigin: `${c.x}px ${c.y}px` } : undefined}
+        >
+          {[0, 120, 240].map((a) => (
+            <path
+              key={a}
+              d={blade}
+              transform={`rotate(${a} ${c.x} ${c.y})`}
+              className={running ? "fill-hmi-ink stroke-hmi-ink" : "fill-hmi-surface stroke-hmi-line-strong"}
+              strokeWidth={1.2}
+              strokeLinejoin="round"
+            />
+          ))}
+        </g>
+        <circle cx={c.x} cy={c.y} r={Math.max(1.8, r * 0.13)} className={running ? "fill-hmi-ink-foreground stroke-hmi-ink" : "fill-hmi-surface stroke-hmi-line-strong"} strokeWidth={1.2} />
+        {fault && <AlarmBadge x={c.x + r * 0.6} y={Math.max(0, c.y - r - 4)} />}
+      </svg>
+      <Tag text={label(props)} />
     </div>
   )
 }
 
-/** Moving analog indicator — ISA-101's preferred analog display: a
- *  vertical scale with a shaded normal band, a live pointer, and an
- *  optional setpoint tick. Out-of-band values pull attention because the
- *  pointer leaves the band, not because anything flashes. */
-function Analog({
-  w,
-  h,
-  live,
-  props,
-}: {
-  w: number
-  h: number
-  live: SymbolLive
-  props: Record<string, unknown>
-}) {
+/** Belt conveyor in side view: two pulleys and a belt. While running the
+ *  pulleys fill with ink and the cleats travel; `reverse` flips travel. */
+function Conveyor({ w, h, live, props }: SymProps) {
+  const running = on(live["running"])
+  const fault = on(live["fault"])
+  const reverse = props["reverse"] === true
+  const lbl = label(props)
+  const beltH = Math.max(12, Math.min(h - (lbl ? TAG_H : 0), 28))
+  const pulley = beltH - 8
+  const cleats = `repeating-linear-gradient(90deg, var(--hmi-line) 0 1.5px, transparent 1.5px 18px)`
+  return (
+    <div className="flex h-full w-full flex-col items-center justify-center" style={{ width: w }}>
+      <div className="relative w-full" style={{ height: beltH }}>
+        <div
+          className={cn(
+            "absolute inset-0 overflow-hidden rounded-full border bg-hmi-surface",
+            fault ? "border-[2px] border-hmi-alarm" : "border-[1.5px] border-hmi-line-strong",
+          )}
+        >
+          <div
+            className={cn("absolute top-[3px] h-[4px]", running && (reverse ? "hmi-flow-rev" : "hmi-flow"))}
+            style={{ background: cleats, backgroundSize: "18px 100%", left: pulley + 6, right: pulley + 6 }}
+          />
+          <div
+            className="absolute inset-x-0 top-1/2 h-px -translate-y-1/2 bg-hmi-faint"
+            style={{ left: pulley + 6, right: pulley + 6 }}
+          />
+        </div>
+        {[0, 1].map((side) => (
+          <div
+            key={side}
+            className={cn(
+              "absolute top-1/2 -translate-y-1/2 rounded-full border-[1.5px]",
+              running ? "border-hmi-ink bg-hmi-ink" : "border-hmi-line-strong bg-hmi-surface",
+            )}
+            style={{ width: pulley, height: pulley, [side ? "right" : "left"]: 4 }}
+          >
+            <div className={cn("absolute left-1/2 top-1/2 size-[3px] -translate-x-1/2 -translate-y-1/2 rounded-full", running ? "bg-hmi-ink-foreground" : "bg-hmi-line-strong")} />
+          </div>
+        ))}
+        {fault && <AlarmBadgeBox className="absolute -right-1 -top-2" />}
+      </div>
+      <Tag text={lbl} />
+    </div>
+  )
+}
+
+/** Process line. A neutral line; bind `flow` and nonzero travel streaks
+ *  move along it (the sign sets the direction). A `color` bind/prop
+ *  tints the line for product identity. */
+function Pipe({ w, h, live, props, liveColor }: SymProps) {
+  const vertical = str(props, "orientation") === "v"
+  const flow = live["flow"] ?? 0
+  const tinted = liveColor != null || str(props, "color") != null
+  const color = tinted ? accent(liveColor, props, "muted") : "var(--hmi-line)"
+  const thickness = Math.max(3, Math.min(10, vertical ? w : h))
+  const moving = flow !== 0
+  // Travel is a thin streak along the pipe's centre, not a dashed pipe —
+  // in ISA-5.1 a dashed line means a signal, not a process line.
+  const streak = Math.max(1.5, Math.round(thickness * 0.3))
+  const streaks = `repeating-linear-gradient(${vertical ? 180 : 90}deg, color-mix(in oklab, var(--hmi-surface) 80%, transparent) 0 7px, transparent 7px 18px)`
+  return (
+    <div className="flex h-full w-full items-center justify-center">
+      <div
+        className="relative overflow-hidden rounded-full"
+        style={{
+          background: color,
+          width: vertical ? thickness : "100%",
+          height: vertical ? "100%" : thickness,
+        }}
+      >
+        {moving && (
+          <div
+            className={cn(
+              "absolute rounded-full",
+              vertical ? "inset-y-0 left-1/2 -translate-x-1/2" : "inset-x-0 top-1/2 -translate-y-1/2",
+              vertical ? (flow < 0 ? "hmi-flow-v-rev" : "hmi-flow-v") : flow < 0 ? "hmi-flow-rev" : "hmi-flow",
+            )}
+            style={{
+              background: streaks,
+              backgroundSize: vertical ? "100% 18px" : "18px 100%",
+              width: vertical ? streak : undefined,
+              height: vertical ? undefined : streak,
+            }}
+          />
+        )}
+      </div>
+    </div>
+  )
+}
+
+// ---- analog displays ------------------------------------------------
+
+/** Radial 0-100 gauge — ISA-101 prefers linear displays, so the gauge is
+ *  kept quiet: a gray track, an ink value arc, a centred reading. */
+function Gauge({ w, h, live, props }: SymProps) {
+  const raw = live["value"]
+  const pct = Math.max(0, Math.min(100, raw ?? 0))
+  const { gw, gh, s } = glyphBox(w, h, props)
+  const cx = gw / 2, cy = gh / 2 + s * 0.04
+  const r = s / 2 - 6
+  const start = Math.PI * (5 / 6), sweep = Math.PI * (4 / 3)
+  const pt = (a: number, rr = r) => ({ x: cx + rr * Math.cos(a), y: cy + rr * Math.sin(a) })
+  const arc = (a0: number, a1: number) => {
+    const p0 = pt(a0), p1 = pt(a1)
+    return `M${p0.x} ${p0.y} A${r} ${r} 0 ${a1 - a0 > Math.PI ? 1 : 0} 1 ${p1.x} ${p1.y}`
+  }
+  const end = start + sweep * (pct / 100)
+  const unit = str(props, "unit")
+  return (
+    <div className="flex h-full w-full flex-col items-center">
+      <svg width={gw} height={gh} viewBox={`0 0 ${gw} ${gh}`}>
+        <path d={arc(start, start + sweep)} className="fill-none stroke-hmi-faint" strokeWidth={5} strokeLinecap="round" />
+        {[0, 0.5, 1].map((f) => {
+          const a = start + sweep * f
+          const p0 = pt(a, r + 4.5), p1 = pt(a, r + 7.5)
+          return <line key={f} x1={p0.x} y1={p0.y} x2={p1.x} y2={p1.y} className="stroke-hmi-line" strokeWidth={1} />
+        })}
+        {raw != null && pct > 0 && (
+          <path d={arc(start, end)} className="fill-none stroke-hmi-ink" strokeWidth={5} strokeLinecap="round" />
+        )}
+        <text x={cx} y={cy + 5} textAnchor="middle" className="fill-foreground font-mono text-[15px] font-medium tabular-nums">
+          {raw == null ? "—" : Math.round(pct)}
+        </text>
+        {unit && (
+          <text x={cx} y={cy + 18} textAnchor="middle" className="fill-hmi-text-muted font-mono text-[10px]">
+            {unit}
+          </text>
+        )}
+      </svg>
+      <Tag text={label(props)} />
+    </div>
+  )
+}
+
+/** Moving analog indicator — the ISA-101 / High Performance HMI analog
+ *  display: a vertical scale with the normal operating band, a pointer
+ *  with its reading, and a hollow setpoint marker. Leaving the band turns
+ *  pointer and reading to the alarm colour and adds the alarm badge —
+ *  nothing flashes. */
+function Analog({ w, h, live, props }: SymProps) {
   const min = num(props, "min", 0)
   const max = num(props, "max", 100)
   const span = max - min || 1
@@ -392,203 +546,164 @@ function Analog({
   const hi = num(props, "hi", NaN)
   const unit = str(props, "unit") ?? ""
   const lbl = label(props)
-  const svgH = h - (lbl ? 16 : 0)
-  const top = 8
-  const bottom = svgH - 8
-  const railX = 18
-  const yFor = (v: number) =>
-    bottom - ((Math.max(min, Math.min(max, v)) - min) / span) * (bottom - top)
+  const svgH = Math.max(40, h - (lbl ? TAG_H : 0))
+  const top = 10
+  const bottom = svgH - 10
+  const railX = Math.min(30, Math.max(22, w * 0.3))
+  const railW = 8
+  const yFor = (v: number) => bottom - ((Math.max(min, Math.min(max, v)) - min) / span) * (bottom - top)
   const v = live["value"]
   const sp = live["sp"]
-  const inBand =
-    v == null || !Number.isFinite(lo) || !Number.isFinite(hi)
-      ? true
-      : v >= lo && v <= hi
+  const banded = Number.isFinite(lo) && Number.isFinite(hi)
+  const inBand = v == null || !banded ? true : v >= lo && v <= hi
   return (
     <div className="flex h-full w-full flex-col items-center">
-      <svg width={w} height={svgH} viewBox={`0 0 ${w} ${svgH}`}>
-        <line
-          x1={railX}
-          y1={top}
-          x2={railX}
-          y2={bottom}
-          className="stroke-muted-foreground/40"
-          strokeWidth={2}
-        />
-        {Number.isFinite(lo) && Number.isFinite(hi) && (
+      <svg width={w} height={svgH} viewBox={`0 0 ${w} ${svgH}`} className="overflow-visible">
+        <text x={railX - railW / 2 - 4} y={top + 3} textAnchor="end" className="fill-hmi-text-muted font-mono text-[9px] tabular-nums">{fmt(max)}</text>
+        <text x={railX - railW / 2 - 4} y={bottom + 3} textAnchor="end" className="fill-hmi-text-muted font-mono text-[9px] tabular-nums">{fmt(min)}</text>
+        <rect x={railX - railW / 2} y={top} width={railW} height={bottom - top} rx={railW / 2} className="fill-hmi-faint" />
+        {banded && (
           <rect
-            x={railX - 5}
+            x={railX - railW / 2}
             y={yFor(hi)}
-            width={10}
+            width={railW}
             height={Math.max(0, yFor(lo) - yFor(hi))}
-            className="fill-muted-foreground/20"
-            rx={2}
+            rx={1.5}
+            className="fill-hmi-band"
           />
         )}
         {sp != null && (
-          <line
-            x1={railX - 8}
-            y1={yFor(sp)}
-            x2={railX + 8}
-            y2={yFor(sp)}
-            className="stroke-trend"
-            strokeWidth={2}
-          />
-        )}
-        {v != null && (
-          <g className="hmi-ease-transform" transform={`translate(0 ${yFor(v)})`}>
+          <g className="hmi-ease-transform" transform={`translate(0 ${yFor(sp)})`}>
+            <line x1={railX - railW / 2 - 1} y1={0} x2={railX + railW / 2 + 1} y2={0} className="stroke-hmi-setpoint" strokeWidth={1.5} />
             <path
-              d={`M${railX - 12} 0 L${railX - 4} -5 L${railX - 4} 5 Z`}
-              className={cn(inBand ? "fill-foreground" : "fill-destructive")}
+              d={`M${railX - railW / 2 - 10} -4.5 L${railX - railW / 2 - 3} 0 L${railX - railW / 2 - 10} 4.5 Z`}
+              className="fill-hmi-surface stroke-hmi-setpoint"
+              strokeWidth={1.5}
+              strokeLinejoin="round"
             />
-            <text
-              x={railX + 14}
-              y={4}
-              className={cn(
-                "font-mono text-[12px]",
-                inBand ? "fill-foreground" : "fill-destructive",
-              )}
-            >
-              {v.toFixed(Number.isInteger(v) ? 0 : 1)}
-              {unit}
-            </text>
           </g>
         )}
-        {v == null && (
-          <text x={railX + 14} y={(top + bottom) / 2} className="fill-muted-foreground font-mono text-[12px]">
+        {v != null ? (
+          <g className="hmi-ease-transform" transform={`translate(0 ${yFor(v)})`}>
+            <path
+              d={`M${railX + railW / 2 + 2} 0 L${railX + railW / 2 + 10} -5.5 L${railX + railW / 2 + 10} 5.5 Z`}
+              className={inBand ? "fill-hmi-ink" : "fill-hmi-alarm"}
+              strokeLinejoin="round"
+            />
+            <text
+              x={railX + railW / 2 + 14}
+              y={4.5}
+              className={cn("font-mono text-[13px] font-medium tabular-nums", inBand ? "fill-foreground" : "fill-hmi-alarm")}
+            >
+              {fmt(v)}
+              {unit && <tspan className="fill-hmi-text-muted text-[10px] font-normal" dx={2}>{unit}</tspan>}
+            </text>
+            {!inBand && <AlarmBadge x={railX + railW / 2 + 14} y={-21} size={12} />}
+          </g>
+        ) : (
+          <text x={railX + railW / 2 + 14} y={(top + bottom) / 2 + 4} className="fill-hmi-text-muted font-mono text-[13px]">
             —
           </text>
         )}
       </svg>
-      {lbl && (
-        <div className="font-mono text-[10px] text-muted-foreground">{lbl}</div>
-      )}
+      <Tag text={lbl} />
     </div>
   )
 }
 
-/** Linear fill bar, horizontal or vertical. */
-function Bar({
-  h,
-  live,
-  props,
-  liveColor,
-}: {
-  h: number
-  live: SymbolLive
-  props: Record<string, unknown>
-  liveColor?: string | null
-}) {
+/** Linear fill bar, horizontal or vertical: a gray track, the product
+ *  tone (or a `color` bind/prop) as the fill, the reading in mono. */
+function Bar({ w, h, live, props, liveColor }: SymProps) {
   const min = num(props, "min", 0)
   const max = num(props, "max", 100)
   const span = max - min || 1
   const vertical = str(props, "orientation") === "v"
   const v = live["value"]
-  const frac =
-    v == null ? 0 : Math.max(0, Math.min(1, (v - min) / span))
-  const fill = accent(liveColor, props, "info")
+  const frac = v == null ? 0 : Math.max(0, Math.min(1, (v - min) / span))
+  const tinted = liveColor != null || str(props, "color") != null
+  const fill = tinted ? accent(liveColor, props, "info") : "var(--hmi-process-line)"
   const unit = str(props, "unit") ?? ""
   const lbl = label(props)
-  const text = v == null ? "—" : `${v.toFixed(Number.isInteger(v) ? 0 : 1)}${unit}`
-  const barH = vertical ? h - (lbl ? 16 : 0) - 16 : undefined
-  return (
-    <div
-      className={cn(
-        "flex h-full w-full gap-1.5",
-        vertical ? "flex-col items-center" : "flex-col justify-center",
-      )}
-    >
-      {!vertical && (lbl || true) && (
-        <div className="flex items-baseline justify-between">
-          {lbl && (
-            <span className="font-mono text-[10px] text-muted-foreground">{lbl}</span>
-          )}
-          <span className="font-mono text-[11px] text-foreground">{text}</span>
-        </div>
-      )}
-      {vertical ? (
-        <>
-          <span className="font-mono text-[11px] text-foreground">{text}</span>
-          <div
-            className="w-[14px] overflow-hidden rounded-full bg-muted-foreground/15"
-            style={{ height: barH }}
-          >
-            <div
-              className="hmi-ease-size w-full rounded-full"
-              style={{
-                height: `${frac * 100}%`,
-                marginTop: `${(1 - frac) * 100}%`,
-                background: fill,
-              }}
-            />
-          </div>
-          {lbl && (
-            <span className="font-mono text-[10px] text-muted-foreground">{lbl}</span>
-          )}
-        </>
-      ) : (
-        <div className="h-[10px] w-full overflow-hidden rounded-full bg-muted-foreground/15">
-          <div
-            className="hmi-ease-size h-full rounded-full"
-            style={{ width: `${frac * 100}%`, background: fill }}
-          />
-        </div>
-      )}
-    </div>
+  const reading = (
+    <span className="font-mono text-[12px] font-medium tabular-nums text-foreground">
+      {v == null ? "—" : fmt(v)}
+      {v != null && unit && <span className="ml-0.5 text-[10px] font-normal text-hmi-text-muted">{unit}</span>}
+    </span>
   )
-}
-
-/** Headline numeric readout — dark plate, large mono digits. Bind
- *  `color` (with a map) to state-color the digits. */
-function Led({
-  live,
-  props,
-  liveColor,
-}: {
-  live: SymbolLive
-  props: Record<string, unknown>
-  liveColor?: string | null
-}) {
-  const v = live["value"]
-  const unit = str(props, "unit") ?? ""
-  const lbl = label(props)
-  const color = liveColor ?? str(props, "color")
-  return (
-    <div className="flex h-full w-full flex-col justify-center overflow-hidden rounded-md border border-border bg-[#14181c] px-3 py-1.5">
-      {lbl && (
-        <div className="font-mono text-[9px] uppercase tracking-wider text-[#9aa39b]">
-          {lbl}
+  if (vertical) {
+    const trackH = Math.max(16, h - (lbl ? TAG_H : 0) - 22)
+    return (
+      <div className="flex h-full w-full flex-col items-center" style={{ width: w }}>
+        <div className="flex h-[18px] items-end">{reading}</div>
+        <div className="relative mt-1 w-[12px] overflow-hidden rounded-[3px] bg-hmi-faint" style={{ height: trackH }}>
+          <div
+            className="hmi-ease-size absolute inset-x-0 bottom-0"
+            style={{ height: `${frac * 100}%`, background: fill }}
+          />
+          {[0.25, 0.5, 0.75].map((q) => (
+            <div key={q} className="absolute inset-x-0 h-px bg-hmi-surface/80" style={{ bottom: `${q * 100}%` }} />
+          ))}
         </div>
-      )}
-      <div className="flex items-baseline gap-1.5">
-        <span
-          className="font-mono text-[26px] font-semibold leading-tight"
-          style={{ color: color ? cssColor(color) : "#f4f6f3" }}
-        >
-          {v == null ? "—" : v.toFixed(Number.isInteger(v) ? 0 : 1)}
-        </span>
-        {unit && <span className="font-mono text-[11px] text-[#9aa39b]">{unit}</span>}
+        <Tag text={lbl} />
+      </div>
+    )
+  }
+  return (
+    <div className="flex h-full w-full flex-col justify-center gap-1.5">
+      <div className="flex min-w-0 items-baseline justify-between gap-2">
+        <span className="truncate font-sans text-[11px] text-hmi-text-muted">{lbl ?? ""}</span>
+        {reading}
+      </div>
+      <div className="relative h-[8px] w-full overflow-hidden rounded-[3px] bg-hmi-faint">
+        <div className="hmi-ease-size absolute inset-y-0 left-0" style={{ width: `${frac * 100}%`, background: fill }} />
+        {[0.25, 0.5, 0.75].map((q) => (
+          <div key={q} className="absolute inset-y-0 w-px bg-hmi-surface/80" style={{ left: `${q * 100}%` }} />
+        ))}
       </div>
     </div>
   )
 }
 
-/** Inline mini-trend: the recent history of one bound variable, no axes. */
+/** Headline numeric readout on a quiet plate: a tracked caption, large
+ *  mono figures, a muted unit. Bind `color` (with a map) to state-colour
+ *  the figures. */
+function Led({ w, h, live, props, liveColor }: SymProps) {
+  const v = live["value"]
+  const unit = str(props, "unit") ?? ""
+  const lbl = label(props)
+  const color = liveColor ?? str(props, "color")
+  const size = Math.max(16, Math.min(30, h * 0.4, w / 6))
+  return (
+    <div className="flex h-full w-full flex-col justify-center overflow-hidden rounded-[6px] border border-hmi-faint bg-hmi-surface px-3.5 py-2">
+      {lbl && (
+        <div className="truncate font-sans text-[10px] font-medium uppercase tracking-[0.08em] text-hmi-text-muted">
+          {lbl}
+        </div>
+      )}
+      <div className="flex items-baseline gap-1.5">
+        <span
+          className="font-mono font-semibold leading-tight tracking-[-0.01em] tabular-nums"
+          style={{ fontSize: size, color: color ? cssColor(color) : "var(--foreground)" }}
+        >
+          {v == null ? "—" : fmt(v)}
+        </span>
+        {unit && <span className="font-mono text-[11px] text-hmi-text-muted">{unit}</span>}
+      </div>
+    </div>
+  )
+}
+
+/** Inline mini-trend: the recent history of one bound variable with a
+ *  quiet baseline and the latest sample marked. */
 function Sparkline({
   w,
   h,
   live,
   props,
   history,
-}: {
-  w: number
-  h: number
-  live: SymbolLive
-  props: Record<string, unknown>
-  history: (number | null)[]
-}) {
+}: SymProps & { history: (number | null)[] }) {
   const lbl = label(props)
-  const svgH = h - (lbl ? 14 : 0)
+  const svgH = Math.max(12, h - (lbl ? 16 : 0))
   const segments = sampleSegments(history)
   const readings = segments.flatMap(run => run.map(p => p.value))
   let lo = readings.length ? Math.min(...readings) : 0
@@ -598,25 +713,25 @@ function Sparkline({
     hi += 1
   }
   const step = w / Math.max(1, history.length - 1)
+  const y = (value: number) => svgH - 4 - ((value - lo) / (hi - lo)) * (svgH - 8)
   const d = segments.map(run => run
-    .map(
-      ({ index, value }, i) =>
-        `${i === 0 ? "M" : "L"}${(index * step).toFixed(1)} ${(
-          svgH - 3 - ((value - lo) / (hi - lo)) * (svgH - 6)
-        ).toFixed(1)}`,
-    )
+    .map(({ index, value }, i) => `${i === 0 ? "M" : "L"}${(index * step).toFixed(1)} ${y(value).toFixed(1)}`)
     .join(" ")).join(" ")
+  const lastRun = segments[segments.length - 1]
+  const last = lastRun?.[lastRun.length - 1]
   const v = live["value"]
   return (
     <div className="flex h-full w-full flex-col">
-      <svg width={w} height={svgH} viewBox={`0 0 ${w} ${svgH}`}>
-        <path d={d} className="fill-none stroke-trend" strokeWidth={1.5} />
+      <svg width={w} height={svgH} viewBox={`0 0 ${w} ${svgH}`} className="overflow-visible">
+        <line x1={0} y1={svgH - 0.5} x2={w} y2={svgH - 0.5} className="stroke-hmi-faint" strokeWidth={1} />
+        <path d={d} className="fill-none stroke-hmi-line-strong" strokeWidth={1.5} strokeLinejoin="round" strokeLinecap="round" />
+        {last && <circle cx={last.index * step} cy={y(last.value)} r={2.5} className="fill-hmi-ink" />}
       </svg>
       {lbl && (
-        <div className="flex items-baseline justify-between font-mono text-[10px] text-muted-foreground">
-          <span>{lbl}</span>
-          <span className="text-foreground">
-            {v == null ? "—" : v.toFixed(Number.isInteger(v) ? 0 : 1)}
+        <div className="flex h-4 items-baseline justify-between gap-2 pt-0.5">
+          <span className="truncate font-sans text-[11px] text-hmi-text-muted">{lbl}</span>
+          <span className="font-mono text-[12px] font-medium tabular-nums text-foreground">
+            {v == null ? "—" : fmt(v)}
           </span>
         </div>
       )}
@@ -624,226 +739,92 @@ function Sparkline({
   )
 }
 
-/** Process line. Bind `flow`: nonzero animates travel (sign sets the
- *  direction); zero/unbound renders the familiar static line. */
-function Pipe({
-  live,
-  props,
-  liveColor,
-}: {
-  live: SymbolLive
-  props: Record<string, unknown>
-  liveColor?: string | null
-}) {
-  const vertical = str(props, "orientation") === "v"
-  const flow = live["flow"] ?? 0
-  const color = accent(liveColor, props, "muted")
-  const moving = flow !== 0
-  const base = vertical ? "h-full w-[6px]" : "h-[6px] w-full"
-  if (!moving) {
-    return (
-      <div
-        className={cn(base, "rounded-full")}
-        style={{ background: color === cssColor("muted") ? "color-mix(in oklab, var(--muted-foreground) 30%, transparent)" : color }}
-      />
-    )
-  }
-  const grad = vertical
-    ? `repeating-linear-gradient(180deg, ${color} 0 6px, transparent 6px 14px)`
-    : `repeating-linear-gradient(90deg, ${color} 0 6px, transparent 6px 14px)`
-  return (
-    <div className={cn(base, "relative overflow-hidden rounded-full")}>
-      <div
-        className="absolute inset-0 rounded-full"
-        style={{ background: "color-mix(in oklab, var(--muted-foreground) 18%, transparent)" }}
-      />
-      <div
-        className={cn(
-          "absolute inset-0",
-          vertical
-            ? flow < 0
-              ? "hmi-flow-v-rev"
-              : "hmi-flow-v"
-            : flow < 0
-              ? "hmi-flow-rev"
-              : "hmi-flow",
-        )}
-        style={{ background: grad, backgroundSize: vertical ? "6px 14px" : "14px 6px" }}
-      />
-    </div>
-  )
-}
+// ---- status & controls ---------------------------------------------
 
-/** Fan / blower — three blades, spinning while running. */
-function Fan({
-  w,
-  h,
-  live,
-  props,
-}: {
-  w: number
-  h: number
-  live: SymbolLive
-  props: Record<string, unknown>
-}) {
-  const running = on(live["running"])
-  const fault = on(live["fault"])
-  const s = Math.min(w, h - (label(props) ? 14 : 0))
-  const c = s / 2
-  const r = s / 2 - 2
-  const blade = (angle: number) =>
-    `rotate(${angle} ${c} ${c})`
+/** Status lamp + label. Off = hollow ring, on = ink dot, alarm = the
+ *  alarm badge in place of the lamp (shape and colour both change). */
+function Indicator({ live, props }: SymProps) {
+  const isOn = on(live["on"])
+  const alarm = on(live["alarm"])
   return (
-    <div className="flex h-full w-full flex-col items-center justify-center">
-      <svg width={s} height={s} viewBox={`0 0 ${s} ${s}`}>
-        <circle
-          cx={c}
-          cy={c}
-          r={r}
-          className={cn(
-            "fill-card",
-            fault
-              ? "stroke-destructive"
-              : running
-                ? "stroke-highlight"
-                : "stroke-muted-foreground/70",
-          )}
-          strokeWidth={fault ? 2 : 1.5}
-        />
-        <g className={cn(running && "hmi-spin")}>
-          {[0, 120, 240].map((a) => (
-            <ellipse
-              key={a}
-              cx={c}
-              cy={c - r * 0.45}
-              rx={r * 0.22}
-              ry={r * 0.42}
-              transform={blade(a)}
-              className={cn(
-                running ? "fill-highlight/80" : "fill-muted-foreground/40",
-              )}
-            />
-          ))}
-          <circle cx={c} cy={c} r={r * 0.16} className="fill-muted-foreground" />
-        </g>
-      </svg>
-      {label(props) && (
-        <div className="font-mono text-[10px] text-muted-foreground">
-          {label(props)}
-        </div>
+    <div className="flex h-full w-full items-center gap-2 overflow-hidden">
+      {alarm ? (
+        <AlarmBadgeBox />
+      ) : (
+        <svg width={13} height={13} viewBox="0 0 13 13" className="shrink-0" aria-hidden="true">
+          <circle
+            cx={6.5}
+            cy={6.5}
+            r={isOn ? 5 : 4.5}
+            className={isOn ? "fill-hmi-ink" : "fill-none stroke-hmi-line-strong"}
+            strokeWidth={1.5}
+          />
+        </svg>
       )}
-    </div>
-  )
-}
-
-/** Belt conveyor, side view — stripes travel while running. */
-function Conveyor({
-  h,
-  live,
-  props,
-}: {
-  h: number
-  live: SymbolLive
-  props: Record<string, unknown>
-}) {
-  const running = on(live["running"])
-  const fault = on(live["fault"])
-  const reverse = props["reverse"] === true
-  const lbl = label(props)
-  const beltH = Math.min(h - (lbl ? 14 : 0), 28)
-  const stripes = `repeating-linear-gradient(90deg, color-mix(in oklab, var(--muted-foreground) 35%, transparent) 0 3px, transparent 3px 12px)`
-  return (
-    <div className="flex h-full w-full flex-col items-center justify-center">
-      <div
+      <span
         className={cn(
-          "relative w-full overflow-hidden rounded-full border",
-          fault
-            ? "border-destructive"
-            : running
-              ? "border-highlight"
-              : "border-muted-foreground/50",
+          "truncate font-sans text-[12px]",
+          alarm ? "font-medium text-hmi-alarm" : isOn ? "text-foreground" : "text-hmi-text-muted",
         )}
-        style={{ height: beltH }}
       >
-        <div
-          className={cn(
-            "absolute inset-0",
-            running && (reverse ? "hmi-flow-rev" : "hmi-flow"),
-          )}
-          style={{ background: stripes, backgroundSize: "12px 100%" }}
-        />
-        <div className="absolute left-[6px] top-1/2 size-[10px] -translate-y-1/2 rounded-full border border-muted-foreground/60" />
-        <div className="absolute right-[6px] top-1/2 size-[10px] -translate-y-1/2 rounded-full border border-muted-foreground/60" />
-      </div>
-      {lbl && (
-        <div className="mt-0.5 font-mono text-[10px] text-muted-foreground">{lbl}</div>
-      )}
+        {label(props) ?? "—"}
+      </span>
     </div>
   )
 }
 
-/** Rocker switch — a STATE toggle, visually distinct from a momentary
- *  button (RFC #33-C1): pill track, sliding thumb, ON/OFF captions.
- *  Pair with an `action.tap` toggle; bind `on` to the state it shows. */
-function Switch({
-  live,
-  props,
-}: {
-  live: SymbolLive
-  props: Record<string, unknown>
-}) {
+/** Maintained switch — a STATE toggle, visually distinct from a
+ *  momentary button (RFC #33-C1): track and thumb, the state word in
+ *  mono. On = ink track. Pair with an `action.tap` toggle; bind `on` to
+ *  the state it shows. */
+function Switch({ live, props }: SymProps) {
   const isOn = on(live["on"])
   const onText = str(props, "on_text") ?? "ON"
   const offText = str(props, "off_text") ?? "OFF"
   const lbl = label(props)
   return (
-    <div className="flex h-full w-full items-center gap-2 overflow-hidden">
+    <div className="flex h-full w-full items-center gap-2.5 overflow-hidden">
       <div
         className={cn(
-          "relative h-[22px] w-[44px] shrink-0 rounded-full border transition-colors",
-          isOn ? "border-highlight bg-highlight/80" : "border-border bg-muted",
+          "relative h-[20px] w-[36px] shrink-0 rounded-full border transition-colors",
+          isOn ? "border-hmi-ink bg-hmi-ink" : "border-hmi-line/60 bg-hmi-faint",
         )}
       >
         <div
-          className="absolute top-[2px] size-[16px] rounded-full bg-background shadow"
-          style={{ left: isOn ? 24 : 2, transition: "left 0.2s ease" }}
+          className="absolute top-[1px] size-[16px] rounded-full bg-hmi-surface shadow-[0_1px_2px_rgb(5_11_20/0.25)]"
+          style={{ left: isOn ? 17 : 1, transition: "left 0.18s ease" }}
         />
       </div>
       <span
         className={cn(
-          "font-mono text-[11px]",
-          isOn ? "text-foreground" : "text-muted-foreground",
+          "font-mono text-[11px] font-medium tracking-[0.04em]",
+          isOn ? "text-foreground" : "text-hmi-text-muted",
         )}
       >
         {isOn ? onText : offText}
       </span>
       {lbl && (
-        <span className="ml-auto truncate font-mono text-[10px] text-muted-foreground">
-          {lbl}
-        </span>
+        <span className="ml-auto truncate font-sans text-[12px] text-hmi-text-muted">{lbl}</span>
       )}
     </div>
   )
 }
 
-/** Read-only setpoint chip. */
-function SetpointChip({
-  live,
-  props,
-}: {
-  live: SymbolLive
-  props: Record<string, unknown>
-}) {
+/** Read-only setpoint chip: an SP tag, the label, the target value. */
+function SetpointChip({ live, props }: SymProps) {
   const unit = typeof props["unit"] === "string" ? (props["unit"] as string) : ""
   const v = live["value"]
   return (
-    <div className="flex h-full w-full items-center justify-between gap-2 rounded border border-border bg-card px-2">
-      <span className="truncate font-mono text-[11px] text-muted-foreground">
-        {label(props) ?? "SP"}
+    <div className="flex h-full w-full items-center gap-2 overflow-hidden rounded-[4px] border border-hmi-faint bg-hmi-surface pl-1.5 pr-2.5">
+      <span className="shrink-0 rounded-[3px] border border-hmi-setpoint/40 px-1 font-mono text-[9px] font-medium leading-[14px] tracking-[0.06em] text-hmi-setpoint">
+        SP
       </span>
-      <span className="font-mono text-[12px] text-foreground">
+      <span className="min-w-0 flex-1 truncate font-sans text-[11px] text-hmi-text-muted">
+        {label(props) ?? ""}
+      </span>
+      <span className="font-mono text-[12px] font-medium tabular-nums text-foreground">
         {v == null ? "—" : v}
-        {unit && <span className="ml-0.5 text-muted-foreground">{unit}</span>}
+        {unit && <span className="ml-0.5 text-[10px] font-normal text-hmi-text-muted">{unit}</span>}
       </span>
     </div>
   )
