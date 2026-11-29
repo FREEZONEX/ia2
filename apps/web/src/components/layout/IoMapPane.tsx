@@ -1,3 +1,4 @@
+import { Table } from "@/components/ui/table"
 import { Plus, Save, Trash2 } from "@/components/ui/icons"
 import { useEffect, useMemo, useState } from "react"
 
@@ -119,12 +120,12 @@ export function IoMapPane() {
           </>
         }
       />
-      <div className="flex-1 overflow-auto p-4">
+      <div className="min-h-0 flex-1 overflow-auto px-4 pb-6 md:px-6">
         {draft.mappings.length === 0 ? (
           <EmptyState title="No variable bindings" description="Add a mapping, then choose a program variable and the device channel it reads or writes." actions={<Button size="sm" onClick={add}><Plus className="size-4" /> Add mapping</Button>} />
         ) : (
           <div className="min-w-0 overflow-x-auto">
-            <table className="ia2-table w-full min-w-[640px]">
+            <Table className="ia2-table w-full min-w-[640px]">
               <thead className="text-xs text-muted-foreground">
                 <tr className="border-b border-border">
                   <th className="px-2 py-1.5 text-left">Application</th>
@@ -152,7 +153,7 @@ export function IoMapPane() {
                   />
                 ))}
               </tbody>
-            </table>
+            </Table>
           </div>
         )}
       </div>

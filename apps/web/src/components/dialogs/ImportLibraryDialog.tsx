@@ -208,7 +208,7 @@ export function ImportLibraryDialog(props: Props) {
           >
             Import all
           </Button>
-          <Button
+          <Button variant="primary"
             disabled={!lib || selected.size === 0 || submitting}
             onClick={() => void submit([...selected])}
           >

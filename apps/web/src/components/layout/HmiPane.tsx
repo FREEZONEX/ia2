@@ -132,26 +132,28 @@ export function HmiPane() {
       {checkError && <div role="alert" className="border-b border-border px-4 py-2 text-xs text-destructive">{checkError}</div>}
 
       {mode === "arrange" && <HmiPalette path={currentHmi} doc={doc} />}
-      <div className="flex min-h-0 flex-1">
-        <div className="min-w-0 flex-1">
-          <HmiHostProvider value={host}>
-            <HmiCanvas
+      <div className="ia2-hmi-workarea min-h-0 flex-1">
+        <div className="ia2-hmi-panes flex h-full min-h-0">
+          <div className="min-h-0 min-w-0 flex-1">
+            <HmiHostProvider value={host}>
+              <HmiCanvas
+                path={currentHmi}
+                mode={mode}
+                selected={selected}
+                onSelect={setSelected}
+                onDocLoaded={setDoc}
+              />
+            </HmiHostProvider>
+          </div>
+          {selectedNode && mode === "arrange" && (
+            <HmiInspector
               path={currentHmi}
-              mode={mode}
-              selected={selected}
-              onSelect={setSelected}
-              onDocLoaded={setDoc}
+              node={selectedNode}
+              variables={variables}
+              onClose={() => setSelected(null)}
             />
-          </HmiHostProvider>
+          )}
         </div>
-        {selectedNode && mode === "arrange" && (
-          <HmiInspector
-            path={currentHmi}
-            node={selectedNode}
-            variables={variables}
-            onClose={() => setSelected(null)}
-          />
-        )}
       </div>
     </main>
   )
@@ -167,7 +169,7 @@ function ModeSwitch({
   const btn = (m: CanvasMode, icon: React.ReactNode, label: string) => (
     <Button
       size="sm"
-      variant={mode === m ? "highlight" : "ghost"}
+      variant={mode === m ? "secondary" : "ghost"}
       aria-pressed={mode === m}
       type="button"
       onClick={() => onChange(m)}
@@ -182,7 +184,7 @@ function ModeSwitch({
     </Button>
   )
   return (
-    <div className="flex items-center gap-1" role="group" aria-label="HMI mode">
+    <div className="flex items-center gap-1 rounded-md border border-border p-0.5" role="group" aria-label="HMI mode">
       {btn("operate", <MousePointerClick className="size-3" />, "Operate")}
       {btn("arrange", <Hand className="size-3" />, "Arrange")}
     </div>

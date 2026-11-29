@@ -7,29 +7,35 @@ The HTTP API remains the authority for behavior.
 
 ## Visual language
 
-Use white and neutral gray surfaces, near-black primary actions, 4 px control
-radii and restrained separators. Establish hierarchy through spacing, alignment
-and type before adding borders. Avoid nested cards, decorative gradients,
-uppercase micro-labels and oversized empty states.
+Use white and neutral surfaces, 4 px control radii and a lime page action.
+Dialog submissions use the primary button. The selected navigation item has
+a neutral background. Use the line variant of Tier0 tabs for peer views.
 
-Body text is 13 px; supporting text is 12 px. Use IBM Plex Sans for interface
-text and IBM Plex Mono for source code, identifiers, addresses and measured
-values. The source editor uses 14 px type with 22 px line height. Standard table
-rows are 36 px. Controls must retain visible keyboard focus and useful names.
-
-Carbon is the product icon family, exposed through the shared icon module.
-Bundle icons, Plex font files, Monaco and its worker with the application.
-Opening the editor or HMI must not require a CDN. CJK text uses available local
-font fallbacks; the presence of a font in the fallback stack does not mean it
-is bundled.
+Inter sets the 30 px page title and section headings. IBM Plex Sans sets the
+14 px interface and 12 px captions. IBM Plex Mono sets code, identifiers and
+measured values. Source remains 14 px with 22 px line height. Standard controls
+are 32 px, form inputs are 36 px and data rows are 40 px. Bundle these fonts,
+Lucide icons, Monaco and its worker with the application. CJK uses local system
+fonts. Keep actions named and keyboard focus visible.
 
 ## Workbench and state
 
-The project explorer organizes sources, tasks, devices, mappings and screens.
-The center is the selected editor or configuration view. Monitor sits below it,
-initially around one third of the available height. Both panels have visible
-collapse controls and remember their sizes. The collapsed Monitor keeps a
-40 px status header and continues receiving live status.
+The 240 px project sidebar groups resources by logic, field connections and
+runtime or panels. It contains project switching, search and appearance.
+The desktop explorer collapses to a 64 px rail. Below 768 px it opens in a
+modal sheet. Moving across this breakpoint preserves open forms. Quick open
+also reaches the task schedule and I/O mapping.
+
+The editor and Variables tabs share the full width. The editor is labeled Source
+for Structured Text and Diagram for LD, FBD and SFC. The variable table
+lists declarations from the saved file and links mapped channels to their
+devices. Switching tabs retains the editor and its draft.
+
+On a fresh workspace the idle Monitor occupies a 40 px strip. It opens on the
+first confirmed run and keeps the last snapshot on stop. Resizing or toggling
+the dock records a manual layout. Focus Monitor gives the existing live monitor
+the whole work area, retaining its filter, trends and the editor draft.
+The controller status and Stop action stay in reach in either view.
 
 Use one pane header for the title, context and primary action. Configuration
 forms use aligned fields; channel and variable lists use tables. Empty states
@@ -80,9 +86,9 @@ charts, scrollbars and editor colors while preserving state meanings.
 
 Where the Windows desktop host is present, its background and title bar follow
 the applied web theme, with a fixed caption color matching the page surface.
-The native caption owns the application icon and name; the web content beneath
-it uses a 40 px project toolbar with 8 px gaps and does not repeat that branding.
-The browser interface retains its own IA2 branding and 48 px navigation bar.
+The native caption owns the application icon and name. The web content beneath
+it uses a compact 40 px toolbar. The browser shell uses its IA2 project switcher
+and a 48 px location bar.
 The native system caption remains separate and keeps standard window controls.
 Startup and error pages have self-contained styles so
 they remain readable when the backend is unavailable. Closing a native window
@@ -93,6 +99,10 @@ running-controller protection.
 
 IA2 follows the product colors, interaction sizes and navigation guidance in
 [Tier0 Design System at 286d630](https://github.com/FREEZONEX/Tier0-Design-System/tree/286d6307ab23b38c325d293ce50d3b35ad4c514b).
-The source roles live in `01-tokens/` and `02-components/guidelines/`.
-IA2 keeps its bundled Plex typography and Carbon icons, with explicit
-colors and text for controller, alarm and communication states.
+The product tokens live in `01-tokens/`. The product component snapshot is
+`02-components/packages/ui` at Tier0-Frontend revision `f0cf31ee8`. IA2
+carries the Button, Input, Table, Sheet and Radix line-tab implementations it
+uses in `apps/web/src/components/ui/`, adapted to its existing Radix entrypoint,
+`cn` utility and offline build. The responsive sidebar follows the product
+sidebar contract and preserves one resource tree when its container changes.
+The PLC canvas, editor and runtime health semantics remain IA2-specific.

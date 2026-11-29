@@ -213,6 +213,7 @@ type AppState = {
   project: ProjectTree | null
   projectLoading: boolean
   availableProjects: ProjectListing[]
+  projectListError: string | null
 
   // Center-pane focus
   view: View | null
@@ -314,6 +315,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const [availableProjects, setAvailableProjects] = useState<ProjectListing[]>(
     [],
   )
+
+  const [projectListError, setProjectListError] = useState<string | null>(null)
+  const listRequest = useRef(0)
 
   const [view, setView] = useState<View | null>(null)
   const [currentPou, setCurrentPou] = useState<Pou | null>(null)
@@ -489,21 +493,27 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const refreshProjects = useCallback(async () => {
+    const request = ++listRequest.current
     try {
-      setAvailableProjects(await apiFetchProjects())
+      const listings = await apiFetchProjects()
+      if (request !== listRequest.current) return
+      setAvailableProjects(listings)
+      setProjectListError(null)
     } catch (e) {
-      setError(String(e))
+      if (request === listRequest.current) setProjectListError(String(e))
     }
   }, [])
 
   // Initial fetch.
   useEffect(() => {
     ;(async () => {
+      let loadedProject = false
       try {
         const tree = await fetchProject()
+        loadedProject = true
         setProject(tree)
         if (!tree) {
-          setAvailableProjects(await apiFetchProjects())
+          await refreshProjects()
         }
         // Recover running state from the server in case a program was
         // started before this page loaded. Without this, a hard reload
@@ -516,12 +526,13 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           if (status.running_info) setRunning(runningFromWire(status.running_info))
         }
       } catch (e) {
+        if (!loadedProject) setProjectListError(String(e))
         setError(String(e))
       } finally {
         setProjectLoading(false)
       }
     })()
-  }, [])
+  }, [refreshProjects])
 
   // Auto-select the first POU when a project loads and nothing is open yet.
   useEffect(() => {
@@ -766,9 +777,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         // (a project_created event from another client should show
         // up in the picker).
         void refreshProjectRef.current()
-        void apiFetchProjects()
-          .then(setAvailableProjects)
-          .catch(() => {})
+        void refreshProjects()
       }),
       invalidationBus.subscribe(Topic.IOMAP, () => {
         void fetchIomap().then(setIomap).catch(() => {})
@@ -788,7 +797,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     return () => {
       subs.forEach((u) => u())
     }
-  }, [])
+  }, [refreshProjects])
 
   // Per-POU live-reload. Subscribes to `pou:<currentPou.path>` only
   // for as long as the editor is on that POU; tears down when the
@@ -940,11 +949,11 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     try {
       await apiCloseProject()
       clearProjectState()
-      setAvailableProjects(await apiFetchProjects())
+      await refreshProjects()
     } catch (e) {
       setError(String(e))
     }
-  }, [clearProjectState, confirmDiscard])
+  }, [clearProjectState, confirmDiscard, refreshProjects])
 
   // ---------------- POU / Device actions ----------------
 
@@ -1157,8 +1166,10 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     async (name: string, protocol: Protocol): Promise<boolean> => {
       setError(null)
       try {
-        await apiCreateDevice(name, protocol)
+        const device = await apiCreateDevice(name, protocol)
         await refreshProject()
+        setCurrentDevice(device)
+        setView("device")
         return true
       } catch (e) {
         setError(String(e))
@@ -1367,6 +1378,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       project,
       projectLoading,
       availableProjects,
+      projectListError,
       view,
       currentPou,
       source,
@@ -1422,6 +1434,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       project,
       projectLoading,
       availableProjects,
+      projectListError,
       view,
       currentPou,
       source,

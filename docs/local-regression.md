@@ -90,3 +90,11 @@ Build the UI with `pnpm --dir apps/web build` and the local runtime with
 `pnpm --dir apps/web test:operator-panel`. The check starts a device-free
 runtime on its own loopback port, resizes a setpoint entry, cancels it, then
 confirms one write and reads the value back from the running program.
+
+### Engineering workbench in WebKit
+
+On macOS or Linux, build the Web UI and the server (`cargo build --locked -p server`).
+With WebKit installed, run `pnpm --dir apps/web test:workbench`. The check opens
+a temporary copy of `sim_smoke` on loopback. It edits source, takes a draft
+across the navigation breakpoint, renames a task instance and runs the saved
+schedule through pause and stop.

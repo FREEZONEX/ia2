@@ -99,7 +99,6 @@ export function HmiPalette({
           if (item) void add(item.make(), item.w, item.h, item.label)
         }
       }}><Plus />{adding ? "Adding…" : "Add element"}</Button>
-      <span className="text-xs text-muted-foreground">Select an element to edit its properties.</span>
       {error && <span role="alert" className="w-full text-xs text-destructive">{error}</span>}
     </div>
   )
@@ -161,7 +160,7 @@ export function HmiInspector({
   }
 
   return (
-    <aside className="flex w-72 max-w-[40vw] shrink-0 flex-col gap-4 overflow-auto border-l border-border bg-background p-4 text-[13px]">
+    <aside aria-label="Element properties" className="ia2-hmi-inspector flex w-72 shrink-0 flex-col gap-4 overflow-auto border-l border-border bg-background p-4 text-[13px]">
       <div className="flex items-center justify-between">
         <span className="truncate font-mono text-[12px] text-foreground">
           {node.id}

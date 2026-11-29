@@ -485,7 +485,9 @@ are at least 44 CSS px. Tap a plot to inspect a value or focus it and use the
 arrow keys. Trend plots stay within the bounds of their node.
 
 **Operate** enables configured actions and locks the layout. **Arrange** enables
-layout editing and suppresses operator writes. Changing mode or screen cancels
+layout editing and suppresses operator writes. Selecting an element opens its properties
+beside the canvas, or below it when the available pane is narrower than 720 px.
+Changing mode or screen cancels
 pending action confirmations. Failed writes, layout saves and alarm acknowledgments
 remain visible. A runtime watchdog lock disables writes. While a confirmation is
 open, Tab and Shift+Tab stay in the dialog and Escape cancels the request.

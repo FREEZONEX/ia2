@@ -21,12 +21,13 @@ import type { HmiListEntry } from "@/types/generated/HmiListEntry"
 
 export function HmiSection() {
   const { view, currentHmi, selectHmi, projectEpoch } = useRuntime()
-  const [open, setOpen] = useState(true)
+  const [expanded, setOpen] = useState<boolean | null>(null)
   const [screens, setScreens] = useState<HmiListEntry[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [deleting, setDeleting] = useState<string | null>(null)
   const [dialogOpen, setDialogOpen] = useState(false)
+  const open = expanded ?? (screens.length > 0 || !!error)
   const request = useRef(0)
   const deletePending = useRef(false)
   const mutation = useHmiMutation()
@@ -72,16 +73,16 @@ export function HmiSection() {
 
   return (
     <div>
-      <div className="flex min-h-8 items-center gap-1 pl-1 pr-1.5">
+      <div className="ia2-nav-row">
         <button
           type="button"
           onClick={() => setOpen(!open)}
           aria-expanded={open}
-          className="flex h-8 min-w-0 flex-1 items-center gap-1.5 text-left text-xs font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring"
+          className="ia2-nav-link"
         >
-          {open ? <ChevronDown className="size-3 shrink-0" /> : <ChevronRight className="size-3 shrink-0" />}
-          HMI
-          <span className="text-xs font-normal text-muted-foreground">{screens.length}</span>
+          <MonitorDot />HMI
+          {screens.length > 0 && <span className="ia2-nav-count">{screens.length}</span>}
+          {open ? <ChevronDown className="ia2-disclosure" /> : <ChevronRight className="ia2-disclosure" />}
         </button>
         <button
           type="button"
@@ -100,8 +101,8 @@ export function HmiSection() {
         >
           <button
             type="button"
-            onClick={() => void selectHmi(screen.path)}
             aria-current={view === "hmi" && currentHmi === screen.path ? "page" : undefined}
+            onClick={() => void selectHmi(screen.path)}
             className="flex h-8 min-w-0 flex-1 items-center gap-1.5 text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring"
           >
             <MonitorDot className="size-3.5 shrink-0 text-muted-foreground" />
@@ -192,7 +193,7 @@ function NewHmiDialog({ open, onOpenChange, onCreated }: {
         </form>
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={creating}>Cancel</Button>
-          <Button type="submit" form="new-hmi-screen" disabled={!name.trim() || creating}>{creating ? "Creating…" : "Create screen"}</Button>
+          <Button variant="primary" type="submit" form="new-hmi-screen" disabled={!name.trim() || creating}>{creating ? "Creating…" : "Create screen"}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

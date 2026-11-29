@@ -112,21 +112,9 @@ export function SectionHeader({
   title: string
   action?: React.ReactNode
 }) {
-  if (action) {
-    return (
-      <div className="mb-3 flex items-center justify-between">
-        <h2 className="text-[13px] font-medium text-foreground">
-          {title}
-        </h2>
-        {action}
-      </div>
-    )
-  }
-  return (
-    <h2 className="mb-3 text-[13px] font-medium text-foreground">
-      {title}
-    </h2>
-  )
+  return <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+    <h2 className="font-heading text-xl font-medium">{title}</h2>{action}
+  </div>
 }
 
 /** Quiet placeholder shown when a channel/slave/tag table is

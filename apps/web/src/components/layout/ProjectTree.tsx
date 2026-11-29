@@ -1,5 +1,7 @@
 import { useMemo, useState } from "react"
 import {
+  Clock,
+  Cable,
   ChevronDown,
   ChevronRight,
   Cpu,
@@ -57,9 +59,9 @@ export function ProjectTree() {
   // Section open/close. Persists across re-renders so toggling a sibling
   // folder doesn't collapse the section.
   const [appsOpen, setAppsOpen] = useState(true)
-  const [librariesOpen, setLibrariesOpen] = useState(true)
-  const [devicesOpen, setDevicesOpen] = useState(true)
-  const [edgesOpen, setEdgesOpen] = useState(true)
+  const [librariesExpanded, setLibrariesOpen] = useState<boolean | null>(null)
+  const [devicesExpanded, setDevicesOpen] = useState<boolean | null>(null)
+  const [edgesExpanded, setEdgesOpen] = useState<boolean | null>(null)
   const [importDialogOpen, setImportDialogOpen] = useState(false)
 
   // Folder open-state keyed by `section/path` so each section is independent.
@@ -132,10 +134,14 @@ export function ProjectTree() {
     [project],
   )
 
+  const librariesOpen = librariesExpanded ?? (libraryGroups.length > 0)
+  const devicesOpen = devicesExpanded ?? (deviceTree.length > 0)
+  const edgesOpen = edgesExpanded ?? (edgeTree.length > 0)
   if (!project) return null
 
   return (
-    <div className="py-1 text-[13px]">
+    <div className="text-sm">
+      <h2 className="ia2-nav-group">Logic</h2>
       <SectionHeader
         label="POUs"
         open={appsOpen}
@@ -258,6 +264,15 @@ export function ProjectTree() {
         </>
       )}
 
+      <SingletonSectionHeader
+        label="Tasks"
+        count={`${project.tasks.tasks.length}·${project.tasks.programs.length}`}
+        countTitle={`${project.tasks.tasks.length} tasks · ${project.tasks.programs.length} program bindings`}
+        active={view === "tasks"}
+        onOpen={() => void openTasks()}
+      />
+
+      <h2 className="ia2-nav-group">Field connections</h2>
       <SectionHeader
         label="Devices"
         open={devicesOpen}
@@ -322,6 +337,15 @@ export function ProjectTree() {
         />
       )}
 
+      <SingletonSectionHeader
+        label="IO Mapping"
+        count={project.iomap.mappings.length}
+        countTitle={`${project.iomap.mappings.length} variable ↔ channel bindings`}
+        active={view === "iomap"}
+        onOpen={() => void openIoMap()}
+      />
+
+      <h2 className="ia2-nav-group">Runtime &amp; panels</h2>
       <SectionHeader
         label="Edges"
         open={edgesOpen}
@@ -383,28 +407,6 @@ export function ProjectTree() {
       )}
 
       <HmiSection />
-
-      {/* Tasks and IO Mapping are project-level singletons (one
-          tasks.toml and one iomap.toml per project), so they don't
-          carry the toggle / "+ item" / "+ folder" affordances the
-          three sections above do. But they ARE the same kind of
-          first-class project content as POUs / Devices / Edges, so
-          their header row sits at the same visual weight. */}
-      <SingletonSectionHeader
-        label="Tasks"
-        count={`${project.tasks.tasks.length}·${project.tasks.programs.length}`}
-        countTitle={`${project.tasks.tasks.length} tasks · ${project.tasks.programs.length} program bindings`}
-        active={view === "tasks"}
-        onOpen={() => void openTasks()}
-      />
-
-      <SingletonSectionHeader
-        label="IO Mapping"
-        count={project.iomap.mappings.length}
-        countTitle={`${project.iomap.mappings.length} variable ↔ channel bindings`}
-        active={view === "iomap"}
-        onOpen={() => void openIoMap()}
-      />
 
       {/* Controlled dialogs popped open by folder context menus. */}
       {folderDialog && (
@@ -655,27 +657,16 @@ function SectionHeader({
   onToggle: () => void
   action: React.ReactNode
 }) {
-  return (
-    <div className="flex min-h-8 items-center justify-between gap-1 pl-1 pr-1.5">
-      <button
-        type="button"
-        onClick={onToggle}
-        aria-expanded={open}
-        className="flex h-8 min-w-0 flex-1 items-center gap-1.5 text-left text-xs font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring"
-      >
-        {open ? (
-          <ChevronDown className="size-3" />
-        ) : (
-          <ChevronRight className="size-3" />
-        )}
-        {label}
-        <span className="shrink-0 text-xs font-normal text-muted-foreground">
-          {count}
-        </span>
-      </button>
-      {action}
-    </div>
-  )
+  const icons: Record<string, typeof Folder> = { POUs: FileCode2, Libraries: Library, Devices: Cpu, Edges: Server }
+  const Icon = icons[label] ?? Folder
+  return <div className="ia2-nav-row">
+    <button type="button" onClick={onToggle} aria-expanded={open} className="ia2-nav-link">
+      <Icon /><span className="truncate">{label}</span>
+      {count > 0 && <span className="ia2-nav-count">{count}</span>}
+      {open ? <ChevronDown className="ia2-disclosure" /> : <ChevronRight className="ia2-disclosure" />}
+    </button>
+    {action}
+  </div>
 }
 
 /**
@@ -701,30 +692,10 @@ function SingletonSectionHeader({
   active: boolean
   onOpen: () => void
 }) {
-  return (
-    <div className="flex min-h-8 items-center justify-between gap-1 pl-1 pr-1.5">
-      <button
-        type="button"
-        onClick={onOpen}
-        aria-current={active ? "page" : undefined}
-        className={cn(
-          "flex h-8 min-w-0 flex-1 items-center gap-1.5 text-left text-xs font-medium hover:bg-accent/50 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring",
-          active ? "bg-accent text-foreground" : "text-foreground",
-        )}
-      >
-        {/* Spacer matching the chevron in SectionHeader so the labels
-            line up vertically with the expandable sections above. */}
-        <span className="size-3 shrink-0" />
-        {label}
-        <span
-          className="shrink-0 text-xs font-normal text-muted-foreground"
-          title={countTitle}
-        >
-          {count}
-        </span>
-      </button>
-    </div>
-  )
+  const Icon = label === "Tasks" ? Clock : Cable
+  return <button type="button" aria-current={active ? "page" : undefined} onClick={onOpen} className="ia2-nav-link w-full">
+    <Icon />{label}<span className="ia2-nav-count" title={countTitle}>{count}</span>
+  </button>
 }
 
 function SectionActions({

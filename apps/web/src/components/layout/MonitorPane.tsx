@@ -1,9 +1,10 @@
-import { ChevronDown, ChevronUp, Lock, Pause, Pin, Play, Search, StepForward, Unlock } from "@/components/ui/icons"
+import { ChevronDown, ChevronUp, Maximize2, Minimize2, Lock, Pause, Pin, Play, Search, StepForward, Unlock } from "@/components/ui/icons"
 import { outputLatchMessage } from "@/lib/output-latch"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
+import { Table } from "@/components/ui/table"
 import { PaneHeader } from "@/components/ui/pane-header"
 import { canWriteMonitorType, currentForceValue, monitorWriteValue } from "./monitor-values"
 
@@ -55,7 +56,7 @@ import type { VarValue } from "@/types/generated/VarValue"
  *  much on pin so a reload no longer starts the trace from empty. */
 const MONITOR_TREND_WINDOW_S = 300
 
-export function MonitorPane({ collapsed, onToggleCollapse }: { collapsed: boolean; onToggleCollapse: () => void }) {
+export function MonitorPane({ collapsed, onToggleCollapse, focused = false, onFocus }: { collapsed: boolean; onToggleCollapse: () => void; focused?: boolean; onFocus?: () => void }) {
   const { isRunning, currentPou, running, attached } = useRuntime()
   const lastSnapshot = useLastSnapshot()
   // Variable writes go through the local bridge. When attached to a
@@ -277,25 +278,29 @@ export function MonitorPane({ collapsed, onToggleCollapse }: { collapsed: boolea
   )
   // A retained command error must not hide a later failsafe report. Keep the
   // existing priority order while showing each independently known problem.
-  const error = [commandError, statusError, runtimeFault, collapsed ? alarmStatusError : null]
+  const error = [commandError, statusError, runtimeFault, collapsed ? alarmStatusError : null, collapsed && retainAttention ? retainNotice : null]
     .filter(Boolean).join(". ") || null
 
   return (
     <section aria-label="Monitor" className="flex h-full min-h-0 min-w-0 flex-col bg-background">
-      <div className="shrink-0 [&_.ia2-pane-header]:h-10 [&_.ia2-pane-header]:min-h-10 [&_.ia2-pane-header]:flex-nowrap [&_.ia2-pane-header]:py-0 [&_.ia2-pane-header>div:first-child>div]:flex-nowrap [&_.ia2-pane-header>div:first-child>div>div]:flex-nowrap">
-        <PaneHeader title="Monitor" meta={<>
+      <div className="shrink-0">
+        <PaneHeader compact={!focused} title={focused ? "Runtime monitor" : "Monitor"} meta={<>
           <RunningPill running={running} isRunning={isRunning} />
           {mode && <span className={cn("text-xs", mode !== "running" && "text-warn")}>{mode === "step" ? "Stepping" : mode === "paused" ? "Paused" : "Running"}</span>}
           {alarmCount > 0 && <span className="text-destructive">{alarmCount} standing alarms</span>}
           {collapsed && error && <span role="alert" title={error} className="max-w-72 truncate text-destructive">{error}</span>}
         </>} actions={<>
           {lastSnapshot && <span className="font-mono text-xs text-muted-foreground">{stale && "Last "}scan #{Number(lastSnapshot.scan_count)}</span>}
-          <Button variant="ghost" size="icon-sm" title={collapsed ? "Expand Monitor" : "Collapse Monitor"} aria-label={collapsed ? "Expand Monitor" : "Collapse Monitor"} aria-expanded={!collapsed} aria-controls="monitor-content" onClick={onToggleCollapse}>
+          {onFocus && <Button variant={focused ? "outline" : "ghost"} size={focused ? "sm" : "icon-sm"}
+            onClick={onFocus} aria-label={focused ? "Return to editor" : "Focus monitor"} title={focused ? "Return to editor" : "Focus monitor"}>
+            {focused ? <><Minimize2 />Return to editor</> : <Maximize2 />}
+          </Button>}
+          {!focused && <Button variant="ghost" size="icon-sm" title={collapsed ? "Expand Monitor" : "Collapse Monitor"} aria-label={collapsed ? "Expand Monitor" : "Collapse Monitor"} aria-expanded={!collapsed} aria-controls="monitor-content" onClick={onToggleCollapse}>
             {collapsed ? <ChevronUp /> : <ChevronDown />}
-          </Button>
+          </Button>}
         </>} />
       </div>
-      {retainNotice && <div role={retainAttention ? "alert" : "status"} className={cn("px-4 py-1 text-xs", retainAttention ? "text-warn" : "text-muted-foreground")}>{retainNotice}</div>}
+      {!collapsed && retainNotice && <div role={retainAttention ? "alert" : "status"} className={cn("px-4 py-1 text-xs", retainAttention ? "text-warn" : "text-muted-foreground")}>{retainNotice}</div>}
       <div id="monitor-content" hidden={collapsed} className={cn("min-h-0 flex-1 flex-col", !collapsed && "flex")}>
         {(vars.length > 0 || (isRunning && !attached)) && <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 px-4 py-2">
           {vars.length > 0 && <label className="flex h-8 min-w-40 max-w-72 flex-1 items-center gap-2 rounded border border-input bg-background px-2">
@@ -316,7 +321,7 @@ export function MonitorPane({ collapsed, onToggleCollapse }: { collapsed: boolea
           {!lastSnapshot ? <EmptyState className="px-4 py-4 [&_h2+div]:mt-1" icon={<Play />} title={isRunning ? "Waiting for live values" : "No program running"} description={isRunning ? "The first scan snapshot will appear here." : "Run a program to inspect values and trace variables."} />
             : vars.length === 0 ? <EmptyState className="px-4 py-4 [&_h2+div]:mt-1" title="No variables in this snapshot" description="The monitor will update when variables become available." />
             : visibleVars.length === 0 ? <EmptyState className="px-4 py-4 [&_h2+div]:mt-1" title="No matching variables" description="Search by variable name or IEC type." />
-            : <table className="w-full min-w-[720px] table-fixed border-collapse text-[13px]">
+            : <Table className="ia2-readings w-full min-w-[720px] table-fixed border-collapse">
               {/* Live values and growing history strips must not resize columns. */}
               <colgroup>
                 <col className="w-10" />
@@ -333,7 +338,7 @@ export function MonitorPane({ collapsed, onToggleCollapse }: { collapsed: boolea
                 history={historyRef.current.get(variable.name) ?? []} isPinned={pinned.has(variable.name)} sparkColor={colorByName[variable.name]} onPin={togglePin}
                 stale={stale} canWrite={canWrite && !pendingCommand} forced={forces.has(variable.name)} onToggleForce={onToggleForce}
                 onWrite={(value) => command(`Write ${variable.name}`, () => writeVariable(variable.name, value, variable.type_name))} />)}</tbody>
-            </table>}
+            </Table>}
         </div>
       </div>
     </section>
@@ -485,7 +490,7 @@ function VarRow({ v, history, isPinned, sparkColor, onPin, stale, canWrite, forc
   // Removing an existing override does not derive a new value from the
   // stale input. Keep this escape path even while new writes are disabled.
   const forceable = writable || (canWrite && forced && canWriteMonitorType(v.type_name))
-  return <tr className={cn("h-9 border-b border-border/50 hover:bg-muted/50", (stale || inputStale) && "text-muted-foreground", isPinned && "bg-selection/50")}>
+  return <tr className={cn("h-10 border-b border-border/50 hover:bg-muted/50", (stale || inputStale) && "text-muted-foreground", isPinned && "bg-selection/50")}>
     <td className="px-2">{trendable && <Button variant="ghost" size="icon-xs" aria-label={`${isPinned ? "Unpin" : "Pin"} ${v.name} ${isPinned ? "from" : "to"} trend`} aria-pressed={isPinned} onClick={() => onPin(v.name)} title={isPinned ? "Unpin from trend" : "Pin to trend"}><Pin className={cn(isPinned ? "text-foreground" : "text-muted-foreground", isPinned && "fill-current rotate-45")} /></Button>}</td>
     <th scope="row" className="px-2 text-left font-mono font-normal" title={v.name}>
       <div className="flex min-w-0 items-center gap-2">

@@ -1,4 +1,4 @@
-import { FileCode2, PanelRight, Play, Plus, RotateCcw, Save, Square } from "@/components/ui/icons"
+import { FileCode2, Network, Table2, Play, Plus, RotateCcw, Save, Square } from "@/components/ui/icons"
 import { useCallback, useEffect, useRef, useState } from "react"
 
 import { FBDEditor } from "@/components/editor/FBDEditor"
@@ -7,13 +7,14 @@ import { SFCEditor } from "@/components/editor/SFCEditor"
 import { STEditor } from "@/components/editor/STEditor"
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { PaneHeader } from "@/components/ui/pane-header"
 import { cn } from "@/lib/utils"
 import { usePouSpawnTick, useRuntime } from "@/state/runtime"
 import { DatasheetView } from "./DatasheetView"
 import { VariablesPanel } from "./VariablesPanel"
 
-export function ProgramPane() {
+export function ProgramPane({ active = true }: { active?: boolean }) {
   const {
     currentPou,
     source,
@@ -31,10 +32,6 @@ export function ProgramPane() {
     clearError,
   } = useRuntime()
 
-  // Right-side Variables panel — defaults open so users discover the
-  // binding picker without hunting. Persists across POU switches but not
-  // across reloads (keeping the state ephemeral keeps the toolbar simple).
-  const [varsOpen, setVarsOpen] = useState(true)
   const [pending, setPending] = useState<"save" | "run" | "stop" | "schedule" | null>(null)
   const pendingRef = useRef(false)
   const [actionError, setActionError] = useState<string | null>(null)
@@ -76,11 +73,12 @@ export function ProgramPane() {
     const save = (event: KeyboardEvent) => {
       if (!currentPou || !(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "s") return
       event.preventDefault()
+      if (!active || document.querySelector('[role="dialog"], [role="alertdialog"]')) return
       if (isDirty && !isLibrary) void perform("save", saveCurrentPou)
     }
     window.addEventListener("keydown", save, true)
     return () => window.removeEventListener("keydown", save, true)
-  }, [currentPou, isDirty, isLibrary, perform, saveCurrentPou])
+  }, [active, currentPou, isDirty, isLibrary, perform, saveCurrentPou])
 
   if (!currentPou) {
     return (
@@ -97,6 +95,7 @@ export function ProgramPane() {
 
   const target = currentPou.declarations.find((declaration) => declaration.type === "program")
   const declaration = currentPou.declarations[0]
+  const diagram = declaration && ["ld", "fbd", "sfc"].includes(declaration.language)
   const declarationLabel = currentPou.declarations.length > 1
     ? `${currentPou.declarations.length} POUs`
     : declaration?.type === "function_block" ? "Function block"
@@ -105,7 +104,7 @@ export function ProgramPane() {
   return (
     <main className="flex h-full min-h-0 min-w-0 flex-col bg-background">
       <PaneHeader
-        title={<span className="font-mono" title={currentPou.path}>{currentPou.path}</span>}
+        title={<span title={currentPou.path}>{currentPou.path}</span>}
         meta={<>
           <span>{declarationLabel} · {declaration?.language.toUpperCase() ?? "ST"}</span>
           {isLibrary && <span>Library · Read only</span>}
@@ -146,7 +145,7 @@ export function ProgramPane() {
               <RotateCcw /> Revert
             </Button>
             <Button
-              variant="default" size="sm" disabled={!isDirty || pending !== null}
+              variant="outline" size="sm" disabled={!isDirty || pending !== null}
               onClick={() => void perform("save", saveCurrentPou)} title="Save (Cmd/Ctrl+S)"
               aria-busy={pending === "save"}
             >
@@ -163,7 +162,7 @@ export function ProgramPane() {
             </Button>
           ) : (
             <Button
-              variant="highlight" size="sm" disabled={!target || pending !== null}
+              variant="default" size="sm" disabled={!target || pending !== null}
               onClick={() => target && void perform("run", () => run(target.name, currentPou.path))}
               title={target
                 ? `Save, compile and run PROGRAM ${target.name} from this file in isolation`
@@ -174,15 +173,6 @@ export function ProgramPane() {
               <span className="max-w-48 truncate">{pending === "run" ? "Starting…" : target ? `Run ${target.name}` : "Run"}</span>
             </Button>
           )}
-          <Button
-            variant="ghost" size="icon-sm" onClick={() => setVarsOpen((open) => !open)}
-            title={varsOpen ? "Hide Variables panel" : "Show Variables panel"}
-            aria-label={varsOpen ? "Hide Variables panel" : "Show Variables panel"}
-            aria-pressed={varsOpen}
-            className={varsOpen ? "bg-accent text-foreground" : "text-muted-foreground"}
-          >
-            <PanelRight />
-          </Button>
         </>}
       />
       {actionError && <div role="alert" className="border-b border-border bg-destructive/5 px-4 py-2 text-[13px] text-destructive">{actionError}</div>}
@@ -197,51 +187,28 @@ export function ProgramPane() {
           </Button>
         </div>
       )}
-      <div className="flex min-h-0 flex-1">
-        <div className={cn("relative min-h-0 min-w-0 flex-1", sweeping && "pou-sweep")}>
-          {/* Library blocks open as a datasheet (interface + docs, with
-              the ST source folded away) — a block is a contract to use,
-              not code to read. Everything else dispatches to its
-              language editor. */}
-          {isLibrary ? (
-            <DatasheetView source={source} libraryName={libraryName ?? ""} />
-          ) : currentPou.declarations[0]?.language === "ld" ? (
-            <LDEditor
-              value={source}
-              onChange={setSource}
-              path={currentPou.path}
-              readOnly={isLibrary}
-            />
-          ) : currentPou.declarations[0]?.language === "fbd" ? (
-            <FBDEditor
-              value={source}
-              onChange={setSource}
-              path={currentPou.path}
-              readOnly={isLibrary}
-            />
-          ) : currentPou.declarations[0]?.language === "sfc" ? (
-            <SFCEditor
-              value={source}
-              onChange={setSource}
-              path={currentPou.path}
-              readOnly={isLibrary}
-            />
-          ) : (
-            <STEditor
-              value={source}
-              onChange={setSource}
-              diagnostics={diagnostics}
-              readOnly={isLibrary}
-              spawnTick={spawnTick}
-            />
-          )}
-        </div>
-        {varsOpen && !isLibrary && (
-          <div className="hidden min-h-0 w-[240px] shrink-0 md:block">
-            <VariablesPanel />
-          </div>
-        )}
-      </div>
+      {isLibrary ? <div className="min-h-0 flex-1"><DatasheetView source={source} libraryName={libraryName ?? ""} /></div> : (
+        <Tabs defaultValue="source">
+          <TabsList aria-label="Program views">
+            <TabsTrigger value="source">{diagram ? <Network /> : <FileCode2 />}{diagram ? "Diagram" : "Source"}</TabsTrigger>
+            <TabsTrigger value="variables"><Table2 />Variables</TabsTrigger>
+          </TabsList>
+          <TabsContent value="source" forceMount className="flex flex-col">
+            <div className={cn("relative min-h-0 min-w-0 flex-1", sweeping && "pou-sweep")}>
+              {declaration?.language === "ld" ? (
+                <LDEditor value={source} onChange={setSource} path={currentPou.path} />
+              ) : declaration?.language === "fbd" ? (
+                <FBDEditor value={source} onChange={setSource} path={currentPou.path} />
+              ) : declaration?.language === "sfc" ? (
+                <SFCEditor value={source} onChange={setSource} path={currentPou.path} />
+              ) : (
+                <STEditor value={source} onChange={setSource} diagnostics={diagnostics} spawnTick={spawnTick} />
+              )}
+            </div>
+          </TabsContent>
+          <TabsContent value="variables"><VariablesPanel /></TabsContent>
+        </Tabs>
+      )}
     </main>
   )
 }

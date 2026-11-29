@@ -20,24 +20,23 @@ export function ReadonlyVariablePanel({
   /** Diagnostics keyed by variable name (from `indexDiagnostics`). */
   byVariable: Map<string, CheckDiagnostic[]>
 }) {
+  if (!variables.length) return null
   const groups: Array<{ label: string; section: LdVarSection }> = [
     { label: "VAR_INPUT", section: "input" },
     { label: "VAR_OUTPUT", section: "output" },
     { label: "VAR", section: "internal" },
   ]
   return (
-    <div className="grid grid-cols-3 gap-3 border-b border-border bg-muted/10 px-4 py-2 text-[13px]">
+    <div className="grid grid-cols-[repeat(auto-fit,minmax(min(11rem,100%),1fr))] gap-3 border-b border-border bg-muted/10 px-4 py-2 text-[13px]">
       {groups.map((g) => {
         const vs = variables.filter((v) => v.section === g.section)
+        if (!vs.length) return null
         return (
           <div key={g.section}>
             <div className="mb-1 font-mono text-xs text-muted-foreground">
               {g.label}
             </div>
             <ul className="space-y-0.5">
-              {vs.length === 0 && (
-                <li className="text-muted-foreground italic">—</li>
-              )}
               {vs.map((v) => (
                 <li
                   key={v.name}

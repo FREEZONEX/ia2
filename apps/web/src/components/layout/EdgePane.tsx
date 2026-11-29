@@ -1,3 +1,4 @@
+import { Table } from "@/components/ui/table"
 import {
   Activity,
   AlertCircle,
@@ -26,6 +27,7 @@ import { Button } from "@/components/ui/button"
 import { ErrorBox } from "@/components/ui/error-box"
 import { Field } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { PaneHeader } from "@/components/ui/pane-header"
 import { EmptyState } from "@/components/ui/empty-state"
 import { Label } from "@/components/ui/label"
@@ -213,10 +215,10 @@ function Editor({
         }}><Save className="size-4" />{saving ? "Saving…" : "Save changes"}</Button></>}
       />
 
-      <EdgeTabs tab={tab} setTab={setTab} />
+      <Tabs value={tab} onValueChange={value => setTab(value as EdgeTab)}>
+        <EdgeTabs />
 
-      {tab === "config" && (
-      <div className="min-h-0 flex-1 space-y-6 overflow-auto p-4">
+      <TabsContent value="config" className="space-y-6 overflow-auto px-4 py-4 md:px-6">
         <section>
           <div className="mb-3 text-xs font-medium text-muted-foreground">
             Connection
@@ -380,24 +382,17 @@ function Editor({
             ) : null}
           </section>
         )}
-      </div>
-      )}
-
-      {tab === "logs" && <LogsPanel name={edge.name} />}
-      {tab === "discover" && <DiscoverPanel name={edge.name} />}
-      {tab === "system" && <SystemPanel name={edge.name} />}
-      {tab === "debug" && <DebugPanel name={edge.name} />}
+      </TabsContent>
+      <TabsContent value="logs" className="flex flex-col"><LogsPanel name={edge.name} /></TabsContent>
+      <TabsContent value="discover" className="flex flex-col"><DiscoverPanel name={edge.name} /></TabsContent>
+      <TabsContent value="system" className="flex flex-col"><SystemPanel name={edge.name} /></TabsContent>
+      <TabsContent value="debug" className="flex flex-col"><DebugPanel name={edge.name} /></TabsContent>
+      </Tabs>
     </>
   )
 }
 
-function EdgeTabs({
-  tab,
-  setTab,
-}: {
-  tab: EdgeTab
-  setTab: (t: EdgeTab) => void
-}) {
+function EdgeTabs() {
   const tabs: [EdgeTab, string, React.ComponentType<{ className?: string }>][] = [
     ["config", "Config", Save],
     ["logs", "Logs", ScrollText],
@@ -405,26 +400,9 @@ function EdgeTabs({
     ["system", "System", Cpu],
     ["debug", "Debug", Gauge],
   ]
-  return (
-    <div className="ia2-toolbar overflow-x-auto">
-      {tabs.map(([id, label, Icon]) => (
-        <button
-          key={id}
-          type="button"
-          aria-pressed={tab === id}
-          onClick={() => setTab(id)}
-          className={`-mb-px flex items-center gap-1.5 border-b-2 px-2.5 py-1.5 whitespace-nowrap text-[13px] transition-colors ${
-            tab === id
-              ? "border-foreground text-foreground"
-              : "border-transparent text-muted-foreground hover:text-foreground"
-          }`}
-        >
-          <Icon className="size-3" />
-          {label}
-        </button>
-      ))}
-    </div>
-  )
+  return <TabsList aria-label="Edge views">
+    {tabs.map(([id, label, Icon]) => <TabsTrigger key={id} value={id}><Icon />{label}</TabsTrigger>)}
+  </TabsList>
 }
 
 /** Live edge-runtime log — polls GET /logs every 2s. */
@@ -538,7 +516,7 @@ function DiscoverPanel({ name }: { name: string }) {
           {d.connected &&
             (d.slaves.length ? (
               <div className="min-w-0 overflow-x-auto">
-                <table className="ia2-table w-full min-w-[640px]">
+                <Table className="ia2-table w-full min-w-[640px]">
                   <thead>
                     <tr className="text-left text-xs text-muted-foreground">
                       <th className="px-3 py-1 font-medium">#</th>
@@ -565,7 +543,7 @@ function DiscoverPanel({ name }: { name: string }) {
                       </tr>
                     ))}
                   </tbody>
-                </table>
+                </Table>
               </div>
             ) : (
               <div className="px-3 py-2 text-xs text-muted-foreground">
@@ -630,7 +608,7 @@ function SystemPanel({ name }: { name: string }) {
             </div>
             <div className="overflow-hidden rounded-md border border-border">
               <div className="min-w-0 overflow-x-auto">
-                <table className="ia2-table w-full min-w-[640px]">
+                <Table className="ia2-table w-full min-w-[640px]">
                   <tbody className="font-mono">
                     {sys.nics.map((n) => (
                       <tr key={n.name} className="border-b border-border/50 last:border-0">
@@ -649,7 +627,7 @@ function SystemPanel({ name }: { name: string }) {
                       </tr>
                     ))}
                   </tbody>
-                </table>
+                </Table>
               </div>
             </div>
           </div>
@@ -777,7 +755,7 @@ function DebugPanel({ name }: { name: string }) {
 
       <div className="overflow-hidden rounded-md border border-border">
         <div className="min-w-0 overflow-x-auto">
-          <table className="ia2-table w-full min-w-[640px]">
+          <Table className="ia2-table w-full min-w-[640px]">
             <thead>
               <tr className="text-left text-xs text-muted-foreground">
                 <th className="px-3 py-1 font-medium">Variable</th>
@@ -819,7 +797,7 @@ function DebugPanel({ name }: { name: string }) {
                 </tr>
               ))}
             </tbody>
-          </table>
+          </Table>
         </div>
       </div>
 

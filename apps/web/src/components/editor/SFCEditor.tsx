@@ -186,6 +186,7 @@ export function SFCEditor({
   return (
     <div className={cn("flex h-full min-h-0 flex-col", className)}>
       <EditorHeader
+        path={path}
         name={prog.name}
         language="sfc"
         pouType={prog.pou_type}
