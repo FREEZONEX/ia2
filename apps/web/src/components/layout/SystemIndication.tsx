@@ -6,7 +6,7 @@ import { useConnected } from "@/state/live-feed"
 import { cn } from "@/lib/utils"
 
 /** Connection and stop remain visible when the editor or Monitor is hidden. */
-export function SystemIndication() {
+export function SystemIndication({onShowEditor}: {onShowEditor: () => void}) {
   const { isRunning, running, attached, isDirty, currentPou, selectPou, stop } = useRuntime()
   const connected = useConnected()
   const [stopping, setStopping] = useState(false)
@@ -19,7 +19,7 @@ export function SystemIndication() {
       {program && <span className="min-w-0 truncate font-mono text-muted-foreground">{program}</span>}
       <span className="hidden text-muted-foreground sm:inline">{attached ? "Remote runtime" : "Local runtime"}</span>
       <div className="flex-1" />
-      {isDirty && currentPou && <button type="button" onClick={() => void selectPou(currentPou.path)} className="min-w-0 truncate text-warn hover:underline" title={`Unsaved changes in ${currentPou.path}`}>Unsaved changes</button>}
+      {isDirty && currentPou && <button type="button" onClick={() => { onShowEditor(); void selectPou(currentPou.path) }} className="min-w-0 truncate text-warn hover:underline" title={`Unsaved changes in ${currentPou.path}`}>Unsaved changes</button>}
       {isRunning && <Button variant="ghost" size="xs" aria-label="Stop controller" disabled={stopping} onClick={() => { setStopping(true); void stop().finally(() => setStopping(false)) }} className="text-destructive hover:bg-destructive/10 hover:text-destructive"><Square className="size-3.5" />{stopping ? "Stopping…" : "Stop"}</Button>}
     </footer>
   )

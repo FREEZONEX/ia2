@@ -71,7 +71,7 @@ export function NewProjectDialog({ trigger, open: controlledOpen, onOpenChange }
           <Button variant="ghost" disabled={submitting} onClick={() => setOpen(false)}>
             Cancel
           </Button>
-          <Button onClick={submit} disabled={!trimmed || submitting}>
+          <Button variant="primary" onClick={submit} disabled={!trimmed || submitting}>
             {submitting ? "Creating…" : "Create"}
           </Button>
         </DialogFooter>

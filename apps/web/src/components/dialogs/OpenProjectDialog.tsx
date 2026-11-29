@@ -200,7 +200,7 @@ export function OpenProjectDialog({ trigger, open: controlledOpen, onOpenChange 
           <Button variant="ghost" disabled={submitting} onClick={() => setOpen(false)}>
             Cancel
           </Button>
-          <Button
+          <Button variant="primary"
             onClick={() => doOpen(manual)}
             disabled={!manual.trim() || submitting}
           >

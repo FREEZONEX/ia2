@@ -1,7 +1,6 @@
 import {
   AlertCircle,
   ArrowDownToLine,
-  ChevronRight,
   Clock,
   Play,
   Plus,
@@ -222,7 +221,7 @@ export function TasksPane() {
       <Header dirty={dirty} isRunning={isRunning} run={run} stop={stop} save={() => saveTasks(draft)}
         reload={() => reload(fetchTasks)} conflict={conflict} />
 
-      <div className="min-h-0 flex-1 space-y-5 overflow-auto p-4">
+      <div className="min-h-0 flex-1 space-y-6 overflow-auto px-4 pb-6 md:px-6">
         {offerMigration && (
           <MigrateBanner migrating={migrating} onMigrate={migrate} />
         )}
@@ -316,7 +315,7 @@ function Header({ dirty, isRunning, run, stop, save, reload, conflict }: {
       meta={dirty ? <span className="text-warn">Unsaved changes</span> : undefined}
       actions={<>
         <DocumentReloadButton reload={reload} conflict={conflict} />
-        <Button size="sm" variant={dirty ? "default" : "outline"} disabled={!dirty || pending !== null} onClick={() => void act("save")}>
+        <Button size="sm" variant={dirty ? "primary" : "outline"} disabled={!dirty || pending !== null} onClick={() => void act("save")}>
           <Save className="size-4" /> {pending === "save" ? "Saving…" : "Save changes"}
         </Button>
         {isRunning ? (
@@ -364,32 +363,18 @@ function TaskCard({
   onAddProgram: () => void
 }) {
   return (
-    <div className="overflow-hidden border-y border-border bg-background">
-      <div className="flex flex-wrap items-end gap-3 bg-muted/40 px-3 py-3">
+    <section className="overflow-hidden rounded-md border border-border bg-background">
+      <div className="flex flex-wrap items-end gap-x-4 gap-y-3 px-4 py-4">
         <Field label="Task name" className="w-44">
           <Input
             value={task.name}
             onChange={(e) => onTaskChange({ name: e.target.value })}
-            className="h-8 font-mono"
+            className="font-mono"
           />
         </Field>
-        <Field label="Interval" className="w-32">
-          <div className="relative">
-            <Input
-              type="number"
-              min={1}
-              value={task.interval_ms}
-              onChange={(e) =>
-                onTaskChange({
-                  interval_ms: Math.max(1, Number(e.target.value) || 1),
-                })
-              }
-              className="h-8 pr-8 tabular-nums"
-            />
-            <span className="pointer-events-none absolute inset-y-0 right-2 flex items-center font-mono text-xs text-muted-foreground">
-              ms
-            </span>
-          </div>
+        <Field label="Interval (ms)" className="w-32">
+          <Input type="number" min={1} value={task.interval_ms} className="tabular-nums"
+            onChange={e => onTaskChange({interval_ms: Math.max(1, Number(e.target.value) || 1)})} />
         </Field>
         <Field label="Priority" className="w-24">
           <Input
@@ -398,32 +383,22 @@ function TaskCard({
             onChange={(e) =>
               onTaskChange({ priority: Number(e.target.value) || 0 })
             }
-            className="h-8 tabular-nums"
+            className="tabular-nums"
           />
         </Field>
-        <span className="ml-auto inline-flex items-center gap-1 font-mono text-xs text-muted-foreground">
-          {programs.length} program{programs.length === 1 ? "" : "s"}
-        </span>
-        <button
-          type="button"
-          onClick={onTaskRemove}
-          className="inline-flex size-7 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent/40 hover:text-destructive"
-          title="Remove this task"
-        >
-          <Trash2 className="size-3.5" />
-        </button>
+        <Button variant="ghost" size="icon-sm" className="ml-auto" onClick={onTaskRemove}
+          aria-label={`Remove task ${task.name}`} title="Remove this task"><Trash2 /></Button>
       </div>
-
-      <div className="p-2">
+      <div className="border-t border-border px-4 py-3">
         {programs.length === 0 ? (
-          <div className="px-2 py-1 text-[12px] italic text-muted-foreground">
+          <div className="py-1 text-sm text-muted-foreground">
             No programs scheduled on this task.
           </div>
         ) : (
           <ul className="space-y-1">
             {programs.map((p, i) => (
               <ProgramRow
-                key={`${p.instance}-${i}`}
+                key={i}
                 program={p}
                 programOptions={programOptions}
                 programMissing={!!p.program && !programOptionsSet.has(p.program)}
@@ -438,102 +413,52 @@ function TaskCard({
           </ul>
         )}
 
-        <button
-          type="button"
-          onClick={onAddProgram}
-          disabled={programOptions.length === 0}
-          title={
-            programOptions.length === 0
-              ? "Create a PROGRAM-kind POU first"
-              : "Schedule a PROGRAM on this task"
-          }
-          className="mt-1 flex w-full items-center justify-center gap-1.5 rounded py-1.5 text-xs text-muted-foreground transition-colors hover:bg-accent/40 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          <Plus className="size-3" />
-          Add program to this task
-        </button>
+        <Button variant="outline" size="sm" className="mt-3" onClick={onAddProgram}
+          disabled={!programOptions.length} title={!programOptions.length ? "Create a PROGRAM first" : undefined}>
+          <Plus />Add program
+        </Button>
       </div>
-    </div>
+    </section>
   )
 }
 
-function ProgramRow({
-  program,
-  programOptions,
-  programMissing,
-  instanceNameClashes,
-  onChange,
-  onRemove,
-}: {
+function ProgramRow({program, programOptions, programMissing, instanceNameClashes, taskNames, onChange, onRemove}: {
   program: ProgramInstance
   programOptions: string[]
   programMissing: boolean
   instanceNameClashes: boolean
+  taskNames?: string[]
   onChange: (patch: Partial<ProgramInstance>) => void
   onRemove: () => void
 }) {
-  return (
-    <li className="flex flex-wrap items-center gap-2 rounded px-2 py-1.5 hover:bg-accent/20">
-      <ChevronRight className="size-3 shrink-0 text-muted-foreground" />
-      <Select
-        value={program.program}
-        onValueChange={(v) => {
-          // When the user picks a new PROGRAM, also auto-update the
-          // instance name if it still looks like the default for the
-          // previous program — minimizes manual rename for the common
-          // 1-instance-per-program case.
-          const looksLikeDefault =
-            program.instance === `${program.program}_inst`
-          onChange({
-            program: v,
-            ...(looksLikeDefault ? { instance: `${v}_inst` } : {}),
-          })
-        }}
-      >
-        <SelectTrigger
-          className={
-            "h-7 w-40 text-[12px] " + (programMissing ? "border-destructive/60" : "")
-          }
-        >
-          <SelectValue placeholder="(pick a PROGRAM)" />
-        </SelectTrigger>
-        <SelectContent>
-          {programOptions.map((name) => (
-            <SelectItem key={name} value={name}>
-              {name}
-            </SelectItem>
-          ))}
-          {programMissing && (
-            <SelectItem value={program.program}>
-              {program.program} (missing)
-            </SelectItem>
-          )}
-        </SelectContent>
-      </Select>
-      <span className="font-mono text-xs text-muted-foreground">as</span>
-      <Input
-        value={program.instance}
-        onChange={(e) => onChange({ instance: e.target.value })}
-        className={
-          "h-7 w-44 font-mono text-[12px] " +
-          (instanceNameClashes ? "border-destructive/60" : "")
-        }
-        title={
-          instanceNameClashes
-            ? "Instance name is reused elsewhere — IEC requires uniqueness"
-            : "Instance name (auto-generated, edit if you need two instances of the same PROGRAM)"
-        }
-      />
-      <button
-        type="button"
-        onClick={onRemove}
-        className="ml-auto inline-flex size-7 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent/40 hover:text-destructive"
-        title="Unschedule"
-      >
-        <Trash2 className="size-3.5" />
-      </button>
-    </li>
-  )
+  return <li className="flex flex-wrap items-end gap-3 py-1">
+    <Select value={program.program} onValueChange={value => onChange({
+      program: value,
+      ...(!taskNames && program.instance === `${program.program}_inst` ? {instance: `${value}_inst`} : {}),
+    })}>
+      <Field label="Program" className="w-44 max-w-full">
+        <SelectTrigger className="w-full" aria-invalid={programMissing}><SelectValue placeholder="Choose a program" /></SelectTrigger>
+      </Field>
+      <SelectContent>
+        {programOptions.map(name => <SelectItem key={name} value={name}>{name}</SelectItem>)}
+        {programMissing && program.program && <SelectItem value={program.program}>{program.program} (missing)</SelectItem>}
+      </SelectContent>
+    </Select>
+    <Field label="Instance name" className="w-44 max-w-full">
+      <Input value={program.instance} onChange={e => onChange({instance: e.target.value})} aria-invalid={instanceNameClashes}
+        className="font-mono" title={instanceNameClashes ? "Choose a unique instance name" : undefined} />
+    </Field>
+    {taskNames && <Select value={taskNames.includes(program.task) ? program.task : ""} onValueChange={value => onChange({task: value})}>
+      <Field label="Assign to task" className="w-40 max-w-full">
+        <SelectTrigger className="w-full" aria-invalid><SelectValue placeholder={program.task || "Choose a task"} /></SelectTrigger>
+      </Field>
+      <SelectContent>{taskNames.map(name => <SelectItem key={name} value={name}>{name}</SelectItem>)}</SelectContent>
+    </Select>}
+    <Button variant="ghost" size="icon-sm" className="ml-auto" onClick={onRemove} aria-label={`Unschedule ${program.instance}`} title="Unschedule">
+      <Trash2 />
+    </Button>
+    {instanceNameClashes && <p className="w-full text-xs text-destructive">This instance name is already in use.</p>}
+  </li>
 }
 
 function UnscheduledGroup({
@@ -565,86 +490,14 @@ function UnscheduledGroup({
       <ul className="space-y-1 p-2">
         {Array.from(byTaskName.entries()).flatMap(([oldTask, ps]) =>
           ps.map((p, i) => (
-            <li
-              key={`${oldTask}-${i}-${p.instance}`}
-              className="flex flex-wrap items-center gap-2 rounded px-2 py-1.5"
-            >
-              <Select
-                value={program_for_select(p, programOptionsSet)}
-                onValueChange={(v) => onProgramChange(p, { program: v })}
-              >
-                <SelectTrigger
-                  className={
-                    "h-7 w-40 text-[12px] " +
-                    (!programOptionsSet.has(p.program)
-                      ? "border-destructive/60"
-                      : "")
-                  }
-                >
-                  <SelectValue placeholder="(missing program)" />
-                </SelectTrigger>
-                <SelectContent>
-                  {programOptions.map((name) => (
-                    <SelectItem key={name} value={name}>
-                      {name}
-                    </SelectItem>
-                  ))}
-                  {!programOptionsSet.has(p.program) && p.program && (
-                    <SelectItem value={p.program}>
-                      {p.program} (missing)
-                    </SelectItem>
-                  )}
-                </SelectContent>
-              </Select>
-              <span className="font-mono text-xs text-muted-foreground">
-                as
-              </span>
-              <Input
-                value={p.instance}
-                onChange={(e) => onProgramChange(p, { instance: e.target.value })}
-                className="h-7 w-44 font-mono text-[12px]"
-              />
-              <span className="font-mono text-xs text-muted-foreground">→</span>
-              <Select
-                value={p.task || ""}
-                onValueChange={(v) => onProgramChange(p, { task: v })}
-              >
-                <SelectTrigger className="h-7 w-32 border-destructive/60 text-[12px]">
-                  <SelectValue placeholder="(no task)" />
-                </SelectTrigger>
-                <SelectContent>
-                  {taskNames.map((t) => (
-                    <SelectItem key={t} value={t}>
-                      {t}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              <button
-                type="button"
-                onClick={() => onProgramRemove(p)}
-                className="ml-auto inline-flex size-7 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent/40 hover:text-destructive"
-                title="Remove"
-              >
-                <Trash2 className="size-3.5" />
-              </button>
-            </li>
+            <ProgramRow key={`${oldTask}-${i}`} program={p} taskNames={taskNames} programOptions={programOptions}
+              programMissing={!programOptionsSet.has(p.program)} instanceNameClashes={allInstances.some(other => other !== p && other.instance === p.instance)}
+              onChange={patch => onProgramChange(p, patch)} onRemove={() => onProgramRemove(p)} />
           )),
         )}
       </ul>
-      {/* Touch allInstances so it's not flagged unused — kept on the
-          signature for symmetry with TaskCard, may be useful for
-          dup-instance checks across the unscheduled group too. */}
-      <div className="sr-only">{allInstances.length}</div>
     </div>
   )
-}
-
-function program_for_select(p: ProgramInstance, valid: Set<string>): string {
-  // <Select> doesn't like values that aren't in its option list, so fall
-  // back to empty when the program is broken — the SelectItem for the
-  // missing name is rendered separately.
-  return valid.has(p.program) ? p.program : ""
 }
 
 function MigrateBanner({

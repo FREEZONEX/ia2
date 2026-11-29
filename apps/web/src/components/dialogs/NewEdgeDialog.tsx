@@ -115,7 +115,7 @@ export function NewEdgeDialog(props: Props) {
           <Button variant="ghost" disabled={submitting} onClick={() => setOpen(false)}>
             Cancel
           </Button>
-          <Button
+          <Button variant="primary"
             onClick={submit}
             disabled={!trimmedName || !trimmedHost || submitting}
           >

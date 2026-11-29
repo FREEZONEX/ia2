@@ -126,6 +126,7 @@ export function FBDEditor({
   return (
     <div className={cn("flex h-full min-h-0 flex-col", className)}>
       <EditorHeader
+        path={path}
         name={prog.name}
         language="fbd"
         pouType={prog.pou_type}

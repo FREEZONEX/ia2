@@ -24,7 +24,7 @@ export function Field({
   const id = child?.props.id ?? generated
   return (
     <div className={cn("min-w-0 space-y-1.5", className)}>
-      <Label id={`${id}-label`} htmlFor={id} className="text-xs font-medium text-muted-foreground">
+      <Label id={`${id}-label`} htmlFor={id} className="text-sm font-medium text-foreground">
         {label}
       </Label>
       {child ? React.cloneElement(child, { id, "aria-labelledby": child.props["aria-labelledby"] ?? `${id}-label` }) : children}

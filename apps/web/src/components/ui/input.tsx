@@ -1,23 +1,66 @@
-import * as React from "react"
+import * as React from 'react';
 
-import { cn } from "@/lib/utils"
+import { cn } from '@/lib/utils';
 
-function Input({ className, type, ...props }: React.ComponentProps<"input">) {
-  return (
-    <input
-      type={type}
-      data-slot="input"
-      className={cn(
-        "h-9 w-full min-w-0 rounded-md border border-input bg-background px-3 py-1 text-[13px] transition-[color,box-shadow] outline-none selection:bg-primary selection:text-primary-foreground file:inline-flex file:h-7 file:border-0 file:bg-background file:text-sm file:font-medium file:text-foreground placeholder:text-muted-foreground disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50",
-        // Ring opacity bumped /50 → /70 so the focus indicator is
-        // visible in dark mode (see button.tsx for the rationale).
-        "focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/20",
-        "aria-invalid:border-destructive aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40",
-        className
-      )}
-      {...props}
-    />
-  )
+interface InputProps extends React.ComponentProps<'input'> {
+  icon?: React.ReactNode;
+  wrapClassName?: string;
+  highlightOnFocus?: boolean;
+  rightIcon?: React.ReactNode;
 }
 
-export { Input }
+// The wrapper owns sizing in flex/grid layouts; the input owns its visual styles.
+const LAYOUT_UTILITY = /^(flex-(1|auto|none|initial)|grow(-\d+)?|shrink(-\d+)?|basis-.+|w-.+|min-w-.+|max-w-.+)$/;
+
+function isLayoutUtility(token: string): boolean {
+  const base = token.slice(token.lastIndexOf(':') + 1);
+  return LAYOUT_UTILITY.test(base);
+}
+
+function splitInputLayoutClasses(className?: string): { layout: string; rest: string } {
+  if (!className) return { layout: '', rest: '' };
+  const layout: string[] = [];
+  const rest: string[] = [];
+  for (const token of className.split(/\s+/).filter(Boolean)) {
+    (isLayoutUtility(token) ? layout : rest).push(token);
+  }
+  return { layout: layout.join(' '), rest: rest.join(' ') };
+}
+
+const Input = React.forwardRef<HTMLInputElement, InputProps>(
+  ({ className, wrapClassName, type, icon, highlightOnFocus = true, rightIcon, ...props }, ref) => {
+    const { layout, rest } = splitInputLayoutClasses(className);
+    return (
+      <div className={cn('relative flex max-w-full items-center', layout, wrapClassName)}>
+        {icon && (
+          <span className="text-muted-foreground pointer-events-none absolute left-3 flex items-center">{icon}</span>
+        )}
+        <input
+          ref={ref}
+          type={type}
+          data-slot="input"
+          className={cn(
+            'border-input selection:bg-primary selection:text-primary-foreground file:text-foreground dark:bg-input/30 placeholder:text-text-placeholder flex h-9 w-full max-w-full min-w-0 rounded-md border bg-transparent px-3 py-1 text-base shadow-xs transition-[color,box-shadow] outline-none file:inline-flex file:h-7 file:border-0 file:bg-transparent file:text-sm file:font-medium disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50 md:text-sm',
+            highlightOnFocus && 'focus-visible:border-highlight-text focus-visible:shadow-input',
+            'aria-invalid:border-destructive aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40',
+            highlightOnFocus &&
+              'aria-invalid:focus-visible:border-destructive aria-invalid:focus-visible:shadow-input-invalid',
+            icon ? 'pl-9' : '',
+            rightIcon ? 'pr-9' : '',
+            rest
+          )}
+          {...props}
+        />
+        {rightIcon && (
+          <span className="text-muted-foreground pointer-events-none absolute right-3 flex items-center">
+            {rightIcon}
+          </span>
+        )}
+      </div>
+    );
+  }
+);
+
+Input.displayName = 'Input';
+
+export { Input };

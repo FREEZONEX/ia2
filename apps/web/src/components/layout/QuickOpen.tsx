@@ -9,7 +9,7 @@ import { useRuntime } from "@/state/runtime"
 import type { HmiListEntry } from "@/types/generated/HmiListEntry"
 
 type Entry = {
-  kind: "pou" | "device" | "edge" | "hmi"
+  kind: "pou" | "device" | "edge" | "hmi" | "config"
   id: string
   label: string
   hint: string
@@ -18,8 +18,8 @@ type Entry = {
 
 /** Project resources share one keyboard picker. HMI screens are fetched
  * from their own endpoint, so a failed lookup never looks like an empty list. */
-export function QuickOpen({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const { project, selectPou, selectDevice, selectEdge, selectHmi, projectEpoch } = useRuntime()
+export function QuickOpen({ open, onClose, onChooseResource }: { open: boolean; onClose: () => void; onChooseResource?: () => void }) {
+  const { project, selectPou, selectDevice, selectEdge, selectHmi, openTasks, openIoMap, projectEpoch } = useRuntime()
   const [query, setQuery] = useState("")
   const [active, setActive] = useState(0)
   const [screens, setScreens] = useState<HmiListEntry[]>([])
@@ -67,12 +67,14 @@ export function QuickOpen({ open, onClose }: { open: boolean; onClose: () => voi
         kind: "edge", id: e.name, label: e.name, hint: e.host,
         open: () => void selectEdge(e.name),
       })),
+      { kind: "config", id: "tasks", label: "Tasks", hint: "Program schedule", open: () => void openTasks() },
+      { kind: "config", id: "iomap", label: "IO Mapping", hint: "Variable bindings", open: () => void openIoMap() },
       ...screens.map((s): Entry => ({
         kind: "hmi", id: s.path, label: s.path, hint: s.title || "HMI screen",
         open: () => void selectHmi(s.path),
       })),
     ]
-  }, [project, screens, selectPou, selectDevice, selectEdge, selectHmi])
+  }, [project, screens, selectPou, selectDevice, selectEdge, selectHmi, openIoMap, openTasks])
 
   const matches = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -88,6 +90,7 @@ export function QuickOpen({ open, onClose }: { open: boolean; onClose: () => voi
   const choose = (entry: Entry | undefined) => {
     if (!entry) return
     entry.open()
+    onChooseResource?.()
     onClose()
   }
 
@@ -107,7 +110,7 @@ export function QuickOpen({ open, onClose }: { open: boolean; onClose: () => voi
       >
         <div className="pl-4 pr-10 pb-2 pt-4">
           <DialogTitle className="text-[14px] font-medium">Quick open</DialogTitle>
-          <DialogDescription className="mt-1 text-xs">Find a program, device, edge or HMI screen in this project.</DialogDescription>
+          <DialogDescription className="mt-1 text-xs">Search project files, settings and HMI screens.</DialogDescription>
         </div>
         <div className="flex items-center gap-2 border-b border-border px-4">
           <Search className="size-4 shrink-0 text-muted-foreground" aria-hidden />

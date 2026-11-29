@@ -6,6 +6,7 @@
  * appear. Bundled rather than CDN-linked so the IDE renders identically
  * on offline / air-gapped plant networks. Only the weights the UI
  * actually uses are pulled in; both families stay local for offline editing. */
+@import "@fontsource-variable/inter/wght.css";
 @import "@fontsource/ibm-plex-sans/400.css";
 @import "@fontsource/ibm-plex-sans/500.css";
 @import "@fontsource/ibm-plex-sans/600.css";
@@ -111,6 +112,7 @@
      live values, badges) — that split is what makes the IDE read as a
      tool rather than a website. System fallbacks keep the layout stable
      if the woff2 hasn't landed yet. */
+  --font-heading: "Inter Variable", "IBM Plex Sans", system-ui, sans-serif;
   --font-sans: "IBM Plex Sans", "IBM Plex Sans SC", "Microsoft YaHei UI",
     "PingFang SC", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
@@ -118,7 +120,7 @@
      all share a near-identical curvature — per the design language we
      don't want the radius itself becoming a visual element. */
   --radius-sm: calc(var(--radius) - 2px);
-  --radius-md: calc(var(--radius) - 1px);
+  --radius-md: var(--radius);
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) + 2px);
   --color-background: var(--background);
@@ -138,6 +140,18 @@
   --color-destructive: var(--destructive);
   --color-selection: var(--selection);
   --color-selection-foreground: var(--selection-foreground);
+  --color-button-primary: var(--primary);
+  --color-button-primary-hover: color-mix(in srgb, var(--primary) 90%, var(--background));
+  --color-button-destructive: #b91c1c;
+  --color-button-destructive-hover: #991b1b;
+  --color-button-highlight-hover: #c1f14a;
+  --color-bg-accent: var(--accent);
+  --color-bg-tertiary: var(--secondary);
+  --color-text: var(--foreground);
+  --color-text-placeholder: var(--muted-foreground);
+  --color-highlight-text: #7ea815;
+  --shadow-input: 0 0 0 2px rgb(162 216 26 / 20%);
+  --shadow-input-invalid: 0 0 0 2px color-mix(in srgb, var(--destructive) 20%, transparent);
   --color-button-highlight: var(--button-highlight);
   --color-highlight: var(--highlight);
   --color-highlight-foreground: var(--highlight-foreground);
@@ -185,7 +199,7 @@ html, body, #root {
 body {
   margin: 0;
   @apply font-sans;
-  font-size: 13px;
+  font-size: 14px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
@@ -358,20 +372,46 @@ input, textarea { font: inherit; }
 }
 
 @layer components {
-.ia2-workspace-header { height: 48px; min-height: 48px; gap: 12px; }
-.ia2-workspace-header [data-app-brand] { display: flex; }
-/* The native caption already carries IA2's icon and name. */
-:root[data-ia2-desktop] .ia2-workspace-header { height: 40px; min-height: 40px; gap: 8px; }
-:root[data-ia2-desktop] [data-app-brand],
-:root[data-ia2-desktop] [data-app-brand-separator] { display: none; }
+.ia2-workspace-header { min-height: 48px; }
+[data-native-project-icon], :root[data-ia2-desktop] [data-app-brand] { display: none; }
+:root[data-ia2-desktop] [data-native-project-icon] { display: block; }
+:root[data-ia2-desktop] .ia2-workspace-header { min-height: 40px; }
 .ia2-pane { display: flex; height: 100%; min-height: 0; min-width: 0; flex-direction: column; background: var(--background); }
-.ia2-pane-header { display: flex; flex-shrink: 0; flex-wrap: wrap; align-items: center; gap: 12px; min-height: 52px; padding: 10px 16px; border-bottom: 1px solid var(--border); background: var(--background); }
-.ia2-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 16px; }
-.ia2-section-label { font-size: 12px; font-weight: 500; color: var(--muted-foreground); }
+.ia2-page-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 600 30px/36px var(--font-heading); letter-spacing: -0.025em; }
+.ia2-pane-header { display: flex; flex-shrink: 0; flex-wrap: wrap; align-items: center; gap: 12px 24px; padding: 12px 24px 16px; background: var(--background); }
+.ia2-pane-header > div:first-child { flex-basis: min(100%, 12rem); }
+.ia2-dock-header { height: 40px; flex-wrap: nowrap; gap: 8px; padding: 0 16px; background: var(--secondary); }
+.ia2-dock-header > div:first-child { flex-basis: 0; }
+.ia2-nav-group { margin: 20px 8px 4px; font-size: 12px; font-weight: 500; color: var(--muted-foreground); }
+.ia2-nav-group:first-child { margin-top: 4px; }
+.ia2-nav-row { display: flex; align-items: center; gap: 2px; }
+.ia2-nav-link { display: flex; min-width: 0; min-height: 32px; align-items: center; flex: 1; gap: 8px; padding: 0 8px; border-radius: var(--radius); text-align: left; font-size: 14px; }
+.ia2-nav-link > svg { width: 16px; height: 16px; flex-shrink: 0; color: var(--muted-foreground); }
+.ia2-nav-link .ia2-disclosure { margin-left: auto; width: 12px; height: 12px; }
+.ia2-nav-count { margin-left: auto; font-size: 12px; font-variant-numeric: tabular-nums; color: var(--muted-foreground); }
+.ia2-nav-count + .ia2-disclosure { margin-left: 0; }
+.ia2-nav-link:hover, .ia2-resource-nav [aria-current="page"] { background: var(--accent); }
+.ia2-resource-nav [aria-current="page"] { border-radius: var(--radius); font-weight: 500; }
+.ia2-split[data-focused="true"] [data-panel][id="monitor"] { position: absolute; inset: 0; z-index: 5; background: var(--background); }
+.ia2-split[data-focused="true"] [data-separator] { visibility: hidden; }
+.ia2-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 24px; }
+.ia2-section-label { font-size: 14px; font-weight: 500; }
+@media (max-width: 767px) {
+  .ia2-pane-header { padding: 8px 16px 12px; gap: 8px; }
+  .ia2-page-title { font-size: 24px; line-height: 32px; }
+  .ia2-dock-header { padding: 0 12px; }
+}
+.ia2-hmi-workarea { container: hmi-workarea / inline-size; }
+@container hmi-workarea (max-width: 719px) {
+  .ia2-hmi-panes { flex-direction: column; }
+  .ia2-hmi-inspector { width: 100%; max-height: 50%; border-left: 0; border-top: 1px solid var(--border); }
+}
 .ia2-field-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 16px; }
-.ia2-table { width: 100%; border-collapse: collapse; font-size: 13px; }
-.ia2-table th { font-size: 12px; font-weight: 500; color: var(--muted-foreground); text-align: left; background: var(--secondary); }
-.ia2-table th, .ia2-table td { height: 36px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
+.ia2-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.ia2-table thead th { font-size: 12px; font-weight: 500; color: var(--muted-foreground); text-align: left; background: var(--secondary); }
+.ia2-table th, .ia2-table td { height: 40px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
+.ia2-readings tr { height: 40px; }
+.ia2-table tbody th { text-align: left; }
 .ia2-table tbody tr:hover { background: var(--secondary); }
 
 }

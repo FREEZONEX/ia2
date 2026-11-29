@@ -101,6 +101,7 @@ export function LDEditor({
   return (
     <div className={cn("flex h-full min-h-0 flex-col", className)}>
       <EditorHeader
+        path={path}
         name={prog.name}
         language="ld"
         pouType={prog.pou_type}

@@ -87,7 +87,7 @@ export function NewFolderDialog({ open, onOpenChange, section, parent }: Props) 
           <Button variant="ghost" disabled={submitting} onClick={() => onOpenChange(false)}>
             Cancel
           </Button>
-          <Button onClick={submit} disabled={!trimmed || submitting}>
+          <Button variant="primary" onClick={submit} disabled={!trimmed || submitting}>
             {submitting ? "Creating…" : "Create"}
           </Button>
         </DialogFooter>
