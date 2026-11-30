@@ -108,11 +108,12 @@ and debug binaries in `target/debug`. The gate honors `CARGO_TARGET_DIR`.
   and stops the schedule.
 - `pnpm --dir apps/web test:hmi-hosts` uses the same screen in the IDE and
   standalone HMI. Its loopback gateway controls snapshot delivery for
-  stale feedback and connection or run changes. The server and runtime
-  still answer status reads and perform writes. It checks navigation,
+  stale feedback, same-stream recovery and connection or run changes. The
+  server and runtime still answer status reads and perform writes. It checks navigation,
   mapped-input warning geometry, trend gaps, alarms, write counts and
-  independent runtime readback. The IDE journey also checks that
-  property edits and drags retain their drafts on HTTP 412 and can be
+  independent runtime readback. The IDE journey switches to Arrange and back
+  while a status reply is in flight. It also checks that property edits and
+  drags retain their drafts on HTTP 412 and can be
   reapplied after a re-read.
 
 The browser version and startup errors appear in each step log.

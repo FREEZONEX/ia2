@@ -411,9 +411,12 @@ The canvas checks both direct actions and confirmed actions against the current
 live-feed store at dispatch time. A connected SSE socket alone is insufficient:
 a snapshot must have arrived after connection and its scan count and timestamp
 must have advanced within the freshness budget. Repeated frozen snapshots do not
-renew that budget. Disconnects, cleared snapshots, observed counter resets and
-repointing the stream at another runtime (Debug attach/detach) invalidate
-outstanding confirmations; reconnecting does not resend anything.
+renew that budget. A gap that exhausts the budget invalidates outstanding
+confirmations, including ones waiting for runtime status. After recovery the
+operator must request the action again. A card can stay open across any number
+of continuously fresh scans. Disconnects, cleared snapshots, observed counter
+resets and repointing the stream at another runtime (Debug attach/detach) also
+invalidate outstanding confirmations. Recovery never resends a write.
 
 The budget is 2 seconds or twice the runtime's scan cadence, whichever is
 larger, capped at 30 seconds. The cadence comes from `scan_period_ms` on
@@ -548,8 +551,9 @@ arrow keys. Trend plots stay within the bounds of their node.
 **Operate** enables configured actions and locks the layout. **Arrange** enables
 layout editing and suppresses operator writes. Selecting an element opens its properties
 beside the canvas, or below it when the available pane is narrower than 720 px.
-Changing mode or screen cancels
-pending action confirmations. Failed writes, layout saves and alarm acknowledgments
+Changing mode or screen cancels pending action confirmations, including a
+confirmed action still waiting for runtime status. Returning to the previous
+view requires a new action. Failed writes, layout saves and alarm acknowledgments
 remain visible. A runtime watchdog lock disables writes. While a confirmation is
 open, Tab and Shift+Tab stay in the dialog and Escape cancels the request.
 

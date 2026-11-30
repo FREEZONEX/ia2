@@ -41,7 +41,9 @@ type PendingConfirm = {
   loaded: LoadedHmi
   path: string
   host: HmiHost
+  viewGeneration: number
   feedGeneration: number
+  freshnessGeneration: number
 }
 
 export type RequestHmiAction = (nodeId: string, action: HmiAction, value?: number) => void
@@ -64,6 +66,9 @@ export function useHmiActions(context: ActionContext) {
   // A status request can outlive the screen that started it. Recheck the
   // committed render, including a reload that has started but not finished.
   const actionContext = useRef(context)
+  // A return to the same view cannot restore a check started before leaving it.
+  const viewGeneration = useRef(0)
+  useLayoutEffect(() => { viewGeneration.current++ }, [host, path, mode])
   // Published after commit, not during render: a render React throws away
   // (StrictMode's double pass, an interrupted concurrent render) would
   // otherwise leave this pointing at state that was never on screen.
@@ -87,6 +92,7 @@ export function useHmiActions(context: ActionContext) {
     if (request.host.writesBlocked) throw new Error(request.host.writesBlocked)
     const current = actionContext.current
     if (!mounted.current || current.mode !== "operate" || current.host !== request.host ||
+        viewGeneration.current !== request.viewGeneration ||
         current.path !== request.path || current.loaded !== request.loaded || current.loadError ||
         !current.isCurrentRevision(request.loaded.revision)) {
       throw new Error("Screen changed — request the action again")
@@ -96,6 +102,9 @@ export function useHmiActions(context: ActionContext) {
     }
     const fresh = liveFeedStore.getFreshSnapshot()
     if (!fresh) throw new Error(staleFeedReason())
+    if (request.freshnessGeneration !== liveFeedStore.getFreshnessGeneration()) {
+      throw new Error("Live data was interrupted — request the action again")
+    }
     const node = findNode(request.loaded.doc.root, request.nodeId)
     if (!node || !canHostAction(node.type)) throw new Error("Control unavailable — action not sent")
     const enabled = node.bind["enable"]
@@ -197,7 +206,9 @@ export function useHmiActions(context: ActionContext) {
       if (!loaded) return
       const request: PendingConfirm = {
         nodeId, action, write: res.write, loaded, path, host,
+        viewGeneration: viewGeneration.current,
         feedGeneration: liveFeedStore.getGeneration(),
+        freshnessGeneration: liveFeedStore.getFreshnessGeneration(),
       }
       try {
         checkWrite(request)

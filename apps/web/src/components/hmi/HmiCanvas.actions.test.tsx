@@ -101,6 +101,25 @@ describe("HMI write revalidation", () => {
     expect(host.write).not.toHaveBeenCalled()
   })
 
+  it.each(["silent feed", "frozen scan", "wider budget"])("requires a new confirmation after recovery from a %s", async kind => {
+    render(canvas())
+    await openConfirm()
+    act(() => {
+      clock += 2000
+      if (kind === "frozen scan") update(1)
+      if (kind === "wider budget") liveFeedStore.setScanPeriodMs(5000)
+      else update(2)
+    })
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }))
+    await flush()
+    expect(host.write).not.toHaveBeenCalled()
+    expect(screen.getByRole("alert").textContent).toContain("Live data was interrupted")
+    act(() => update(3))
+    await openConfirm()
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }))
+    await waitFor(() => expect(host.write).toHaveBeenCalledTimes(1))
+  })
+
   it("requires a new snapshot after reconnection and a new confirmation", async () => {
     render(canvas())
     await openConfirm()
@@ -149,7 +168,7 @@ describe("HMI write revalidation", () => {
     expect(screen.getByRole("alert").textContent).toContain("status unavailable")
   })
 
-  it.each(["interlock", "arrange", "unmount", "disconnect", "stale", "path"])("rechecks after the status await: %s", async change => {
+  it.each(["interlock", "arrange", "arrange and return", "unmount", "disconnect", "stale", "recovered", "path"])("rechecks after the status await: %s", async change => {
     let release!: (s: { running: boolean; alarm: null }) => void
     vi.mocked(host.runtimeState).mockImplementation(() => new Promise(resolve => { release = resolve }))
     const view = render(canvas())
@@ -158,13 +177,18 @@ describe("HMI write revalidation", () => {
     await flush()
     expect(host.write).not.toHaveBeenCalled()
     expect(release).toBeTypeOf("function")
+    if (change === "arrange and return") {
+      view.rerender(canvas("arrange"))
+      view.rerender(canvas("operate"))
+    }
     act(() => {
       if (change === "interlock") update(2, false)
       if (change === "arrange") view.rerender(canvas("arrange"))
       if (change === "path") view.rerender(canvas("operate", "another"))
       if (change === "unmount") view.unmount()
       if (change === "disconnect") liveFeedStore.setConnected(false)
-      if (change === "stale") clock += 2100
+      if (change === "stale" || change === "recovered") clock += 2100
+      if (change === "recovered") update(2)
     })
     await act(async () => release({ running: true, alarm: null }))
     expect(host.write).not.toHaveBeenCalled()

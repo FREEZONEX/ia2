@@ -290,9 +290,10 @@ async function writeJourney(browser, entry, upstream, gateway) {
     await button(dialog, 'Cancel').click()
     assert.equal(receipt.writes.length, 0)
     receipt.cancel = { writes: receipt.writes.length }
+    const staleBanner = page.getByText('Live feedback stale · waiting for a fresh scan', { exact: true })
     await openConfirm()
     gateway.mute(true)
-    await page.getByText('Live feedback stale · waiting for a fresh scan', { exact: true }).waitFor()
+    await staleBanner.waitFor()
     await confirm()
     const expiry = page.getByRole('alert').filter({ hasText: 'No advancing live data' })
     await expiry.waitFor()
@@ -300,6 +301,18 @@ async function writeJourney(browser, entry, upstream, gateway) {
     assert.equal(receipt.writes.length, 0)
     gateway.mute(false)
     await waitFeedback(page, 'feedback', 'off')
+
+    // Keep one card open across expiry and recovery on the same SSE stream.
+    await openConfirm()
+    gateway.mute(true)
+    await staleBanner.waitFor()
+    gateway.mute(false)
+    await waitFeedback(page, 'feedback', 'off')
+    await confirm()
+    const interrupted = page.getByRole('alert').filter({ hasText: 'Live data was interrupted' })
+    await interrupted.waitFor()
+    assert.equal(receipt.writes.length, 0)
+    receipt.refusals.recovered = { message: await interrupted.textContent(), writes: receipt.writes.length }
 
     await heldRefusal('connection', async () => {
       gateway.disconnect()
@@ -323,6 +336,17 @@ async function writeJourney(browser, entry, upstream, gateway) {
     await waitFeedback(page, 'feedback', 'off')
 
     if (entry === 'ide') {
+      const modeStatus = await confirmWhile(async () => {
+        await button(page, 'Arrange').click()
+        await button(page, 'Controls').waitFor({ state: 'detached' })
+        await button(page, 'Operate').click()
+        await button(page, 'Controls').waitFor()
+      })
+      const modeRefusal = page.getByRole('alert').filter({ hasText: 'Screen changed' })
+      await modeRefusal.waitFor()
+      assert.ok(modeStatus.includes(200))
+      assert.equal(receipt.writes.length, 0)
+      receipt.refusals.mode = { status: modeStatus, message: await modeRefusal.textContent(), writes: receipt.writes.length }
       const status = await confirmWhile(async () => {
         await button(page, 'Switch project: hmi_browser').click()
         await page.getByRole('menuitem', { name: 'hmi_aux', exact: true }).click()
@@ -352,6 +376,8 @@ async function writeJourney(browser, entry, upstream, gateway) {
     assert.equal(receipt.writes.length, 0)
     const before = await waitValue(upstream, entry, 0)
     await openConfirm()
+    // Healthy advancing scans keep this original card usable beyond the base budget.
+    await delay(2200)
     const sent = page.waitForResponse(response => response.request().method() === 'POST'
       && /\/(?:write|variables\/level)$/.test(new URL(response.url()).pathname))
     await confirm()
