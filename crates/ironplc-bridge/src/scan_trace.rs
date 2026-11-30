@@ -125,7 +125,7 @@ pub(crate) struct Recorder {
     dropped: Arc<AtomicU64>,
 }
 impl Recorder {
-    fn disabled() -> Self {
+    pub(crate) fn disabled() -> Self {
         Self {
             sender: None,
             dropped: Arc::new(AtomicU64::new(0)),

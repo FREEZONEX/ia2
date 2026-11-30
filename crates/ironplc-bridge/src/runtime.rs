@@ -946,6 +946,9 @@ enum DeviceSource {
     Specs(Vec<DeviceSpec>),
     #[cfg(test)]
     Prebuilt(Vec<Box<dyn IoDevice>>),
+    /// Simulated adapters on a private, auto-advancing Tokio scan clock.
+    #[cfg(test)]
+    PrebuiltWithPausedTime(Vec<Box<dyn IoDevice>>),
     #[cfg(test)]
     PrebuiltWithRetries(Vec<Box<dyn IoDevice>>, Vec<DeviceSpec>),
 }
@@ -975,7 +978,9 @@ fn validate_scan_clock(
             })
             .collect(),
         #[cfg(test)]
-        DeviceSource::Prebuilt(devices) | DeviceSource::PrebuiltWithRetries(devices, _) => {
+        DeviceSource::Prebuilt(devices)
+        | DeviceSource::PrebuiltWithPausedTime(devices)
+        | DeviceSource::PrebuiltWithRetries(devices, _) => {
             devices.iter().filter_map(|d| d.cycle_period()).collect()
         }
     };
@@ -1022,7 +1027,9 @@ async fn acquire_devices(
     match source {
         DeviceSource::Specs(specs) => connect_devices(specs).await,
         #[cfg(test)]
-        DeviceSource::Prebuilt(devices) => prebuilt_devices(devices, Vec::new()),
+        DeviceSource::Prebuilt(devices) | DeviceSource::PrebuiltWithPausedTime(devices) => {
+            prebuilt_devices(devices, Vec::new())
+        }
         #[cfg(test)]
         DeviceSource::PrebuiltWithRetries(devices, retries) => prebuilt_devices(devices, retries),
     }
@@ -1210,6 +1217,11 @@ fn spawn_units_configured(
                 return;
             }
         };
+        let scan_clock = match &device_source {
+            #[cfg(test)]
+            DeviceSource::PrebuiltWithPausedTime(_) => ScanClock::PausedTokio,
+            _ => ScanClock::System,
+        };
         let (mut devices, reports, failed_specs) = io_rt.block_on(acquire_devices(device_source));
 
         if let Some(capture) = devices.iter().find_map(|device| {
@@ -1220,10 +1232,10 @@ fn spawn_units_configured(
             let _ = axis_capture_slot.set(capture);
         }
 
-        let rt = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
+        let mut scan_runtime = tokio::runtime::Builder::new_current_thread();
+        #[cfg(test)]
+        scan_runtime.start_paused(!scan_clock.is_system());
+        let rt = match scan_runtime.enable_all().build() {
             Ok(rt) => rt,
             Err(e) => {
                 tracing::error!(%e, "failed to create scan-thread runtime");
@@ -1306,6 +1318,7 @@ fn spawn_units_configured(
             let result = AssertUnwindSafe(run_loop_async(
                 &io_handle,
                 &mut failsafe_jobs,
+                scan_clock,
                 expected_cycle,
                 units,
                 &mut devices,
@@ -2248,6 +2261,32 @@ fn resolve_mapping(
     ))
 }
 
+/// The clock for scan deadlines, VM time, and snapshot cadence.
+#[derive(Clone, Copy)]
+enum ScanClock {
+    System,
+    #[cfg(test)]
+    PausedTokio,
+}
+
+impl ScanClock {
+    fn now(self) -> Instant {
+        match self {
+            Self::System => Instant::now(),
+            #[cfg(test)]
+            Self::PausedTokio => tokio::time::Instant::now().into_std(),
+        }
+    }
+
+    fn elapsed_since(self, instant: Instant) -> Duration {
+        self.now().saturating_duration_since(instant)
+    }
+
+    fn is_system(self) -> bool {
+        matches!(self, Self::System)
+    }
+}
+
 /// Per-unit scheduling state. Lives in a Vec parallel to `runnings`
 /// (the `VmRunning`s borrow their containers, so unit bookkeeping stays
 /// in plain owned data).
@@ -2504,6 +2543,7 @@ impl Drop for ExitGuard {
 async fn run_loop_async(
     io_handle: &tokio::runtime::Handle,
     failsafe_jobs: &mut FailsafeJobs,
+    scan_clock: ScanClock,
     expected_cycle: Option<Duration>,
     mut units: Vec<ProgramUnit>,
     // Devices are borrowed so the outer wrapper retains ownership for
@@ -2791,12 +2831,17 @@ async fn run_loop_async(
 
     // ---- Scan loop ----
     #[cfg(feature = "scan-trace")]
-    let scan_trace = crate::scan_trace::Recorder::from_env(&instances);
+    let scan_trace = if scan_clock.is_system() {
+        crate::scan_trace::Recorder::from_env(&instances)
+    } else {
+        // Virtual deadlines cannot be correlated with CLOCK_MONOTONIC traces.
+        crate::scan_trace::Recorder::disabled()
+    };
     #[cfg(feature = "scan-trace")]
     let mut trace_sleep = None;
     let mut pulses = PulseDeadlines::default();
-    let start = Instant::now();
-    let mut last_snapshot = Instant::now() - Duration::from_secs(1);
+    let start = scan_clock.now();
+    let mut last_snapshot = start - Duration::from_secs(1);
     let mut last_retain_flush = Instant::now();
     // Every unit is due immediately on the first tick (matches the old
     // single-unit loop, which ran its first scan right away).
@@ -2846,7 +2891,8 @@ async fn run_loop_async(
     // Device I/O, reconnect and diagnostic writer threads already exist. Apply
     // only to this dedicated scan thread, before the first begin_cycle arms the
     // output gate. A requested policy must never silently fall back to CFS.
-    let mut use_native_sleep = cfg!(target_os = "linux");
+    // A paused test runtime advances only through Tokio's timer.
+    let mut use_native_sleep = cfg!(target_os = "linux") && scan_clock.is_system();
     if use_native_sleep {
         if let Err(error) = iocore::realtime::set_current_thread_min_timerslack() {
             tracing::warn!(
@@ -3191,15 +3237,15 @@ async fn run_loop_async(
                 }
                 last_retain_flush = Instant::now();
             }
-            if last_snapshot.elapsed() >= SNAPSHOT_PERIOD {
+            if scan_clock.elapsed_since(last_snapshot) >= SNAPSHOT_PERIOD {
                 snapshots.publish(
                     &runnings,
                     &mut input_quality,
                     &device_health,
-                    start.elapsed().as_micros() as u64,
+                    scan_clock.elapsed_since(start).as_micros() as u64,
                     max_scan_count(&clocks),
                 );
-                last_snapshot = Instant::now();
+                last_snapshot = scan_clock.now();
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
             continue;
@@ -3209,7 +3255,7 @@ async fn run_loop_async(
             // unit so the frozen time isn't booked as overruns, and
             // every unit runs on this first tick — a step from pause
             // advances the entire plant by one scan.
-            let now = Instant::now();
+            let now = scan_clock.now();
             for c in clocks.iter_mut() {
                 c.next_due = now;
             }
@@ -3262,7 +3308,7 @@ async fn run_loop_async(
                 continue;
             }
         }
-        let tick_now = Instant::now();
+        let tick_now = scan_clock.now();
         if sync_active || (sync_device.is_some() && !using_observation_clock) {
             for clock in &mut clocks {
                 clock.next_due = tick_now;
@@ -3370,7 +3416,7 @@ async fn run_loop_async(
             let trace_logic = scan_trace.point();
 
             // Run one scan for this unit
-            let now_us = start.elapsed().as_micros() as u64;
+            let now_us = scan_clock.elapsed_since(start).as_micros() as u64;
             let result = if execution_tasks[i].0 {
                 run_scan(&mut runnings[i], now_us, &stop, execution_tasks[i].1)
             } else {
@@ -3484,7 +3530,7 @@ async fn run_loop_async(
             // don't burn CPU catching up.
             let interval = clocks[i].interval;
             clocks[i].next_due += interval;
-            let after = Instant::now();
+            let after = scan_clock.now();
             if sync_active || clocks[i].next_due > after {
                 clocks[i].consecutive_overruns = 0;
             } else {
@@ -3612,15 +3658,15 @@ async fn run_loop_async(
 
         // Snapshot at ~10 Hz (also when no unit was due this tick —
         // idle wake-ups are capped at SNAPSHOT_PERIOD below).
-        if last_snapshot.elapsed() >= SNAPSHOT_PERIOD {
+        if scan_clock.elapsed_since(last_snapshot) >= SNAPSHOT_PERIOD {
             snapshots.publish(
                 &runnings,
                 &mut input_quality,
                 &device_health,
-                start.elapsed().as_micros() as u64,
+                scan_clock.elapsed_since(start).as_micros() as u64,
                 max_scan_count(&clocks),
             );
-            last_snapshot = Instant::now();
+            last_snapshot = scan_clock.now();
         }
 
         retain_control.mark_scan(clocks.iter().map(|c| c.scan_count).sum());
@@ -3639,7 +3685,7 @@ async fn run_loop_async(
             .map(|c| c.next_due)
             .min()
             .expect("at least one unit");
-        let now = Instant::now();
+        let now = scan_clock.now();
         if !sync_active && earliest > now {
             let target = earliest.min(now + SNAPSHOT_PERIOD);
             #[cfg(feature = "scan-trace")]
@@ -3845,6 +3891,35 @@ mod tests {
             }
         }
         last.expect("scan loop emitted at least one snapshot")
+    }
+
+    /// Follow actual published scans. The wall-clock timeout only bounds a
+    /// broken or stopped test; the assertions use the scan thread's clock.
+    async fn wait_for_scan(
+        handle: &ProgramHandle,
+        observed: impl Fn(&VarSnapshot) -> bool,
+    ) -> VarSnapshot {
+        let mut snapshots = handle.subscribe();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match snapshots.recv().await {
+                    Ok(scan) if observed(&scan) => return scan,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => panic!("scan publisher closed"),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            handle.stop();
+            panic!(
+                "scan condition timed out: overruns={}, streak={}, latch={:?}, fault={:?}",
+                handle.scan_overruns(),
+                handle.consecutive_scan_overruns(),
+                handle.latch_reason(),
+                handle.fault()
+            )
+        })
     }
 
     fn var_value(snap: &VarSnapshot, name: &str) -> String {
@@ -4675,7 +4750,7 @@ mod tests {
     async fn scan_overruns_are_counted_and_the_streak_clears() {
         let handle = spawn_units_inner(
             vec![single_unit(trivial_container(), 5)],
-            DeviceSource::Prebuilt(vec![]),
+            DeviceSource::PrebuiltWithPausedTime(vec![]),
             Vec::new(),
             None,
             WriteGovernance::default(),
@@ -4683,43 +4758,25 @@ mod tests {
 
         // Negative control. Without it a fixture that overruns on its own
         // would make the assertions below pass for the wrong reason.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        wait_for_scan(&handle, |s| s.scan_count >= 40).await;
         assert_eq!(handle.scan_overruns(), 0, "an idle 5 ms unit must keep up");
         assert_eq!(handle.consecutive_scan_overruns(), 0);
 
         // Stay UNDER the trip threshold: this is the middle ground that had
         // no signal at all, not the latched end state.
+        let injected = WATCHDOG_OVERRUN_THRESHOLD - 1;
         handle
-            .inject_scan_stall(12, WATCHDOG_OVERRUN_THRESHOLD - 2)
+            .inject_scan_stall(12, injected)
             .await
             .expect("inject reaches the loop");
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while handle.scan_overruns() == 0 && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        let during = handle.scan_overruns();
-        assert!(
-            during > 0,
-            "12 ms stalls against a 5 ms interval must count"
-        );
+        wait_for_scan(&handle, |_| {
+            handle.scan_overruns() >= u64::from(injected) && handle.consecutive_scan_overruns() == 0
+        })
+        .await;
+        assert_eq!(handle.scan_overruns(), u64::from(injected));
         assert!(
             !handle.watchdog_tripped(),
-            "under the threshold must not trip"
-        );
-
-        // The streak clears once scans land on time again; the total does not.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while handle.consecutive_scan_overruns() > 0 && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        assert_eq!(
-            handle.consecutive_scan_overruns(),
-            0,
-            "recovery must clear the streak — it is the distance to the trip"
-        );
-        assert!(
-            handle.scan_overruns() >= during,
-            "the total is history and must not be walked back by recovery"
+            "a recovered streak below the threshold must not trip"
         );
 
         tokio::time::timeout(Duration::from_secs(5), handle.shutdown())
@@ -5155,7 +5212,9 @@ mod tests {
         ) -> Result<(), IoError> {
             // Stalling here is what makes the scan overrun its interval; it
             // also puts the counter on the exact path the guard protects.
-            tokio::time::sleep(self.stall).await;
+            if !self.stall.is_zero() {
+                tokio::time::sleep(self.stall).await;
+            }
             if self.failsafe_engaged.load(Ordering::Relaxed) {
                 self.writes_after_failsafe.fetch_add(1, Ordering::Relaxed);
             }
@@ -5171,6 +5230,29 @@ mod tests {
         fn is_healthy(&self) -> bool {
             true
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn zero_stall_device_writes_complete_without_waiting_for_a_timer() {
+        use futures_util::FutureExt;
+        let mut device = StallingDevice {
+            name: "mock".into(),
+            stall: Duration::ZERO,
+            failsafe_engaged: Arc::new(AtomicBool::new(false)),
+            writes_after_failsafe: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        // Move off the timer wheel's millisecond boundary.
+        tokio::time::advance(Duration::from_micros(500)).await;
+        device
+            .write_channel("aout", ChannelValue::I32(1))
+            .now_or_never()
+            .expect("zero delay must complete on the first poll, even with a delayed timer wake")
+            .expect("write");
+        device.stall = Duration::from_millis(12);
+        assert!(device
+            .write_channel("aout", ChannelValue::I32(2))
+            .now_or_never()
+            .is_none());
     }
 
     /// Regression gate: once the scan watchdog trips, the normal output
@@ -5442,14 +5524,15 @@ mod tests {
 
         let handle = spawn_units_inner(
             vec![single_unit(container, 5)],
-            DeviceSource::Prebuilt(devices),
+            DeviceSource::PrebuiltWithPausedTime(devices),
             mappings,
             None,
             WriteGovernance::default(),
         );
 
         // Negative control: with no injection the run must stay healthy.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        wait_for_scan(&handle, |s| s.scan_count >= 40).await;
+        assert_eq!(handle.scan_overruns(), 0);
         assert!(
             !handle.watchdog_tripped(),
             "a zero-stall device must not trip the watchdog by itself — \
@@ -5462,27 +5545,27 @@ mod tests {
             .inject_scan_stall(12, WATCHDOG_OVERRUN_THRESHOLD + 1)
             .await
             .expect("inject reaches the loop");
-        tokio::time::sleep(Duration::from_millis(400)).await;
-
-        let tripped = handle.watchdog_tripped();
-        tokio::time::timeout(Duration::from_secs(5), handle.shutdown())
-            .await
-            .expect("shutdown joins");
-
-        assert!(
-            tripped,
-            "six injected 12ms stalls against a 5ms interval must trip the \
-             watchdog through the real overrun path"
+        let safe = wait_for_scan(&handle, |_| failsafe_engaged.load(Ordering::Relaxed)).await;
+        assert!(handle.watchdog_tripped());
+        assert_eq!(
+            handle.latch_reason(),
+            Some(format!(
+                "scan watchdog: {WATCHDOG_OVERRUN_THRESHOLD} consecutive overruns on main"
+            )),
         );
-        assert!(
-            failsafe_engaged.load(Ordering::Relaxed),
-            "the trip must reach enter_failsafe"
+        wait_for_scan(&handle, |s| s.scan_count >= safe.scan_count + 10).await;
+        assert_eq!(
+            handle.scan_overruns(),
+            u64::from(WATCHDOG_OVERRUN_THRESHOLD + 1)
         );
         assert_eq!(
             writes_after_failsafe.load(Ordering::Relaxed),
             0,
             "the injected trip must latch outputs off exactly like a real one"
         );
+        tokio::time::timeout(Duration::from_secs(5), handle.shutdown())
+            .await
+            .expect("shutdown joins");
     }
 
     /// R1 regression: the injection budget is counted in TICKS, not
@@ -5506,8 +5589,8 @@ mod tests {
         let b = crate::compile(src).expect("counter program compiles");
 
         let handle = spawn_units_inner(
-            vec![unit("a", a, 5, 1), unit("b", b, 5, 1)],
-            DeviceSource::Prebuilt(Vec::new()),
+            vec![unit("a", a, 8, 1), unit("b", b, 8, 1)],
+            DeviceSource::PrebuiltWithPausedTime(Vec::new()),
             Vec::new(),
             None,
             WriteGovernance::default(),
@@ -5515,10 +5598,11 @@ mod tests {
 
         // Negative control: two idle units must not trip on their own,
         // or the rest of the test proves nothing.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        wait_for_scan(&handle, |s| s.scan_count >= 40).await;
+        assert_eq!(handle.scan_overruns(), 0);
         assert!(
             !handle.watchdog_tripped(),
-            "two idle 5ms units must not trip the watchdog by themselves"
+            "two idle 8ms units must not trip the watchdog by themselves"
         );
 
         // Exactly the documented default — what the server fills in when
@@ -5527,8 +5611,9 @@ mod tests {
             .inject_scan_stall(12, WATCHDOG_OVERRUN_THRESHOLD + 1)
             .await
             .expect("inject reaches the loop");
-        tokio::time::sleep(Duration::from_millis(600)).await;
-
+        let expected = 2 * u64::from(WATCHDOG_OVERRUN_THRESHOLD + 1);
+        wait_for_scan(&handle, |_| handle.scan_overruns() >= expected).await;
+        assert_eq!(handle.scan_overruns(), expected);
         let tripped = handle.watchdog_tripped();
         tokio::time::timeout(Duration::from_secs(5), handle.shutdown())
             .await
