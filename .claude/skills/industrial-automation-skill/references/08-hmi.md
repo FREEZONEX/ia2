@@ -21,6 +21,14 @@ remain usable. This is direct input provenance, not dependency tracking through
 PLC calculations. Device loss also raises `__device/<name>` automatically after
 1 s; see [alarms and history](09-sim-alarms.md).
 
+On the IDE and standalone screens, binary status symbols and buttons with
+`bind.on` show **Unknown** for absent or unusable feedback and **Stale**
+when the mapped input or scan has expired. Alarm-only indicators (`bind.alarm`
+without `bind.on`) follow `bind.alarm` for quality, and row symbols (`indicator`,
+`switch`) place the quality chip inline so icons and alarm badges stay visible.
+Small glyphs use a question mark or clock. A current fault can be visible while
+its equipment state is unknown.
+
 Start from project truth, not from a blank page. `cs hmi generate overview`
 builds a deterministic first pass — alarm bar on top, one section per POU
 file, BOOLs as indicators, numerics as value readouts, `*_sp`-named

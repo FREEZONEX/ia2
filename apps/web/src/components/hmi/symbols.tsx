@@ -18,16 +18,39 @@
  *
  * Contract per symbol (mirrored by the server's /api/hmi-symbols catalog):
  * a `live` map with the resolved numeric value per bind key (null when
- * unresolved), and the node's static `props`.
+ * unresolved), a feedback state for binary status glyphs, and the node's
+ * static `props`.
  */
 
-import { useId } from "react"
+import { useId, type ReactNode } from "react"
 
 import { cn } from "@/lib/utils"
-import { cssColor } from "@/lib/hmi-binding"
+import { cssColor, type StateFeedback } from "@/lib/hmi-binding"
 import { sampleSegments } from "@/lib/var-history"
 
 export type SymbolLive = Record<string, number | null>
+export const SYMBOL_STATE_BINDINGS: ReadonlyMap<string, string> = new Map([
+  ["valve", "open"],
+  ["pump", "running"],
+  ["motor", "running"],
+  ["fan", "running"],
+  ["conveyor", "running"],
+  ["indicator", "on"],
+  ["switch", "on"],
+])
+
+/** State binding key carrying feedback quality for a binary status symbol.
+ *  Alarm-only indicators (as emitted by `cs hmi generate overview`) bind
+ *  `alarm` without `on`, so their quality follows `alarm`. */
+export function symbolStateBindKey(
+  symbol: string,
+  bind: Readonly<Record<string, unknown>>,
+): string | undefined {
+  if (symbol === "indicator" && bind["on"] === undefined && bind["alarm"] !== undefined) {
+    return "alarm"
+  }
+  return SYMBOL_STATE_BINDINGS.get(symbol)
+}
 
 type Props = {
   symbol: string
@@ -35,6 +58,10 @@ type Props = {
   h: number
   live: SymbolLive
   props: Record<string, unknown>
+  feedback?: StateFeedback
+  /** Inline feedback badge for horizontal row symbols (`indicator`, `switch`)
+   *  so quality markers sit in-flow without covering icons, alarms, or labels. */
+  feedbackBadge?: ReactNode
   /** Resolved color from the node's `color` bind (map output), when set.
    *  Wins over `props.color`; both fall back to the symbol default. */
   liveColor?: string | null
@@ -50,12 +77,14 @@ type SymProps = {
   liveColor?: string | null
 }
 
+type FeedbackSymProps = SymProps & { feedback: StateFeedback; feedbackBadge?: ReactNode }
+
 const STROKE = 1.5
 const FAULT_STROKE = 2
 /** Height reserved under a glyph for its tag caption. */
 const TAG_H = 15
 
-const on = (v: number | null | undefined) => (v ?? 0) !== 0
+const alarmActive = (v: number | null | undefined) => v != null && v !== 0
 
 function label(props: Record<string, unknown>): string | null {
   const l = props["label"]
@@ -87,16 +116,16 @@ function accent(
   return cssColor(liveColor ?? str(props, "color") ?? dflt)
 }
 
-export function HmiSymbol({ symbol, w, h, live, props, liveColor, history }: Props) {
+export function HmiSymbol({ symbol, w, h, live, props, feedback = "unknown", feedbackBadge, liveColor, history }: Props) {
   switch (symbol) {
     case "tank":
       return <Tank w={w} h={h} live={live} props={props} liveColor={liveColor} />
     case "valve":
-      return <Valve w={w} h={h} live={live} props={props} />
+      return <Valve w={w} h={h} live={live} props={props} feedback={feedback} />
     case "pump":
-      return <Pump w={w} h={h} live={live} props={props} />
+      return <Pump w={w} h={h} live={live} props={props} feedback={feedback} />
     case "motor":
-      return <Motor w={w} h={h} live={live} props={props} />
+      return <Motor w={w} h={h} live={live} props={props} feedback={feedback} />
     case "pipe_h":
       return <Pipe w={w} h={h} live={live} props={{ ...props, orientation: "h" }} liveColor={liveColor} />
     case "pipe_v":
@@ -106,7 +135,7 @@ export function HmiSymbol({ symbol, w, h, live, props, liveColor, history }: Pro
     case "gauge":
       return <Gauge w={w} h={h} live={live} props={props} />
     case "indicator":
-      return <Indicator w={w} h={h} live={live} props={props} />
+      return <Indicator w={w} h={h} live={live} props={props} feedback={feedback} feedbackBadge={feedbackBadge} />
     case "setpoint":
       return <SetpointChip w={w} h={h} live={live} props={props} />
     case "analog":
@@ -118,11 +147,11 @@ export function HmiSymbol({ symbol, w, h, live, props, liveColor, history }: Pro
     case "sparkline":
       return <Sparkline w={w} h={h} live={live} props={props} history={history ?? []} />
     case "fan":
-      return <Fan w={w} h={h} live={live} props={props} />
+      return <Fan w={w} h={h} live={live} props={props} feedback={feedback} />
     case "conveyor":
-      return <Conveyor w={w} h={h} live={live} props={props} />
+      return <Conveyor w={w} h={h} live={live} props={props} feedback={feedback} />
     case "switch":
-      return <Switch w={w} h={h} live={live} props={props} />
+      return <Switch w={w} h={h} live={live} props={props} feedback={feedback} feedbackBadge={feedbackBadge} />
     default:
       // Unknown symbol: visible placeholder, never a silent hole —
       // validate warns about it too.
@@ -171,13 +200,19 @@ function AlarmBadgeBox({ className }: { className?: string }) {
   )
 }
 
-/** Equipment paint by state: ink fill when active, hollow otherwise;
- *  the outline turns to the alarm colour on fault. */
-function equipment(active: boolean, fault: boolean) {
+function unavailable(feedback: StateFeedback) {
+  return feedback === "unknown" || feedback === "stale"
+}
+
+/** Equipment paint by state: ink when active, solid outline when
+ *  inactive, dashed outline when feedback is unavailable. Fault is independent. */
+function equipment(feedback: StateFeedback, fault: boolean) {
+  const active = feedback === "on"
   return {
     body: active ? "fill-hmi-ink" : "fill-hmi-surface",
     outline: fault ? "stroke-hmi-alarm" : active ? "stroke-hmi-ink" : "stroke-hmi-line-strong",
     width: fault ? FAULT_STROKE : STROKE,
+    dash: unavailable(feedback) ? "3 2" : undefined,
     detail: active ? "fill-hmi-ink-foreground" : "fill-hmi-line-strong",
     detailStroke: active ? "stroke-hmi-ink-foreground" : "stroke-hmi-line-strong",
   }
@@ -200,7 +235,7 @@ function Tank({ w, h, live, props, liveColor }: SymProps) {
   const clipId = useId()
   const raw = live["value"]
   const pct = Math.max(0, Math.min(100, raw ?? 0))
-  const alarm = on(live["alarm"])
+  const alarm = alarmActive(live["alarm"])
   const unit = typeof props["unit"] === "string" ? (props["unit"] as string) : "%"
   const product = liveColor ?? str(props, "color")
   const { gw, gh } = glyphBox(w, h, props)
@@ -271,15 +306,14 @@ function Tank({ w, h, live, props, liveColor }: SymProps) {
 /** ISA-5.1 actuated block valve: bowtie body centred on the line, a stem
  *  and a diaphragm actuator above. Open = ink body, closed = hollow.
  *  `orientation: "v"` turns the body for vertical lines. */
-function Valve({ w, h, live, props }: SymProps) {
-  const open = on(live["open"])
-  const fault = on(live["fault"])
+function Valve({ w, h, live, props, feedback }: FeedbackSymProps) {
+  const fault = alarmActive(live["fault"])
   const vertical = str(props, "orientation") === "v"
   const { gw, gh, s } = glyphBox(w, h, props)
   const cx = gw / 2, cy = gh / 2
   const half = s * 0.42
   const bodyH = s * 0.27
-  const paint = equipment(open, fault)
+  const paint = equipment(feedback, fault)
   const body = `M${cx - half} ${cy - bodyH} L${cx} ${cy} L${cx - half} ${cy + bodyH} Z M${cx + half} ${cy - bodyH} L${cx} ${cy} L${cx + half} ${cy + bodyH} Z`
   const stemTop = cy - s * 0.32
   const dome = Math.max(3, s * 0.15)
@@ -294,7 +328,7 @@ function Valve({ w, h, live, props }: SymProps) {
             strokeWidth={STROKE}
             strokeLinejoin="round"
           />
-          <path d={body} className={cn(paint.body, paint.outline)} strokeWidth={paint.width} strokeLinejoin="round" />
+          <path d={body} className={cn(paint.body, paint.outline)} strokeWidth={paint.width} strokeDasharray={paint.dash} strokeLinejoin="round" />
         </g>
         {fault && <AlarmBadge x={cx + half - 4} y={Math.max(0, cy - s / 2 - 2)} />}
       </svg>
@@ -305,13 +339,12 @@ function Valve({ w, h, live, props }: SymProps) {
 
 /** ISA-5.1 centrifugal pump: a casing circle with a tangential discharge
  *  nozzle and a foot. Running = ink casing, stopped = hollow. */
-function Pump({ w, h, live, props }: SymProps) {
-  const running = on(live["running"])
-  const fault = on(live["fault"])
+function Pump({ w, h, live, props, feedback }: FeedbackSymProps) {
+  const fault = alarmActive(live["fault"])
   const { gw, gh, s } = glyphBox(w, h, props)
   const cx = gw / 2, cy = gh / 2 - s * 0.03
   const r = s * 0.33
-  const paint = equipment(running, fault)
+  const paint = equipment(feedback, fault)
   const nozzleH = r * 0.5
   const casing = `M${cx} ${cy - r} L${cx + r * 1.32} ${cy - r} L${cx + r * 1.32} ${cy - r + nozzleH} L${cx + r * 0.86} ${cy - r + nozzleH} A${r} ${r} 0 1 1 ${cx} ${cy - r} Z`
   const foot = `M${cx - r * 0.5} ${cy + r * 0.86} L${cx - r * 0.86} ${cy + r * 1.32} L${cx + r * 0.86} ${cy + r * 1.32} L${cx + r * 0.5} ${cy + r * 0.86}`
@@ -319,7 +352,7 @@ function Pump({ w, h, live, props }: SymProps) {
     <div className="flex h-full w-full flex-col items-center">
       <svg width={gw} height={gh} viewBox={`0 0 ${gw} ${gh}`} className="overflow-visible">
         <path d={foot} className="fill-none stroke-hmi-line-strong" strokeWidth={STROKE} strokeLinejoin="round" />
-        <path d={casing} className={cn(paint.body, paint.outline)} strokeWidth={paint.width} strokeLinejoin="round" />
+        <path d={casing} className={cn(paint.body, paint.outline)} strokeWidth={paint.width} strokeDasharray={paint.dash} strokeLinejoin="round" />
         <circle cx={cx} cy={cy} r={Math.max(1.6, r * 0.2)} className={paint.detail} />
         {fault && <AlarmBadge x={cx + r * 0.7} y={Math.max(0, cy + r * 0.45)} />}
       </svg>
@@ -329,17 +362,16 @@ function Pump({ w, h, live, props }: SymProps) {
 }
 
 /** ISA-5.1 motor: a circle with "M". Running = ink, stopped = hollow. */
-function Motor({ w, h, live, props }: SymProps) {
-  const running = on(live["running"])
-  const fault = on(live["fault"])
+function Motor({ w, h, live, props, feedback }: FeedbackSymProps) {
+  const fault = alarmActive(live["fault"])
   const { gw, gh, s } = glyphBox(w, h, props)
   const cx = gw / 2, cy = gh / 2
   const r = s * 0.38
-  const paint = equipment(running, fault)
+  const paint = equipment(feedback, fault)
   return (
     <div className="flex h-full w-full flex-col items-center">
       <svg width={gw} height={gh} viewBox={`0 0 ${gw} ${gh}`} className="overflow-visible">
-        <circle cx={cx} cy={cy} r={r} className={cn(paint.body, paint.outline)} strokeWidth={paint.width} />
+        <circle cx={cx} cy={cy} r={r} className={cn(paint.body, paint.outline)} strokeWidth={paint.width} strokeDasharray={paint.dash} />
         <text
           x={cx}
           y={cy + r * 0.34}
@@ -358,9 +390,9 @@ function Motor({ w, h, live, props }: SymProps) {
 
 /** Fan / blower: housing circle with three swept blades that turn slowly
  *  while running. Running = ink blades, stopped = hollow blades. */
-function Fan({ w, h, live, props }: SymProps) {
-  const running = on(live["running"])
-  const fault = on(live["fault"])
+function Fan({ w, h, live, props, feedback }: FeedbackSymProps) {
+  const running = feedback === "on"
+  const fault = alarmActive(live["fault"])
   const { gw, gh, s } = glyphBox(w, h, props)
   const c = { x: gw / 2, y: gh / 2 }
   const r = s * 0.42
@@ -374,6 +406,7 @@ function Fan({ w, h, live, props }: SymProps) {
           r={r}
           className={cn("fill-hmi-surface", fault ? "stroke-hmi-alarm" : "stroke-hmi-line-strong")}
           strokeWidth={fault ? FAULT_STROKE : STROKE}
+          strokeDasharray={unavailable(feedback) ? "3 2" : undefined}
         />
         <g
           className={cn(running && "hmi-spin")}
@@ -400,9 +433,9 @@ function Fan({ w, h, live, props }: SymProps) {
 
 /** Belt conveyor in side view: two pulleys and a belt. While running the
  *  pulleys fill with ink and the cleats travel; `reverse` flips travel. */
-function Conveyor({ w, h, live, props }: SymProps) {
-  const running = on(live["running"])
-  const fault = on(live["fault"])
+function Conveyor({ w, h, live, props, feedback }: FeedbackSymProps) {
+  const running = feedback === "on"
+  const fault = alarmActive(live["fault"])
   const reverse = props["reverse"] === true
   const lbl = label(props)
   const beltH = Math.max(12, Math.min(h - (lbl ? TAG_H : 0), 28))
@@ -415,6 +448,7 @@ function Conveyor({ w, h, live, props }: SymProps) {
           className={cn(
             "absolute inset-0 overflow-hidden rounded-full border bg-hmi-surface",
             fault ? "border-[2px] border-hmi-alarm" : "border-[1.5px] border-hmi-line-strong",
+            unavailable(feedback) && "border-dashed",
           )}
         >
           <div
@@ -743,9 +777,9 @@ function Sparkline({
 
 /** Status lamp + label. Off = hollow ring, on = ink dot, alarm = the
  *  alarm badge in place of the lamp (shape and colour both change). */
-function Indicator({ live, props }: SymProps) {
-  const isOn = on(live["on"])
-  const alarm = on(live["alarm"])
+function Indicator({ live, props, feedback, feedbackBadge }: FeedbackSymProps) {
+  const isOn = feedback === "on"
+  const alarm = alarmActive(live["alarm"])
   return (
     <div className="flex h-full w-full items-center gap-2 overflow-hidden">
       {alarm ? (
@@ -758,17 +792,19 @@ function Indicator({ live, props }: SymProps) {
             r={isOn ? 5 : 4.5}
             className={isOn ? "fill-hmi-ink" : "fill-none stroke-hmi-line-strong"}
             strokeWidth={1.5}
+            strokeDasharray={unavailable(feedback) ? "2 1" : undefined}
           />
         </svg>
       )}
       <span
         className={cn(
-          "truncate font-sans text-[12px]",
+          "min-w-0 flex-1 truncate font-sans text-[12px]",
           alarm ? "font-medium text-hmi-alarm" : isOn ? "text-foreground" : "text-hmi-text-muted",
         )}
       >
         {label(props) ?? "—"}
       </span>
+      {feedbackBadge}
     </div>
   )
 }
@@ -777,8 +813,9 @@ function Indicator({ live, props }: SymProps) {
  *  momentary button (RFC #33-C1): track and thumb, the state word in
  *  mono. On = ink track. Pair with an `action.tap` toggle; bind `on` to
  *  the state it shows. */
-function Switch({ live, props }: SymProps) {
-  const isOn = on(live["on"])
+function Switch({ props, feedback, feedbackBadge }: FeedbackSymProps) {
+  const isOn = feedback === "on"
+  const known = !unavailable(feedback)
   const onText = str(props, "on_text") ?? "ON"
   const offText = str(props, "off_text") ?? "OFF"
   const lbl = label(props)
@@ -788,23 +825,26 @@ function Switch({ live, props }: SymProps) {
         className={cn(
           "relative h-[20px] w-[36px] shrink-0 rounded-full border transition-colors",
           isOn ? "border-hmi-ink bg-hmi-ink" : "border-hmi-line/60 bg-hmi-faint",
+          !known && "border-dashed",
         )}
       >
-        <div
+        {known && <div
           className="absolute top-[1px] size-[16px] rounded-full bg-hmi-surface shadow-[0_1px_2px_rgb(5_11_20/0.25)]"
           style={{ left: isOn ? 17 : 1, transition: "left 0.18s ease" }}
-        />
+        />}
       </div>
-      <span
-        className={cn(
-          "font-mono text-[11px] font-medium tracking-[0.04em]",
-          isOn ? "text-foreground" : "text-hmi-text-muted",
-        )}
-      >
-        {isOn ? onText : offText}
-      </span>
+      {known ? (
+        <span
+          className={cn(
+            "font-mono text-[11px] font-medium tracking-[0.04em]",
+            isOn ? "text-foreground" : "text-hmi-text-muted",
+          )}
+        >
+          {isOn ? onText : offText}
+        </span>
+      ) : feedbackBadge}
       {lbl && (
-        <span className="ml-auto truncate font-sans text-[12px] text-hmi-text-muted">{lbl}</span>
+        <span className="ml-auto min-w-0 truncate font-sans text-[12px] text-hmi-text-muted">{lbl}</span>
       )}
     </div>
   )

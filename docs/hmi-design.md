@@ -279,6 +279,16 @@ Every built-in symbol and node kind follows one grammar, implemented in
 - **State by form, not hue.** Equipment is gray. Running, open and on are a
   dark ink fill; stopped, closed and off are a hollow outline. There are no
   red-green pairs, gradients, bevels or gloss.
+- **Binary feedback quality.** Switches, valves, indicators, pumps, motors,
+  fans, conveyors and buttons with `bind.on` show **Unknown** when the state
+  binding has no usable value and **Stale** when the source input or scan has
+  expired. Alarm-only indicators (`bind.alarm` without `bind.on`, as generated
+  by `cs hmi generate overview`) derive feedback quality from `bind.alarm`.
+  Compact nodes use a question mark or clock. Horizontal row symbols
+  (`indicator`, `switch`) place the quality chip inline so it never covers the
+  lamp, alarm badge, track or label. Equipment uses a dashed outline for both
+  unavailable states, and the switch hides its state caption and thumb. A device
+  fault can appear alongside the feedback marker.
 - **Colour only for abnormal states, always with a shape.** A fault or alarm
   turns the outline to `--hmi-alarm` *and* adds the alarm badge (a filled
   square with "!"), so the state survives colour blindness and grayscale
@@ -363,6 +373,11 @@ remain usable. Monitor keeps the last value visibly marked stale; trends break
 across stale samples/buckets. This metadata does not propagate through arbitrary
 PLC calculations, and it does not disable explicit Stop writes merely because
 an unrelated device is down.
+
+The IDE and standalone HMI use the same scan freshness budget for feedback
+display. A silent but connected stream can expire without another frame.
+Binary controls suppress the last on/off indication during expiry or disconnect.
+The canvas marks retained numeric readouts as stale until a new scan arrives.
 
 Reads are unrestricted — the snapshot is already public to every IDE
 surface. Writes get three fences, all in v1: actions are the only write

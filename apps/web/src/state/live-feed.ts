@@ -11,7 +11,7 @@
  * untouched by the firehose — same pattern as `agentActivityStore`.
  *
  * RuntimeProvider owns the SSE plumbing and WRITES here; components
- * READ via the two hooks. Nothing else should import the store
+ * READ via the hooks. Nothing else should import the store
  * directly for writes.
  */
 
@@ -50,9 +50,10 @@ class LiveFeedStore {
   private generation = 0
   private snapshotListeners = new Set<Listener>()
   private connectedListeners = new Set<Listener>()
+  private freshnessListeners = new Set<Listener>()
+  private freshnessTimer: ReturnType<typeof setTimeout> | undefined
 
-  // Two listener sets so a connectivity flip doesn't wake snapshot
-  // subscribers and vice versa — they change at wildly different rates.
+  // Keep the subscriptions separate so consumers can opt in to each signal.
 
   getSnapshot = (): VarSnapshot | null => this.snapshot
   getConnected = (): boolean => this.connected
@@ -97,15 +98,40 @@ class LiveFeedStore {
     if (generation !== this.generation) return
     this.reportedScanPeriodMs =
       typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? ms : null
+    this.notifyFreshness()
+  }
+
+  private freshForMs(): number {
+    if (!this.connected || this.progressedAt == null) return 0
+    const age = performance.now() - this.progressedAt
+    return age >= 0 ? Math.max(0, this.getActionBudgetMs() - age) : 0
   }
 
   /** Read at dispatch time, not from a React render's cached snapshot.
    *  A socket opening is insufficient; an advancing scan must arrive. */
-  getFreshSnapshot = (): VarSnapshot | null => {
-    const age = this.progressedAt == null ? Infinity : performance.now() - this.progressedAt
-    return this.connected && age >= 0 && age < this.getActionBudgetMs()
-      ? this.snapshot
-      : null
+  getFreshSnapshot = (): VarSnapshot | null =>
+    this.freshForMs() > 0 ? this.snapshot : null
+
+  getSnapshotFresh = (): boolean => this.getFreshSnapshot() !== null
+
+  // A live socket can fall silent. Wake HMI readers at the same deadline
+  // that getFreshSnapshot uses even when no further frames arrive.
+  private notifyFreshness = (): void => {
+    clearTimeout(this.freshnessTimer)
+    this.freshnessTimer = undefined
+    if (this.freshnessListeners.size === 0) return
+    const remaining = this.freshForMs()
+    if (remaining > 0) this.freshnessTimer = setTimeout(this.notifyFreshness, Math.ceil(remaining))
+    this.freshnessListeners.forEach(l => l())
+  }
+
+  subscribeFreshness = (listener: Listener): (() => void) => {
+    this.freshnessListeners.add(listener)
+    this.notifyFreshness()
+    return () => {
+      this.freshnessListeners.delete(listener)
+      if (this.freshnessListeners.size === 0) this.notifyFreshness()
+    }
   }
 
   subscribeSnapshot = (l: Listener): (() => void) => {
@@ -170,6 +196,7 @@ class LiveFeedStore {
     }
     this.snapshot = snap
     this.snapshotListeners.forEach((l) => l())
+    this.notifyFreshness()
   }
 
   setConnected(up: boolean): void {
@@ -178,6 +205,7 @@ class LiveFeedStore {
     this.resetCadence()
     this.generation++
     this.connectedListeners.forEach((l) => l())
+    this.notifyFreshness()
   }
 }
 
@@ -198,4 +226,9 @@ export function useConnected(): boolean {
     liveFeedStore.subscribeConnected,
     liveFeedStore.getConnected,
   )
+}
+
+/** Whether the last snapshot is within the live scan's freshness budget. */
+export function useSnapshotFresh(): boolean {
+  return useSyncExternalStore(liveFeedStore.subscribeFreshness, liveFeedStore.getSnapshotFresh)
 }
