@@ -516,5 +516,4 @@ input, textarea { font: inherit; }
 .hmi-controls-view [data-hmi-type="input"] input { flex: 1 1 6rem; }
 .hmi-controls-view [data-hmi-type="nav"] > div { min-height: 44px; }
 .hmi-controls-view .truncate, .hmi-controls-view button { overflow: visible; white-space: normal; overflow-wrap: anywhere; }
-.hmi-controls-view [data-stale-input] > span:last-child { position: static; }
 .hmi-controls-view:has([data-hmi-type]:not([data-hmi-type="group"], [data-hmi-geometry])) .hmi-controls-empty { display: none; }

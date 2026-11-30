@@ -25,7 +25,10 @@ try {
   await mkdir(config)
   await writeFile(join(config, 'user-dirs.dirs'), 'XDG_DOCUMENTS_DIR="$HOME/Documents"\n')
   server = spawn(binary, ['--bind', '127.0.0.1:0', '--demo-modbus-addr', '', '--static-dir', dist], {
-    cwd: home, env: { ...process.env, HOME: home, XDG_CONFIG_HOME: config, IA2_PRINT_LISTEN_ADDR: '1' },
+    cwd: home, env: {
+      ...process.env, HOME: home, XDG_CONFIG_HOME: config, IA2_PRINT_LISTEN_ADDR: '1',
+      IA2_LIBRARY_DIR: join(root, 'library'),
+    },
     stdio: ['ignore', 'pipe', 'inherit'],
   })
   closed = once(server, 'close')
@@ -37,6 +40,7 @@ try {
   }
   assert.ok(origin, 'Server did not publish its loopback address')
   browser = await webkit.launch()
+  console.log(`WebKit ${browser.version()} (${webkit.executablePath()}) · ${binary} · ${dist}`)
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce' })
   page.setDefaultTimeout(8000)
   const errors = []

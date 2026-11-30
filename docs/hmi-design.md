@@ -369,8 +369,12 @@ Field-input freshness is per variable, not just per SSE connection.
 `VarValue.input = { device, channel, stale }` identifies mapped input values;
 stale ones are unknown to HMI bindings and expression/interlock evaluation.
 Affected nodes show a device-quality warning while unrelated live variables
-remain usable. Monitor keeps the last value visibly marked stale; trends break
-across stale samples/buckets. This metadata does not propagate through arbitrary
+remain usable. The source label fits inside the affected node in the diagram.
+Horizontal readings and status symbols reserve space for it beside the
+reading or lamp, and Controls lays it out with the widget. The full source
+name is available in the tooltip if the label is truncated. Monitor keeps the
+last value visibly marked stale, and trends break across stale samples/buckets.
+This metadata does not propagate through arbitrary
 PLC calculations, and it does not disable explicit Stop writes merely because
 an unrelated device is down.
 
