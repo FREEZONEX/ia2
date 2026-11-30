@@ -505,6 +505,7 @@ try {
     ['--bind', '127.0.0.1:0', '--demo-modbus-addr', '', '--static-dir', dist],
     { cwd: profileDir, env: {
       HOME: profileDir, XDG_CONFIG_HOME: config, IA2_LIBRARY_DIR: join(root, 'library'),
+      LSP_LAUNCHER: undefined,
     } }, resources)
   for (const path of [project, aux]) {
     await readJson(ide + '/api/projects/open', {

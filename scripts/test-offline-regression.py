@@ -144,15 +144,16 @@ class RegressionRunnerTest(unittest.TestCase):
         ])
         self.assertTrue(all(step["state"] == "NOT_RUN" for step in report["steps"][3:]))
 
-    def test_release_runs_two_host_binaries_and_browser_checks(self):
+    def test_release_builds_browser_binaries_and_runs_browser_checks(self):
         run = self.run_suite("release")
         self.assertEqual(run.returncode, 0, run.stderr)
         directory, report = self.summary()
         self.assertEqual(report["env"]["IA2_BROWSER_EVIDENCE_DIR"], str(directory / "browser"))
         calls = self.calls.read_text().splitlines()
-        self.assertEqual(calls[-5:], [
+        self.assertEqual(calls[-6:], [
             "pnpm --filter @cs/web test",
             "cargo build --locked -p ia2-runtime",
+            "cargo build --locked -p lsp-launcher",
             "pnpm --filter @cs/web test:operator-panel",
             "pnpm --filter @cs/web test:workbench",
             "pnpm --filter @cs/web test:hmi-hosts",
@@ -167,6 +168,9 @@ class RegressionRunnerTest(unittest.TestCase):
         self.assertEqual(run.returncode, 19, run.stderr)
         directory, report = self.summary()
         steps = {step["name"]: step for step in report["steps"]}
+        self.assertEqual(self.calls.read_text().splitlines()[-2:], [
+            "cargo build --locked -p lsp-launcher", "pnpm --filter @cs/web test:operator-panel",
+        ])
         operator = steps["operator-panel"]
         self.assertEqual((operator["state"], operator["exit_code"]), ("FAIL", 19))
         self.assertIn("fixture WebKit launch failed", (directory / operator["log"]).read_text())

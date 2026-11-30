@@ -23,6 +23,7 @@ STEPS = {
     "clippy": ("cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"),
     "debug-server": ("cargo", "build", "--locked", "-p", "server"),
     "debug-runtime": ("cargo", "build", "--locked", "-p", "ia2-runtime"),
+    "debug-lsp-launcher": ("cargo", "build", "--locked", "-p", "lsp-launcher"),
     "workspace-tests": ("cargo", "test", "--locked", "--workspace"),
     "cli-sim": ("cargo", "test", "--locked", "-p", "ia2-cli", "--test", "sim_e2e"),
     "web-types": ("cargo", "test", "--locked", "-p", "server"),
@@ -40,7 +41,7 @@ FULL_STEPS = (
     "adaptation", "runner-tests", "format", "clippy", "debug-server", "workspace-tests",
     "release", "web-typecheck", "web-build", "web-tests",
 )
-BROWSER_STEPS = ("operator-panel", "workbench", "hmi-hosts")
+BROWSER_STEPS = ("debug-lsp-launcher", "operator-panel", "workbench", "hmi-hosts")
 SUITES = {
     "full": (*FULL_STEPS, "diff"),
     "release": (*FULL_STEPS, "debug-runtime", *BROWSER_STEPS, "diff"),

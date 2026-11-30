@@ -22,8 +22,9 @@ Use `just release-check` or `python3 scripts/offline-regression.py --suite relea
 for release validation on macOS or Linux. It adds the WebKit operator panel,
 engineering workbench, and shared HMI checks to the full suite. Install the
 browser for the locked Playwright version before running the offline gate.
-Use `--suite browser` to build the same debug server, runtime and Web assets
-and run just the browser checks and diff check.
+Both suites build the debug LSP launcher beside the debug server for the
+engineering editor. Use `--suite browser` to build these debug binaries,
+the runtime and Web assets and run the browser checks and diff check.
 
 Use `--suite cli` for the real server and CLI sim tests,
 `--suite rust` for workspace tests, and `--suite web` for types, Web
@@ -103,9 +104,12 @@ and debug binaries in `target/debug`. The gate honors `CARGO_TARGET_DIR`.
 
 - `pnpm --dir apps/web test:operator-panel` resizes a setpoint entry,
   cancels it, then confirms one write and reads the value back.
-- `pnpm --dir apps/web test:workbench` takes an editor draft across the
-  navigation breakpoint, saves a renamed task instance, and runs, pauses
-  and stops the schedule.
+- `pnpm --dir apps/web test:workbench` checks the source editor's LSP
+  WebSocket during project opening. It records the matching initialize
+  response and the client's initialized notification in `workbench.log`.
+  The server loads its sibling `lsp-launcher`. The journey then takes an
+  editor draft across the navigation breakpoint, saves a renamed task
+  instance, and runs, pauses and stops the schedule.
 - `pnpm --dir apps/web test:hmi-hosts` uses the same screen in the IDE and
   standalone HMI. Its loopback gateway controls snapshot delivery for
   stale feedback, same-stream recovery and connection or run changes. The
