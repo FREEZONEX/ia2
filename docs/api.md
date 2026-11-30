@@ -100,9 +100,9 @@ Successful whole-document PUTs return the resulting document version in
 `X-IA2-Version`; named-document creation POSTs return `ETag`. The separate
 PUT header respects RFC 9110 §9.3.4 because JSON writes can be normalized
 into TOML; it is usable as the next `If-Match` without a racy follow-up GET.
-JSON response bodies are unchanged. Legacy raw HTTP
-and `cs api` calls without precondition headers retain their unconditional
-behavior. `cs set` is deliberately stricter: replacements require the
+Raw HTTP and `cs api` whole-document PUTs without precondition headers
+are unconditional. HMI edit batches have the separate contract below.
+`cs set` replacements require the
 original `--if-match <ETag|@FILE>` or explicit `--force`. `cs get --etag-file
 FILE` preserves stdout and saves that read's version separately. Named
 resources created by `cs set` need neither flag; the CLI uses the creation
@@ -371,7 +371,7 @@ read-only device-template catalog used to pre-fill devices from a bus scan.
 | `GET` | `/api/hmi/{path}` | Read one screen as `HmiDoc` (slug percent-encoded into one segment, like `/api/pous/{path}`). |
 | `PUT` | `/api/hmi/{path}` | Replace the whole document (`cs set hmi/…`), with optional `If-Match` / `If-None-Match` preconditions described above. No header means a blind overwrite; the IDE canvas, drags included, uses incremental `/ops` instead. Rejects structural errors; returns remaining warnings as `HmiIssue[]`. Emits SSE `hmi` mutation with empty `touched`. |
 | `DELETE` | `/api/hmi/{path}` | Delete the screen. Emits SSE `hmi` mutation (`hmi_deleted`). |
-| `POST` | `/api/hmi/{path}/ops` | THE incremental authoring surface: body `{ ops: HmiOp[] }` (`add_node` / `update_node` / `remove_node` / `set_meta`), applied atomically. Returns `{ touched, issues }`; the SSE `hmi` mutation carries the same `touched` node ids so every open canvas spawn-animates exactly the elements this batch placed. |
+| `POST` | `/api/hmi/{path}/ops` | Apply a nonempty `{ ops: HmiOp[] }` batch (`add_node` / `update_node` / `remove_node` / `set_meta`). Requires the screen read's `If-Match` or explicit `*`. Returns `{ touched, issues }` and `X-IA2-Version`. One successful SSE mutation carries the project, screen path and the same `touched` ids. |
 | `GET` | `/api/hmi/{path}/check` | Structural validation plus variable-existence warnings against the project's POUs. Returns `HmiIssue[]`. |
 | `POST` | `/api/hmi/{path}/generate` | Deterministic first-pass screen from project truth (alarmbar, per-POU sections, BOOL→indicator, numeric→value, `*_sp`→setpoint input, one trend). Body `{ force?, title? }`; 409 if the screen exists and `force` is absent. Returns the generated `HmiDoc`. |
 | `GET` | `/api/hmi-symbols` | The built-in symbol catalog (`HmiSymbolInfo[]`: name, bindable keys, props, default size) — an agent's palette reference. |
@@ -380,6 +380,35 @@ read-only device-template catalog used to pre-fill devices from a bus scan.
 | `DELETE` | `/api/library/{name}` | Drop `pous/lib/<name>/` and the project.toml entry. Idempotent. |
 | `GET` | `/api/device-catalog` | Validated device templates from `<library-dir>/devices/`. Returns `CatalogEntry[]`. |
 | `GET` | `/api/device-catalog/match?vendor_id=&product_id=` | Resolve a discovered slave's identity to a catalog template (pre-fill a device from an EtherCAT scan instead of hand-typing PDI offsets). Returns `CatalogEntry`; 404 when the identity isn't catalogued. |
+
+### HMI edit preconditions
+
+Read the screen, retain its `ETag` with the edit, then send a single strong
+`If-Match` to `/ops`. A well-formed nonempty batch without `If-Match`
+gets **428 Precondition Required**, including a request with only
+`If-None-Match`. A stale or weak tag gets **412 Precondition Failed**.
+Malformed tags, lists and duplicate `If-Match` fields get **400**.
+`If-Match: *` explicitly checks only that the screen exists. An additional
+`If-None-Match` is still evaluated. Clients that previously omitted the
+version must upgrade their request.
+
+Within one server process, HMI ops and PUT use the same project lock for
+version comparison and persistence. One or more invalid operations reject
+the entire batch with **400**. If the operations produce structural errors,
+the entire batch gets **422**. Precondition, operation and structural
+validation failures leave the file and mutation stream unchanged. A
+successful response carries the saved document's
+`X-IA2-Version`. A lost response or post-save error can leave the outcome
+uncertain. Read the screen before retrying.
+
+The version represents the entire screen's file bytes, including existence.
+Successful no-op writes and delete/recreate cycles that restore identical
+bytes can reuse a version. Unconditional PUT, DELETE and forced generation
+retain their own rules. Their content changes invalidate earlier ops tokens.
+Direct file writes and separate server processes can change bytes without
+the project lock. A change completed before the comparison is detected.
+An external write during the sequence can race the check, commit or version
+readback.
 
 Library import publishes the existing project mutation after commit.
 Import and removal return 409 for aliases on the project filesystem or

@@ -162,9 +162,9 @@ export function handleMutationEvent(
   // the dedicated store so open canvases reload AND spawn-animate
   // exactly the elements this batch placed.
   if (event.detail.kind === "hmi_upserted") {
-    hmiLiveStore.upserted(event.detail.path, event.detail.touched)
+    hmiLiveStore.upserted(event.project, event.detail.path, event.detail.touched)
   } else if (event.detail.kind === "hmi_deleted") {
-    hmiLiveStore.deleted(event.detail.path)
+    hmiLiveStore.deleted(event.project, event.detail.path)
   }
 
   // (2) Auto-jump for newly-created POUs. Per-POU refetch on

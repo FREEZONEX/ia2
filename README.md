@@ -132,7 +132,13 @@ Existing documents require the ETag from the original read, or explicit
 `cs set --force` for an intentional full replacement. A stale version gets
 HTTP 412 / CLI exit 2: re-read and reapply your edit, without discarding the
 other writer's changes. New named resources need no flag. Raw `cs api`
-requests remain compatible and unconditional unless a precondition is sent.
+whole-document PUTs are unconditional unless a precondition is sent.
+
+Capture the screen version with `cs get hmi/overview --etag-file overview.etag`
+before authoring layout operations. Submit your edits with
+`cs hmi op overview --from ops.json --if-match @overview.etag --etag-file overview.etag`.
+The version file advances after success. Raw HTTP HMI edit batches require
+`If-Match`. See [the HMI API contract](docs/api.md#hmi-edit-preconditions).
 
 Use `cs api POST /api/axis-replay --from replay.json` to evaluate
 recorded axis motion and compare parameter trials offline. See the

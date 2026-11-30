@@ -30,29 +30,30 @@ same project; your job is the creative pass on top of it. If the screen
 already exists, generate returns 409 unless you pass `--force` — never
 force over a screen a human may have curated without asking.
 
-Then look before you edit. `cs get hmi/overview` prints the document;
-`cs get hmi-symbols` prints the palette contract (each built-in symbol's
+Before writing ops, run `cs get hmi/overview --etag-file overview.etag > overview.json`
+and review that document. `cs get hmi-symbols` prints the palette contract (each built-in symbol's
 bindable keys, props and default size); `cs check hmi/overview` validates
 structure and warns about bindings that name variables no POU declares.
-With the picture in hand, reshape incrementally:
+In the following sequences, use the captured version for the first batch and
+the saved version for each dependent batch. Stop the sequence if an edit fails.
 
 ```bash
 # move the trend, retitle the screen
 echo '[{"op":"update_node","id":"trend_main","patch":{"x":24,"y":520,"w":1232}},
-      {"op":"set_meta","title":"Carbonation — Overview"}]' | cs hmi op overview --from -
+      {"op":"set_meta","title":"Carbonation — Overview"}]' | cs hmi op overview --from - --if-match @overview.etag --etag-file overview.etag
 
 # add a tank wired to a level variable
 echo '[{"op":"add_node","node":{"id":"tank_t201","type":"symbol","symbol":"tank",
        "x":80,"y":90,"w":140,"h":200,
        "props":{"label":"T-201","unit":"%"},
-       "bind":{"value":"level_pct","alarm":"level_hh"}}}]' | cs hmi op overview --from -
+       "bind":{"value":"level_pct","alarm":"level_hh"}}}]' | cs hmi op overview --from - --if-match @overview.etag --etag-file overview.etag
 
 # a valve the operator can command, with confirmation
 echo '[{"op":"add_node","node":{"id":"valve_yv201","type":"symbol","symbol":"valve",
        "x":260,"y":250,"w":48,"h":48,"props":{"label":"YV-201"},
        "bind":{"open":"yv201_fb"},
        "action":{"tap":{"kind":"toggle","variable":"yv201_cmd","confirm":true}}}}]' \
-  | cs hmi op overview --from -
+  | cs hmi op overview --from - --if-match @overview.etag --etag-file overview.etag
 ```
 
 The three op kinds beyond `add_node`: `update_node` shallow-merges a patch
@@ -61,7 +62,11 @@ replace, `null` deletes a key; `id` and `type` are immutable — remove and
 re-add to change a node's type), `remove_node` deletes a node and its
 subtree, `set_meta` edits title/level/grid. A batch is atomic: one bad op
 rejects the whole batch with a message naming the op index, and the
-document on disk is untouched.
+document on disk is untouched. An outdated screen version gets HTTP 412 and
+exit 2. Keep the operations, reload the screen and reconcile the edits before
+retrying. The CLI writes `--etag-file` only after a successful edit. Use
+`--force` only for an intentional edit of an existing screen without checking
+its version. The IDE retains conflicting drafts for review.
 
 Close the loop visually. After a few batches, render the screen and look
 at it the way the Pencil workflow looks at a canvas: open
@@ -164,19 +169,22 @@ own: `visible` on every node (0 hides the element), `color` on
 brand truly needs it. `"format":"%s"` shows the raw value text, which is
 how STRING variables reach a screen.
 
+Capture and review the original screen and its version as above before
+authoring the following operations.
+
 ```bash
 # temperature readout that turns amber above 50 and red above 80
 echo '[{"op":"update_node","id":"temp_val","patch":{"bind":{"color":{
   "variable":"temp_c","map":[
     {"min":80,"out":"alarm"},{"min":50,"out":"warn"},{"out":"ok"}]}}}}]' \
-  | cs hmi op overview --from -
+  | cs hmi op overview --from - --if-match @overview.etag --etag-file overview.etag
 
 # a state word instead of a number
 echo '[{"op":"add_node","node":{"id":"phase_lbl","type":"text","text":"—",
   "x":80,"y":120,"style":"title",
   "bind":{"text":{"variable":"phase","map":[
     {"eq":0,"out":"IDLE"},{"eq":1,"out":"FILLING"},{"eq":2,"out":"CARBONATING"},
-    {"out":"?"}]}}}}]' | cs hmi op overview --from -
+    {"out":"?"}]}}}}]' | cs hmi op overview --from - --if-match @overview.etag --etag-file overview.etag
 ```
 
 ## Style: high-performance HMI, already built in

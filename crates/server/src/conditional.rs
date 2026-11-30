@@ -79,6 +79,28 @@ pub fn read<T>(
     Ok(result)
 }
 
+/// An edit batch has one original document version. A wildcard explicitly
+/// falls back to existence, while PUT keeps its existing optional conditions.
+pub fn require_match(path: &Path, headers: &HeaderMap) -> Result<(), ApiError> {
+    let invalid = || ApiError::BadRequest("If-Match must contain one ETag or '*'".into());
+    let mut values = headers.get_all(header::IF_MATCH).iter();
+    let text = values
+        .next()
+        .ok_or(ApiError::PreconditionRequired)?
+        .to_str()
+        .map_err(|_| invalid())?
+        .trim();
+    let tag = text.strip_prefix("W/").unwrap_or(text);
+    let quoted_tag = tag
+        .strip_prefix('"')
+        .and_then(|tag| tag.strip_suffix('"'))
+        .is_some_and(|tag| tag.bytes().all(|b| matches!(b, b'!' | b'#'..=b'~')));
+    if values.next().is_some() || (text != "*" && !quoted_tag) {
+        return Err(invalid());
+    }
+    check(path, headers)
+}
+
 pub fn check(path: &Path, headers: &HeaderMap) -> Result<(), ApiError> {
     let (current, exists) = version(path)?;
     if let Some(value) = headers.get(header::IF_MATCH) {

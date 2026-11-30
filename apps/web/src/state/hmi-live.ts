@@ -10,6 +10,8 @@
 import { useSyncExternalStore } from "react"
 
 export type HmiMutation = {
+  /** Project selector from the server's mutation event. */
+  project: string
   /** Screen slug the mutation targeted. */
   path: string
   /** Node ids created/modified by the batch (empty = whole-doc save). */
@@ -36,13 +38,13 @@ class HmiLiveStore {
     }
   }
 
-  upserted(path: string, touched: string[]): void {
-    this.last = { path, touched, seq: ++this.seq, deleted: false }
+  upserted(project: string, path: string, touched: string[]): void {
+    this.last = { project, path, touched, seq: ++this.seq, deleted: false }
     this.listeners.forEach((l) => l())
   }
 
-  deleted(path: string): void {
-    this.last = { path, touched: [], seq: ++this.seq, deleted: true }
+  deleted(project: string, path: string): void {
+    this.last = { project, path, touched: [], seq: ++this.seq, deleted: true }
     this.listeners.forEach((l) => l())
   }
 }
@@ -50,6 +52,7 @@ class HmiLiveStore {
 export const hmiLiveStore = new HmiLiveStore()
 
 /** Latest HMI mutation (null until the first one this session). */
-export function useHmiMutation(): HmiMutation | null {
-  return useSyncExternalStore(hmiLiveStore.subscribe, hmiLiveStore.getSnapshot)
+export function useHmiMutation(project?: string): HmiMutation | null {
+  const mutation = useSyncExternalStore(hmiLiveStore.subscribe, hmiLiveStore.getSnapshot)
+  return !project || project === mutation?.project ? mutation : null
 }

@@ -282,6 +282,25 @@ pub(crate) fn read_blob(from: &str) -> Result<String> {
     }
 }
 
+pub(crate) fn read_if_match(argument: &str) -> Result<String> {
+    let value = if let Some(file) = argument.strip_prefix('@') {
+        read_blob(file)?
+    } else {
+        argument.to_owned()
+    };
+    let value = value.trim();
+    if !value.starts_with('"') || !value.ends_with('"') || value.len() < 2 {
+        return Err(UsageError::wrap(anyhow::anyhow!(
+            "--if-match requires a quoted strong ETag from `cs get --etag-file FILE`"
+        )));
+    }
+    Ok(value.to_owned())
+}
+
+pub(crate) fn write_etag_file(path: &std::path::Path, etag: &str) -> std::io::Result<()> {
+    std::fs::write(path, format!("{etag}\n"))
+}
+
 /// Read + parse a JSON body from a file path or stdin (`-`).
 pub(crate) fn read_json_blob(from: &str) -> Result<serde_json::Value> {
     let text = read_blob(from)?;
