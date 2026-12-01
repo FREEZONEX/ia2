@@ -306,12 +306,22 @@ Attach/detach streaming: `cs api POST /api/edges/<n>/attach` / `detach`.
 ### HMI authoring actions
 
 ```
-cs hmi generate <slug> [--title T] [--force]   # deterministic baseline from project truth
-cs hmi op <slug> --from ops.json               # incremental structured edits (animate live)
+cs hmi generate <slug> [--title T] [--force]
+cs get hmi/overview --etag-file screen.etag > screen.json
+# Author ops.json from screen.json.
+cs hmi op overview --from ops.json --if-match @screen.etag --etag-file screen.etag
 ```
 
 CRUD is the quartet (`cs ls hmi`, `cs get/set/rm hmi/<slug>`); palette
 contract is `cs get hmi-symbols`. See `references/08-hmi.md`.
+Pass the original quoted ETag or `@FILE` to `--if-match`. Both a bare
+operation array and `{"ops":[...]}` are accepted. `--etag-file` writes
+the resulting version after success while stdout keeps `{touched, issues}`.
+HTTP 412 prints the server's error and exits 2. Keep your local ops,
+re-read the screen and reconcile before resubmitting. `cs hmi op --force`
+explicitly requests `If-Match: *`, which checks only that the screen
+exists. On a lost reply or an exit 3 after submission, inspect the saved
+screen before a retry.
 
 ### Libraries
 

@@ -10,7 +10,9 @@
 
 use anyhow::{anyhow, Context, Result};
 
-use crate::http::{print_json, read_blob, url_encode, Body, Client, UsageError};
+use crate::http::{
+    print_json, read_blob, read_if_match, url_encode, write_etag_file, Body, Client, UsageError,
+};
 use crate::resource::{self, Plan, Render, SetPlan, KINDS};
 
 /// Usage-shaped failure: exits 2 (caller can fix the invocation).
@@ -271,7 +273,7 @@ fn get_document(
     if let Some(file) = etag_file {
         let etag =
             etag.ok_or_else(|| usage("this resource/server does not provide an ETag".into()))?;
-        std::fs::write(file, format!("{etag}\n"))
+        write_etag_file(file, &etag)
             .map_err(|e| usage(format!("writing {}: {e}", file.display())))?;
     }
     Ok(body)
@@ -312,14 +314,7 @@ pub(crate) struct SetArgs<'a> {
 
 pub(crate) fn cmd_set(client: &Client, path: &str, args: &SetArgs<'_>, json: bool) -> Result<i32> {
     let plan = resource::resolve_set(path).map_err(UsageError::wrap)?;
-    let expected = args.if_match.map(|s| {
-        let value = if let Some(file) = s.strip_prefix('@') { read_blob(file)? } else { s.to_string() };
-        let value = value.trim();
-        if !value.starts_with('"') || !value.ends_with('"') || value.len() < 2 {
-            return Err(usage("--if-match requires a quoted strong ETag from `get --etag-file FILE`; use --force for an intentional blind replacement".into()));
-        }
-        Ok(value.to_owned())
-    }).transpose()?;
+    let expected = args.if_match.map(read_if_match).transpose()?;
     let resp = match plan {
         SetPlan::Config { kind } => {
             let from = args.from.ok_or_else(|| {

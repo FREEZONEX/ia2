@@ -6,13 +6,14 @@
  * spawn animation. There is no separate "editor save" path to drift.
  */
 
-import { useEffect, useMemo, useState } from "react"
+import { createContext, useContext, useEffect, useMemo, useState } from "react"
 import { Plus, Trash2, X } from "@/components/ui/icons"
 import { Button } from "@/components/ui/button"
 
-import { fetchHmiSymbols, hmiOps } from "@/lib/api"
+import { fetchHmiSymbols } from "@/lib/api"
 import { canHostAction } from "@/lib/hmi-actions"
-import type { HmiAction } from "@/types/generated/HmiAction"
+import { findNode } from "@/lib/hmi-document"
+import { useHmiEdits, type HmiEdits } from "@/state/hmi-edit"
 import type { HmiBinding } from "@/types/generated/HmiBinding"
 import type { HmiDoc } from "@/types/generated/HmiDoc"
 import type { HmiNode } from "@/types/generated/HmiNode"
@@ -40,29 +41,27 @@ const BASE_KINDS: {
 ]
 
 export function HmiPalette({
-  path,
   doc,
+  edits,
+  saving,
 }: {
-  path: string
   doc: HmiDoc | null
+  edits: HmiEdits
+  saving: boolean
 }) {
   const [symbols, setSymbols] = useState<HmiSymbolInfo[]>([])
-  const [error, setError] = useState<string | null>(null)
   const [kind, setKind] = useState("text")
-  const [adding, setAdding] = useState(false)
   useEffect(() => {
     void fetchHmiSymbols().then(setSymbols).catch(() => {})
   }, [])
 
-  const add = async (
+  const add = (
     base: Record<string, unknown>,
     w: number,
     h: number,
     prefix: string,
   ) => {
-    if (adding || !doc) return
-    setAdding(true)
-    setError(null)
+    if (saving || !doc) return
     const id = freshId(doc, prefix)
     // Stagger placements so consecutive adds don't stack invisibly.
     const n = countNodes(doc)
@@ -74,13 +73,13 @@ export function HmiPalette({
       h,
       ...base,
     }
-    try {
-      await hmiOps(path, [
-        { op: "add_node", parent: null, node: node as unknown as HmiNode, index: null },
-      ])
-    } catch (e) {
-      setError(String(e))
-    } finally { setAdding(false) }
+    const op = { op: "add_node", parent: null, node: node as unknown as HmiNode, index: null } as const
+    edits.enqueue(doc, {
+      op,
+      against: (latest) => findNode(latest.root, id)
+        ? { ...op, node: { ...op.node, id: freshId(latest, prefix) } }
+        : op,
+    })
   }
 
   return (
@@ -90,7 +89,7 @@ export function HmiPalette({
         <optgroup label="Elements">{BASE_KINDS.map(item => <option key={item.label} value={item.label}>{item.label}</option>)}</optgroup>
         <optgroup label="Process symbols">{symbols.map(symbol => <option key={symbol.name} value={`symbol:${symbol.name}`}>{symbol.name}</option>)}</optgroup>
       </select>
-      <Button size="sm" disabled={!doc || adding} onClick={() => {
+      <Button size="sm" disabled={!doc || saving} onClick={() => {
         if (kind.startsWith("symbol:")) {
           const symbol = symbols.find(item => item.name === kind.slice(7))
           if (symbol) void add({ type: "symbol", symbol: symbol.name, props: {} }, symbol.default_size[0], symbol.default_size[1], symbol.name)
@@ -98,8 +97,7 @@ export function HmiPalette({
           const item = BASE_KINDS.find(item => item.label === kind)
           if (item) void add(item.make(), item.w, item.h, item.label)
         }
-      }}><Plus />{adding ? "Adding…" : "Add element"}</Button>
-      {error && <span role="alert" className="w-full text-xs text-destructive">{error}</span>}
+      }}><Plus />Add element</Button>
     </div>
   )
 }
@@ -128,38 +126,70 @@ function countNodes(doc: HmiDoc | null): number {
 
 // ---- editable inspector -------------------------------------------
 
+type Patch = Record<string, unknown>
+type NodePatch = (node: HmiNode) => Patch | null
+const InspectorEdit = createContext<{
+  base: HmiDoc
+  node: HmiNode
+  edits: HmiEdits
+  draft: ReturnType<HmiEdits["snapshot"]>
+} | null>(null)
+
+function useInspectorEdit() {
+  const editor = useContext(InspectorEdit)
+  if (!editor) throw new Error("HMI property draft requires an inspector")
+  return editor
+}
+
+function nodeIntent(node: HmiNode, build: NodePatch) {
+  const patch = build(node)
+  if (!patch) return null
+  const op = { op: "update_node", id: node.id, patch } as const
+  return {
+    op,
+    against: (doc: HmiDoc) => {
+      const target = findNode(doc.root, node.id)
+      const next = target?.type === node.type ? build(target) : null
+      if (!next) throw new Error(`Element "${node.id}" or its property changed. Review the retained draft.`)
+      return { ...op, patch: next }
+    },
+  }
+}
+
 export function HmiInspector({
-  path,
+  base,
   node,
+  edits,
   variables,
   onClose,
 }: {
-  path: string
+  base: HmiDoc
   node: HmiNode
+  edits: HmiEdits
   variables: string[]
   onClose: () => void
 }) {
-  const [error, setError] = useState<string | null>(null)
-
-  const patch = async (p: Record<string, unknown>) => {
-    setError(null)
-    try {
-      await hmiOps(path, [{ op: "update_node", id: node.id, patch: p }])
-    } catch (e) {
-      setError(String(e))
-    }
+  const draft = useHmiEdits(edits)
+  const patch = (build: NodePatch) => {
+    const intent = nodeIntent(node, build)
+    if (intent) edits.enqueue(base, intent)
   }
-  const remove = async () => {
+  const remove = () => {
     if (!confirm(`Delete element "${node.id}"?`)) return
-    try {
-      await hmiOps(path, [{ op: "remove_node", id: node.id }])
-      onClose()
-    } catch (e) {
-      setError(String(e))
-    }
+    const op = { op: "remove_node", id: node.id } as const
+    edits.enqueue(base, {
+      op,
+      against: (doc) => {
+        if (findNode(doc.root, node.id)?.type !== node.type) {
+          throw new Error(`Element "${node.id}" changed. Review the retained removal.`)
+        }
+        return op
+      },
+    })
   }
 
   return (
+    <InspectorEdit.Provider value={{ base, node, edits, draft }}>
     <aside aria-label="Element properties" className="ia2-hmi-inspector flex w-72 shrink-0 flex-col gap-4 overflow-auto border-l border-border bg-background p-4 text-[13px]">
       <div className="flex items-center justify-between">
         <span className="truncate font-mono text-[12px] text-foreground">
@@ -197,16 +227,16 @@ export function HmiInspector({
               key={k}
               label={k}
               value={node[k]}
-              onCommit={(v) => void patch({ [k]: v })}
+              toPatch={(v) => ({ [k]: v })}
             />
           ))}
         </div>
       </Section>
 
-      <TypeFields node={node} patch={patch} />
+      <TypeFields node={node} />
 
       <Section label="Bindings">
-        <BindingsEditor node={node} variables={variables} patch={patch} />
+        <BindingsEditor node={node} />
       </Section>
 
       {/* validate_hmi rejects actions on non-control node types; keep the
@@ -214,11 +244,9 @@ export function HmiInspector({
           can be removed. */}
       {(canHostAction(node.type) || Object.keys(node.action).length > 0) && (
         <Section label="Actions">
-          <ActionsEditor node={node} variables={variables} patch={patch} />
+          <ActionsEditor node={node} patch={patch} />
         </Section>
       )}
-
-      {error && <div role="alert" className="text-xs text-destructive">{error}</div>}
 
       {/* Shared datalist for every variable field in this panel. */}
       <datalist id="hmi-vars">
@@ -227,6 +255,7 @@ export function HmiInspector({
         ))}
       </datalist>
     </aside>
+    </InspectorEdit.Provider>
   )
 }
 
@@ -250,31 +279,17 @@ function Section({
 function NumField({
   label,
   value,
-  onCommit,
+  toPatch,
 }: {
   label: string
   value: number
-  onCommit: (v: number) => void
+  toPatch: (v: number) => Patch
 }) {
-  const [text, setText] = useState(String(value))
-  useEffect(() => setText(String(value)), [value])
-  const commit = () => {
-    const v = Number(text)
-    if (!Number.isNaN(v) && v !== value) onCommit(Math.round(v))
-  }
   return (
-    <label className="flex items-center gap-1">
-      <span className="w-3 font-mono text-xs text-muted-foreground">
-        {label}
-      </span>
-      <input
-        value={text}
-        onChange={(e) => setText(e.target.value)}
-        onBlur={commit}
-        onKeyDown={(e) => e.key === "Enter" && commit()}
-        className="h-6 w-full min-w-0 rounded border border-input bg-background px-1 font-mono text-xs text-foreground outline-none focus:border-ring"
-      />
-    </label>
+    <TextField compact label={label} value={String(value)} toPatch={(text) => {
+      const number = Number(text)
+      return Number.isFinite(number) ? toPatch(Math.round(number)) : null
+    }} />
   )
 }
 
@@ -283,29 +298,36 @@ function TextField({
   value,
   placeholder,
   list,
-  onCommit,
+  field = label,
+  compact = false,
+  toPatch,
 }: {
   label: string
   value: string
   placeholder?: string
   list?: string
-  onCommit: (v: string) => void
+  field?: string
+  compact?: boolean
+  toPatch: (text: string, node: HmiNode) => Patch | null
 }) {
-  const [text, setText] = useState(value)
-  useEffect(() => setText(value), [value])
-  const commit = () => {
-    if (text !== value) onCommit(text)
-  }
+  const { base, node, edits, draft: { fields, pending } } = useInspectorEdit()
+  const key = JSON.stringify([node.id, node.type, field])
+  const previous = pending.filter((edit) => edit.field?.key === key).at(-1)?.field?.text ?? value
+  const draft = fields.get(key)
+  const commit = () => edits.commitField(key)
   return (
-    <label className="flex items-center gap-1.5">
-      <span className="w-10 shrink-0 font-mono text-xs text-muted-foreground">
+    <label className={compact ? "flex items-center gap-1" : "flex items-center gap-1.5"}>
+      <span className={compact ? "w-3 font-mono text-xs text-muted-foreground" : "w-10 shrink-0 font-mono text-xs text-muted-foreground"}>
         {label}
       </span>
       <input
-        value={text}
+        value={draft?.text ?? previous}
         list={list}
         placeholder={placeholder}
-        onChange={(e) => setText(e.target.value)}
+        onChange={(e) => edits.typeField(key, e.target.value, {
+          base, nodeId: node.id, original: previous,
+          makeIntent: (text) => nodeIntent(node, (target) => toPatch(text, target)),
+        })}
         onBlur={commit}
         onKeyDown={(e) => e.key === "Enter" && commit()}
         className="h-6 w-full min-w-0 rounded border border-input bg-background px-1 font-mono text-xs text-foreground outline-none focus:border-ring"
@@ -317,10 +339,8 @@ function TextField({
 /** Per-type editable fields (the common ones; exotic props stay CLI-side). */
 function TypeFields({
   node,
-  patch,
 }: {
   node: HmiNode
-  patch: (p: Record<string, unknown>) => Promise<void>
 }) {
   switch (node.type) {
     case "text": {
@@ -329,26 +349,26 @@ function TypeFields({
       return (
         <Section label="Text">
           <div className="space-y-1.5">
-            <TextField label="text" value={node.text} onCommit={(v) => void patch({ text: v })} />
+            <TextField label="text" value={node.text} toPatch={(v) => ({ text: v })} />
             <TextField
               label="style"
               value={node.style}
               placeholder="body | section | title | caption"
-              onCommit={(v) => void patch({ style: v })}
+              toPatch={(v) => ({ style: v })}
             />
             <TextField
               label="color"
               value={color}
               placeholder="ok | warn | alarm | #hex"
-              onCommit={(v) => void patch({ props: { color: v || null } })}
+              toPatch={(v) => ({ props: { color: v || null } })}
             />
             <TextField
               label="size"
               value={size}
               placeholder="px"
-              onCommit={(v) => {
+              toPatch={(v) => {
                 const n = Number(v)
-                void patch({ props: { size: v === "" || Number.isNaN(n) ? null : n } })
+                return { props: { size: v === "" || !Number.isFinite(n) ? null : n } }
               }}
             />
           </div>
@@ -367,21 +387,21 @@ function TypeFields({
               label="fill"
               value={fill}
               placeholder="ok | warn | #hex | empty"
-              onCommit={(v) => void patch({ props: { fill: v || null } })}
+              toPatch={(v) => ({ props: { fill: v || null } })}
             />
             <TextField
               label="stroke"
               value={stroke}
               placeholder="color/token"
-              onCommit={(v) => void patch({ props: { stroke: v || null } })}
+              toPatch={(v) => ({ props: { stroke: v || null } })}
             />
             <TextField
               label="width"
               value={sw}
               placeholder="px"
-              onCommit={(v) => {
+              toPatch={(v) => {
                 const n = Number(v)
-                void patch({ props: { stroke_width: v === "" || Number.isNaN(n) ? null : n } })
+                return { props: { stroke_width: v === "" || !Number.isFinite(n) ? null : n } }
               }}
             />
           </div>
@@ -396,12 +416,12 @@ function TypeFields({
             <TextField
               label="label"
               value={node.label ?? ""}
-              onCommit={(v) => void patch({ label: v || null })}
+              toPatch={(v) => ({ label: v || null })}
             />
             <TextField
               label="unit"
               value={node.unit ?? ""}
-              onCommit={(v) => void patch({ unit: v || null })}
+              toPatch={(v) => ({ unit: v || null })}
             />
           </div>
         </Section>
@@ -409,19 +429,19 @@ function TypeFields({
     case "button":
       return (
         <Section label="Button">
-          <TextField label="label" value={node.label} onCommit={(v) => void patch({ label: v })} />
+          <TextField label="label" value={node.label} toPatch={(v) => ({ label: v })} />
         </Section>
       )
     case "nav":
       return (
         <Section label="Nav">
           <div className="space-y-1.5">
-            <TextField label="label" value={node.label} onCommit={(v) => void patch({ label: v })} />
+            <TextField label="label" value={node.label} toPatch={(v) => ({ label: v })} />
             <TextField
               label="target"
               value={node.target}
               placeholder="screen slug"
-              onCommit={(v) => void patch({ target: v })}
+              toPatch={(v) => ({ target: v })}
             />
           </div>
         </Section>
@@ -435,12 +455,12 @@ function TypeFields({
             <TextField
               label="label"
               value={label}
-              onCommit={(v) => void patch({ props: { label: v || null } })}
+              toPatch={(v) => ({ props: { label: v || null } })}
             />
             <TextField
               label="unit"
               value={unit}
-              onCommit={(v) => void patch({ props: { unit: v || null } })}
+              toPatch={(v) => ({ props: { unit: v || null } })}
             />
           </div>
         </Section>
@@ -453,15 +473,13 @@ function TypeFields({
             label="vars"
             value={node.series.map((s) => s.variable).join(", ")}
             list="hmi-vars"
-            onCommit={(v) =>
-              void patch({
+            toPatch={(v) => ({
                 series: v
                   .split(",")
                   .map((s) => s.trim())
                   .filter(Boolean)
                   .map((variable) => ({ variable, label: null })),
-              })
-            }
+            })}
           />
         </Section>
       )
@@ -472,12 +490,9 @@ function TypeFields({
             label="rows"
             value={String(node.max_rows)}
             placeholder="0 = 8"
-            onCommit={(v) => {
+            toPatch={(v) => {
               const n = Number(v)
-              void patch({
-                max_rows:
-                  v === "" || Number.isNaN(n) ? 0 : Math.max(0, Math.round(n)),
-              })
+              return { max_rows: !Number.isFinite(n) ? 0 : Math.max(0, Math.round(n)) }
             }}
           />
         </Section>
@@ -490,15 +505,7 @@ function TypeFields({
 /** The bind map, editable per known key of the node type (plus the keys
  *  already present). Value = variable name with autocomplete; empty
  *  clears the binding. */
-function BindingsEditor({
-  node,
-  variables: _variables,
-  patch,
-}: {
-  node: HmiNode
-  variables: string[]
-  patch: (p: Record<string, unknown>) => Promise<void>
-}) {
+function BindingsEditor({ node }: { node: HmiNode }) {
   const keys = useMemo(() => {
     const known: Record<string, string[]> = {
       value: ["value", "color"],
@@ -538,17 +545,14 @@ function BindingsEditor({
             value={current}
             placeholder="variable"
             list="hmi-vars"
-            onCommit={(v) => {
+            field={`bind.${k}`}
+            toPatch={(v, target) => {
               const name = v.trim()
-              // A spec binding (expr/format/map) keeps its transform when
-              // only the variable is renamed here; clearing removes it all.
-              const next =
-                name === ""
-                  ? null
-                  : isSpec
-                    ? { ...(b as object), variable: name }
-                    : name
-              void patch({ bind: { [k]: next } })
+              const binding = target.bind[k]
+              // Keep the other parts of the binding when renaming the variable.
+              const next = name && binding && typeof binding === "object"
+                ? { ...binding, variable: name } : name || null
+              return { bind: { [k]: next } }
             }}
           />
         )
@@ -596,12 +600,10 @@ function symbolBindKeys(node: HmiNode): string[] {
  *  (`tap` for most, `commit` for inputs) — kind, variable, confirm. */
 function ActionsEditor({
   node,
-  variables: _variables,
   patch,
 }: {
   node: HmiNode
-  variables: string[]
-  patch: (p: Record<string, unknown>) => Promise<void>
+  patch: (build: NodePatch) => void
 }) {
   const gesture = node.type === "input" ? "commit" : "tap"
   const a = node.action[gesture]
@@ -612,7 +614,7 @@ function ActionsEditor({
 
   const setKind = (kind: string) => {
     if (kind === "") {
-      void patch({ action: { [gesture]: null } })
+      patch(() => ({ action: { [gesture]: null } }))
       return
     }
     const next: Record<string, unknown> =
@@ -627,7 +629,13 @@ function ActionsEditor({
               : kind === "increment"
                 ? { kind, variable: "", step: 1, min: null, max: null, confirm: true }
                 : { kind, variable: "", confirm: true }
-    void patch({ action: { [gesture]: next } })
+    patch(() => ({ action: { [gesture]: next } }))
+  }
+
+  const changeAction = (target: HmiNode, delta: Patch): Patch | null => {
+    const action = target.action[gesture]
+    return action && action.kind === a?.kind
+      ? { action: { [gesture]: { ...action, ...delta } } } : null
   }
 
   return (
@@ -654,19 +662,18 @@ function ActionsEditor({
           label="var"
           value={"variable" in a ? a.variable : ""}
           list="hmi-vars"
-          onCommit={(v) =>
-            void patch({ action: { [gesture]: { ...actionAsJson(a), variable: v } } })
-          }
+          field="action.variable"
+          toPatch={(v, node) => changeAction(node, { variable: v })}
         />
       )}
       {a && a.kind === "increment" && (
         <TextField
           label="step"
           value={String(a.step)}
-          onCommit={(v) => {
+          field="action.step"
+          toPatch={(v, node) => {
             const n = Number(v)
-            if (!Number.isNaN(n) && n !== 0)
-              void patch({ action: { [gesture]: { ...actionAsJson(a), step: n } } })
+            return Number.isFinite(n) && n !== 0 ? changeAction(node, { step: n }) : null
           }}
         />
       )}
@@ -675,9 +682,8 @@ function ActionsEditor({
           label="target"
           value={a.target}
           placeholder="screen slug"
-          onCommit={(v) =>
-            void patch({ action: { [gesture]: { kind: "nav", target: v } } })
-          }
+          field="action.target"
+          toPatch={(v, node) => changeAction(node, { target: v })}
         />
       )}
       {a && a.kind !== "nav" && (
@@ -685,11 +691,10 @@ function ActionsEditor({
           <input
             type="checkbox"
             checked={"confirm" in a ? a.confirm : true}
-            onChange={(e) =>
-              void patch({
-                action: { [gesture]: { ...actionAsJson(a), confirm: e.target.checked } },
-              })
-            }
+            onChange={(e) => {
+              const confirm = e.target.checked
+              patch((node) => changeAction(node, { confirm }))
+            }}
           />
           require confirmation
         </label>
@@ -697,9 +702,4 @@ function ActionsEditor({
     </div>
   )
 }
-
-function actionAsJson(a: HmiAction): Record<string, unknown> {
-  return JSON.parse(JSON.stringify(a)) as Record<string, unknown>
-}
-
 export type { HmiBinding }
