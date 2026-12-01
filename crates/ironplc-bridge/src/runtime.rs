@@ -2846,6 +2846,15 @@ async fn run_loop_async(
     // Device I/O, reconnect and diagnostic writer threads already exist. Apply
     // only to this dedicated scan thread, before the first begin_cycle arms the
     // output gate. A requested policy must never silently fall back to CFS.
+    let mut use_native_sleep = cfg!(target_os = "linux");
+    if use_native_sleep {
+        if let Err(error) = iocore::realtime::set_current_thread_min_timerslack() {
+            tracing::warn!(
+                %error,
+                "failed to tighten scan thread timer slack; keeping kernel default"
+            );
+        }
+    }
     if sync_device.is_some() {
         match iocore::realtime::configured_priority("IA2_SCAN_SYNC_RT_PRIORITY").and_then(
             |priority| {
@@ -3625,6 +3634,10 @@ async fn run_loop_async(
         // Sleep until the earliest due unit. Capped at SNAPSHOT_PERIOD
         // so stop requests, commands, and paused-state snapshots stay
         // responsive even when every task interval is long.
+        #[cfg(feature = "scan-trace")]
+        {
+            trace_sleep = None;
+        }
         let earliest = clocks
             .iter()
             .map(|c| c.next_due)
@@ -3632,15 +3645,26 @@ async fn run_loop_async(
             .expect("at least one unit");
         let now = Instant::now();
         if !sync_active && earliest > now {
-            let duration = (earliest - now).min(SNAPSHOT_PERIOD);
+            let target = earliest.min(now + SNAPSHOT_PERIOD);
             #[cfg(feature = "scan-trace")]
             let trace_request = scan_trace.point();
-            tokio::time::sleep(duration).await;
+            if use_native_sleep {
+                if let Err(error) = iocore::realtime::sleep_until(target) {
+                    tracing::warn!(
+                        %error,
+                        "native monotonic scan sleep failed; falling back to Tokio timer"
+                    );
+                    use_native_sleep = false;
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(target)).await;
+                }
+            } else {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(target)).await;
+            }
             #[cfg(feature = "scan-trace")]
             {
                 trace_sleep = trace_request
                     .zip(scan_trace.point())
-                    .map(|(requested, returned)| [requested, now + duration, returned]);
+                    .map(|(requested, returned)| [requested, target, returned]);
             }
         }
     }
@@ -5519,6 +5543,61 @@ mod tests {
              two-unit project too — if this fails the budget is being spent \
              per unit-scan again"
         );
+    }
+
+    /// Issue #65 regression: a 2 ms free-running scan loop on Linux uses
+    /// `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME)` with minimal timer
+    /// slack rather than Tokio's 1 ms timer wheel, so it holds 2 ms cadence
+    /// without tripping the watchdog or breaking shutdown responsiveness.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn free_running_2ms_scan_holds_cadence_with_native_monotonic_sleep() {
+        let container = crate::compile(
+            "PROGRAM main\n\
+                VAR n : DINT := 0; END_VAR\n\
+                n := n + 1;\n\
+            END_PROGRAM",
+        )
+        .expect("counter program compiles");
+
+        let handle = spawn_units_inner(
+            vec![single_unit(container, 2)],
+            DeviceSource::Prebuilt(Vec::new()),
+            Vec::new(),
+            None,
+            WriteGovernance::default(),
+        );
+
+        let mut rx = handle.subscribe();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let snap = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !left.is_zero(),
+                "timed out waiting for 250 scans (overruns={}, latch={:?})",
+                handle.scan_overruns(),
+                handle.latch_reason()
+            );
+            match tokio::time::timeout(left, rx.recv()).await {
+                Ok(Ok(snap)) if snap.scan_count >= 250 => break snap,
+                Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                other => panic!("unexpected snapshot stream result: {other:?}"),
+            }
+        };
+        assert!(snap.scan_count >= 250);
+        assert!(
+            !handle.watchdog_tripped(),
+            "2 ms free-running loop tripped watchdog: {:?}",
+            handle.latch_reason()
+        );
+        assert_eq!(
+            handle.scan_overruns(),
+            0,
+            "2 ms free-running loop overran under native monotonic sleep"
+        );
+        tokio::time::timeout(Duration::from_secs(5), handle.shutdown())
+            .await
+            .expect("shutdown joins");
     }
 
     /// R3 regression: an injected stall must not outlive a stop request.
