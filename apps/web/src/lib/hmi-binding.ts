@@ -101,7 +101,11 @@ export function resolveOutput(
 ): ResolvedOutput {
   const found = lookupVar(snapshot, bindingVariable(b))
   if (!found) return { num: null, out: null, raw: null, type_name: null }
-  let value = bindingNumber(found.raw, found.type_name)
+  return resolveVariableOutput(found.raw, found.type_name, b)
+}
+
+function resolveVariableOutput(raw: string, typeName: string, b: HmiBinding): ResolvedOutput {
+  let value = bindingNumber(raw, typeName)
   const spec = typeof b === "string" ? null : b
   if (spec?.expr && Number.isFinite(value)) {
     const v = evalExpr(spec.expr, value)
@@ -110,10 +114,10 @@ export function resolveOutput(
   if (!Number.isFinite(value)) {
     // STRING variables, parse failures, division blow-ups: no number to
     // format or map — callers show the raw text or an em-dash.
-    return { num: null, out: null, raw: found.raw, type_name: found.type_name }
+    return { num: null, out: null, raw, type_name: typeName }
   }
   const out = spec?.map ? applyMap(spec.map, value) : null
-  return { num: value, out, raw: found.raw, type_name: found.type_name }
+  return { num: value, out, raw, type_name: typeName }
 }
 
 /** Resolve a full binding to its numeric value (post-expr). */
@@ -124,12 +128,29 @@ export function resolveBinding(
   return resolveOutput(snapshot, b).num
 }
 
-/** On/off resolution for state-carrying binds (indicator `on`, a
- *  button's `bind.on`): nonzero = on, unresolved = off — an unknown
- *  variable must read as the calm state, never a lit one. (Contrast
- *  `visible`, whose unresolved default is SHOWN.) */
+/** Fail-closed truth test for control enable bindings. */
 export function resolveOn(snapshot: VarSnapshot | null, b: HmiBinding): boolean {
   return (resolveBinding(snapshot, b) ?? 0) !== 0
+}
+
+export type StateFeedback = "unknown" | "stale" | "off" | "on"
+
+/** Resolve equipment state for display, keeping missing data distinct
+ *  from a reported zero. Expression and radix handling match other bindings. */
+export function resolveStateFeedback(
+  snapshot: VarSnapshot | null,
+  binding: HmiBinding | undefined,
+  snapshotFresh: boolean,
+): StateFeedback {
+  if (binding === undefined) return "unknown"
+  const variable = snapshotVariable(snapshot, bindingVariable(binding))
+  if (!variable) return "unknown"
+  if (variable.input?.stale) return "stale"
+  if (!variable.value.trim()) return "unknown"
+  const value = resolveVariableOutput(variable.value, variable.type_name, binding).num
+  if (value === null) return "unknown"
+  if (!snapshotFresh) return "stale"
+  return value === 0 ? "off" : "on"
 }
 
 /** First matching map entry's output. `eq` matches exactly; otherwise

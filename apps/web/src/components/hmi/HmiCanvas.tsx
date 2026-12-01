@@ -12,8 +12,8 @@
  *     are inert so a mis-tap can't write to the plant while laying out.
  */
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
-import { ChevronRight } from "lucide-react"
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react"
+import { ChevronRight, Clock } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { EmptyState } from "@/components/ui/empty-state"
@@ -38,6 +38,8 @@ import {
   snapshotVariable,
   resolveBinding,
   resolveOn,
+  resolveStateFeedback,
+  type StateFeedback,
 } from "@/lib/hmi-binding"
 import {
   historyToSamples,
@@ -55,7 +57,7 @@ import {
 } from "@/lib/alarms"
 import { cn } from "@/lib/utils"
 import { useHmiMutation } from "@/state/hmi-live"
-import { liveFeedStore, useConnected, useLastSnapshot } from "@/state/live-feed"
+import { liveFeedStore, useConnected, useLastSnapshot, useSnapshotFresh } from "@/state/live-feed"
 import { TrendChart, type TrendSeries } from "@/components/charts/TrendChart"
 import type { AlarmState } from "@/types/generated/AlarmState"
 import type { HmiAction } from "@/types/generated/HmiAction"
@@ -64,7 +66,7 @@ import type { HmiNode } from "@/types/generated/HmiNode"
 
 import { useHmiHost, type HmiHost, type HmiRuntimeState } from "./host"
 import { derivePanelHealth, type PanelTone } from "./panel-health"
-import { HmiSymbol, type SymbolLive } from "./symbols"
+import { HmiSymbol, symbolStateBindKey, type SymbolLive } from "./symbols"
 
 export type CanvasMode = "operate" | "arrange"
 
@@ -128,6 +130,7 @@ export function HmiCanvas({
   const [loadError, setLoadError] = useState<string | null>(null)
   const snapshot = useLastSnapshot()
   const connected = useConnected()
+  const snapshotFresh = useSnapshotFresh()
   const mutation = useHmiMutation(project)
   const loadRevision = useRef(0)
 
@@ -509,15 +512,19 @@ export function HmiCanvas({
   const rootChildren =
     doc.root.type === "group" ? doc.root.children : []
 
-  // SSE gone while a snapshot is still on screen = every readout is
-  // frozen at its last value. Dim the surface (the alarmbar carries the
-  // words) so stale numbers can't pass for live ones.
-  const stale = !connected && snapshot != null
+  // Numeric readings may still show the last frame. Mark the whole
+  // surface when the scan expires, even while its SSE link stays open.
+  const stale = snapshot != null && !snapshotFresh
 
   return (
     <div className="relative flex h-full min-h-0 min-w-0 flex-col bg-muted">
       <div className="flex min-h-10 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-background px-3 py-1" role="group" aria-label="Canvas view controls">
-        <span className="text-xs text-muted-foreground">{mode === "operate" ? "Live controls · layout locked" : "Edit layout · controls disabled"}{stale && <span className="ml-2 text-warn">Live connection lost · values frozen</span>}</span>
+        <span className="text-xs text-muted-foreground">
+          {mode === "operate" ? "Live controls · layout locked" : "Edit layout · controls disabled"}
+          {stale && <span className="ml-2 text-warn">
+            {connected ? "Live feedback stale · waiting for a fresh scan" : "Live connection lost · values frozen"}
+          </span>}
+        </span>
         <div className="flex flex-wrap items-center gap-1 [&_button]:min-h-11 [&_button]:min-w-11 [&_button[aria-pressed=true]]:bg-accent [&_button[aria-pressed=true]]:ring-1 [&_button[aria-pressed=true]]:ring-inset [&_button[aria-pressed=true]]:ring-input">
           {mode === "operate" && (
             <Button size="sm" variant="ghost" aria-pressed={controlsView} onClick={() => setZoom("controls")}
@@ -551,7 +558,8 @@ export function HmiCanvas({
             key={n.id}
             node={n}
             doc={doc}
-            snapshotTick={snapshot?.scan_count}
+            snapshot={snapshot}
+            snapshotFresh={snapshotFresh}
             spawn={spawnRef.current}
             selected={selected}
             mode={mode}
@@ -615,7 +623,8 @@ export function HmiCanvas({
 function CanvasNode({
   node,
   doc,
-  snapshotTick,
+  snapshot,
+  snapshotFresh,
   spawn,
   selected,
   mode,
@@ -627,7 +636,8 @@ function CanvasNode({
 }: {
   node: HmiNode
   doc: HmiDoc
-  snapshotTick: unknown
+  snapshot: ReturnType<typeof useLastSnapshot>
+  snapshotFresh: boolean
   spawn: Map<string, { until: number; order: number }>
   selected: string | null
   mode: CanvasMode
@@ -637,8 +647,8 @@ function CanvasNode({
   onPointerDown: (n: HmiNode, e: React.PointerEvent) => void
   onAction: (nodeId: string, action: HmiAction, value?: number) => void
 }) {
-  const snapshot = useLastSnapshot()
   const host = useHmiHost()
+  const feedbackId = useId()
   const pos =
     dragPos && dragPos.id === node.id
       ? { x: dragPos.x, y: dragPos.y }
@@ -657,7 +667,43 @@ function CanvasNode({
     visBind !== undefined && (resolveBinding(snapshot, visBind) ?? 1) === 0
   if (hidden && mode === "operate") return null
 
-  const body = renderKind(node, snapshot, historyRef, onAction, host, mode)
+  const feedbackKey = node.type === "symbol"
+    ? symbolStateBindKey(node.symbol, node.bind)
+    : node.type === "button" && node.bind["on"] !== undefined ? "on" : undefined
+  const feedback = feedbackKey === undefined
+    ? undefined
+    : resolveStateFeedback(snapshot, node.bind[feedbackKey], snapshotFresh)
+  const feedbackNotice = feedback === "unknown" ? "Unknown" : feedback === "stale" ? "Stale" : null
+  const feedbackDescription = feedbackNotice ? feedbackId : undefined
+  const compactFeedback = !controlsView && (node.w || 48) < 80
+  const inlineFeedback =
+    !controlsView && node.type === "symbol" && (node.symbol === "indicator" || node.symbol === "switch")
+  const feedbackBadge = feedbackNotice ? (
+    <span id={feedbackId} data-hmi-feedback-notice={feedback} title={`Feedback ${feedbackNotice.toLowerCase()}`}
+      className={cn(
+        "pointer-events-none z-10 inline-flex shrink-0 items-center rounded-[3px] border px-1 font-mono text-[10px] leading-[14px]",
+        !inlineFeedback && (!controlsView || node.type === "button") && "absolute left-0 top-0",
+        feedback === "stale"
+          ? "border-hmi-warn/50 bg-hmi-warn-soft text-foreground"
+          : "border-hmi-line bg-hmi-surface text-foreground",
+      )}>
+      {compactFeedback && (
+        feedback === "stale" ? <Clock aria-hidden="true" className="size-[11px]" /> : <span aria-hidden="true">?</span>
+      )}
+      <span className={compactFeedback ? "sr-only" : undefined}>{feedbackNotice}</span>
+    </span>
+  ) : null
+  const body = renderKind(
+    node,
+    snapshot,
+    historyRef,
+    onAction,
+    host,
+    mode,
+    feedback,
+    feedbackDescription,
+    inlineFeedback ? feedbackBadge : undefined,
+  )
   const boundNames = Object.values(node.bind).flatMap(b => b === undefined ? [] : [bindingVariable(b)])
   if (node.type === "trend") boundNames.push(...node.series.map(s => s.variable))
   const staleInputs = [...new Set(boundNames.flatMap(name => {
@@ -683,7 +729,9 @@ function CanvasNode({
       data-hmi-id={node.id}
       data-hmi-type={node.type}
       data-hmi-geometry={node.type === "shape" || (node.type === "symbol" && !tapAction) || undefined}
+      data-hmi-feedback={feedback}
       aria-label={keyboardActionable && node.type === "symbol" ? String(node.props.label ?? node.id) : undefined}
+      aria-describedby={keyboardActionable ? feedbackDescription : undefined}
       data-stale-input={staleInputs.length > 0 ? "true" : undefined}
       role={keyboardActionable ? "button" : undefined}
       tabIndex={keyboardActionable ? 0 : undefined}
@@ -729,7 +777,8 @@ function CanvasNode({
     >
       {body}
       {controlsView && node.type === "symbol" && tapAction && <span className="text-sm">{String(node.props.label ?? node.id)}</span>}
-      {staleInputs.length > 0 && <span className="pointer-events-none absolute left-0 top-full z-10 max-w-full truncate rounded-[3px] border border-hmi-warn/50 bg-hmi-warn-soft px-1 text-[10px] text-hmi-warn-foreground"
+      {!inlineFeedback && feedbackBadge}
+      {staleInputs.length > 0 && <span className="pointer-events-none absolute left-0 top-full z-10 max-w-full truncate rounded-[3px] border border-hmi-warn/50 bg-hmi-warn-soft px-1 text-[10px] text-foreground"
         title={`Last-known input, not live feedback: ${staleInputs.join(", ")}`}>Stale · {staleInputs.join(", ")}</span>}
       {node.type === "group" &&
         node.children.map((c) => (
@@ -737,7 +786,8 @@ function CanvasNode({
             key={c.id}
             node={c}
             doc={doc}
-            snapshotTick={snapshotTick}
+            snapshot={snapshot}
+            snapshotFresh={snapshotFresh}
             spawn={spawn}
             selected={selected}
             mode={mode}
@@ -759,6 +809,9 @@ function renderKind(
   onAction: (nodeId: string, action: HmiAction, value?: number) => void,
   host: HmiHost,
   mode: CanvasMode,
+  feedback: StateFeedback | undefined,
+  feedbackDescription: string | undefined,
+  feedbackBadge: ReactNode,
 ) {
   switch (node.type) {
     case "group":
@@ -845,6 +898,8 @@ function renderKind(
           h={node.h || 48}
           live={live}
           props={node.props}
+          feedback={feedback}
+          feedbackBadge={feedbackBadge}
           liveColor={liveColor}
           history={history}
         />
@@ -886,8 +941,7 @@ function renderKind(
       // control: 0 (or no live data — same refusal posture as the write
       // resolver) renders it disabled, the context-dependent-controls
       // lever from RFC #33-C4.
-      const onBind = node.bind["on"]
-      const lit = onBind !== undefined && resolveOn(snapshot, onBind)
+      const lit = feedback === "on"
       const enBind = node.bind["enable"]
       const disabled =
         (enBind !== undefined && !resolveOn(snapshot, enBind)) ||
@@ -896,6 +950,7 @@ function renderKind(
         <button
           type="button"
           disabled={disabled}
+          aria-describedby={feedbackDescription}
           className={cn(
             "h-full w-full rounded-[4px] border px-3 text-[12px] font-medium tracking-[0.02em] transition-colors",
             "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
