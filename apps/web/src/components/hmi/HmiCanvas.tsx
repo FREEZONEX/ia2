@@ -27,6 +27,7 @@ import {
   type ResolvedWrite,
 } from "@/lib/hmi-action"
 import { canHostAction } from "@/lib/hmi-actions"
+import { findNode } from "@/lib/hmi-document"
 import {
   bindingNumber,
   bindingVariable,
@@ -106,16 +107,23 @@ type PendingConfirm = {
 
 export function HmiCanvas({
   path,
+  project,
   mode,
   selected,
   onSelect,
   onDocLoaded,
+  refreshToken,
+  beginMove,
 }: {
   path: string
+  project?: string
   mode: CanvasMode
   selected: string | null
   onSelect: (id: string | null) => void
-  onDocLoaded?: (doc: HmiDoc) => void
+  onDocLoaded?: (doc: HmiDoc | null) => void
+  refreshToken?: number
+  /** Capture edit provenance at pointerdown and commit the final coordinates. */
+  beginMove?: (doc: HmiDoc, node: HmiNode) => (x: number, y: number) => void
 }) {
   const host = useHmiHost()
   const [doc, setDoc] = useState<HmiDoc | null>(null)
@@ -123,7 +131,7 @@ export function HmiCanvas({
   const snapshot = useLastSnapshot()
   const connected = useConnected()
   const snapshotFresh = useSnapshotFresh()
-  const mutation = useHmiMutation()
+  const mutation = useHmiMutation(project)
   const loadRevision = useRef(0)
 
   // ---- document load + live reload --------------------------------
@@ -140,16 +148,16 @@ export function HmiCanvas({
     } catch (e) {
       if (revision !== loadRevision.current) return
       setLoadError(String(e))
+      onDocLoaded?.(null)
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [path, host])
+  }, [path, host, onDocLoaded])
 
   useEffect(() => {
     setDoc(null)
     setLoadError(null)
-    void load()
     return () => { loadRevision.current++ }
   }, [load])
+  useEffect(() => { void load() }, [load, refreshToken])
 
   // Spawn animation bookkeeping: ids touched by the latest mutation get
   // the class until their timer expires. A ref map keeps timers out of
@@ -158,12 +166,6 @@ export function HmiCanvas({
   const [, bumpAnim] = useState(0)
   useEffect(() => {
     if (!mutation || mutation.path !== path) return
-    if (mutation.deleted) {
-      loadRevision.current++
-      setDoc(null)
-      setLoadError("screen was deleted")
-      return
-    }
     void load()
     if (mutation.touched.length > 0) {
       // Per-batch stagger: each touched element's frame/pop/glow chain
@@ -274,7 +276,9 @@ export function HmiCanvas({
     origY: number
     curX: number
     curY: number
-    moved: boolean
+    scale: number
+    snap: number
+    commit: (x: number, y: number) => void
   } | null>(null)
   const [dragPos, setDragPos] = useState<{ id: string; x: number; y: number } | null>(null)
 
@@ -285,9 +289,10 @@ export function HmiCanvas({
     // layout (real mice lost actions to it, not just automation).
     if (mode !== "arrange") return
     onSelect(n.id)
+    if (!doc || !beginMove) return
     e.preventDefault()
     try {
-      ;(e.target as Element).setPointerCapture?.(e.pointerId)
+      e.currentTarget.setPointerCapture?.(e.pointerId)
     } catch {
       /* synthetic events (tests) have no active pointer — capture is
        * an optimisation, not a requirement */
@@ -300,42 +305,27 @@ export function HmiCanvas({
       origY: n.y,
       curX: n.x,
       curY: n.y,
-      moved: false,
+      scale,
+      snap: Math.max(1, doc.grid.snap),
+      commit: beginMove(doc, n),
     }
   }
   const onPointerMove = (e: React.PointerEvent) => {
     const d = dragRef.current
-    if (mode !== "arrange" || !d || !doc) return
-    const snap = Math.max(1, doc.grid.snap)
+    if (mode !== "arrange" || !d) return
     const nx =
-      Math.round((d.origX + (e.clientX - d.startX) / scale) / snap) * snap
+      Math.round((d.origX + (e.clientX - d.startX) / d.scale) / d.snap) * d.snap
     const ny =
-      Math.round((d.origY + (e.clientY - d.startY) / scale) / snap) * snap
-    if (nx !== d.origX || ny !== d.origY) d.moved = true
+      Math.round((d.origY + (e.clientY - d.startY) / d.scale) / d.snap) * d.snap
     d.curX = nx
     d.curY = ny
     setDragPos({ id: d.id, x: nx, y: ny })
   }
-  const onPointerUp = async () => {
+  const onPointerUp = () => {
     const d = dragRef.current
     dragRef.current = null
     setDragPos(null)
-    if (mode !== "arrange" || !d || !doc || !d.moved || !host.moveNode) return
-    const next = structuredClone(doc)
-    const target = findNode(next.root, d.id)
-    if (target) {
-      // Optimistic local position; the server applies only this move, and
-      // its mutation event reloads the real document either way.
-      target.x = d.curX
-      target.y = d.curY
-      setDoc(next)
-      try {
-        await host.moveNode(path, d.id, d.curX, d.curY)
-      } catch (error) {
-        setActionError(`Layout was not saved: ${String(error)}`)
-        void load() // server rejected — resync to truth
-      }
-    }
+    if (mode === "arrange" && d && (d.curX !== d.origX || d.curY !== d.origY)) d.commit(d.curX, d.curY)
   }
 
   // ---- actions (Operate mode) -------------------------------------
@@ -556,6 +546,7 @@ export function HmiCanvas({
         </div>
       </div>
       <div ref={wrapRef} data-testid="hmi-viewport" className="relative min-h-0 min-w-0 flex-1 overflow-auto p-3" onPointerMove={onPointerMove} onPointerUp={onPointerUp}
+        onPointerCancel={() => { dragRef.current = null; setDragPos(null) }}
         onClick={event => { if (event.target === event.currentTarget) onSelect(null) }}>
         <div data-testid="hmi-footprint" className="relative mx-auto" style={controlsView ? undefined : { width: doc.grid.w * scale, height: doc.grid.h * scale, overflow: "hidden" }}>
           <div data-testid="hmi-screen" className={cn(controlsView ? "hmi-controls-view" : "absolute left-0 top-0 origin-top-left bg-hmi-canvas", stale && "opacity-60")}
@@ -1356,17 +1347,6 @@ function ConfirmCard({
 }
 
 // ---- small pure helpers -------------------------------------------
-
-export function findNode(root: HmiNode, id: string): HmiNode | null {
-  if (root.id === id) return root
-  if (root.type === "group") {
-    for (const c of root.children) {
-      const hit = findNode(c, id)
-      if (hit) return hit
-    }
-  }
-  return null
-}
 
 /** Same lookup as findNode, but accumulating group offsets into canvas
  *  coordinates (spawn overlays render at the root layer). */

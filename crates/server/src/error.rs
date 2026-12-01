@@ -11,6 +11,7 @@ pub enum ApiError {
     NotFound(String),
     Conflict(String),
     TooManyRequests(String),
+    PreconditionRequired,
     PreconditionFailed,
     BadRequest(String),
     PayloadTooLarge(String),
@@ -86,6 +87,10 @@ impl IntoResponse for ApiError {
             Self::NotFound(s) => (StatusCode::NOT_FOUND, s),
             Self::Conflict(s) => (StatusCode::CONFLICT, s),
             Self::TooManyRequests(s) => (StatusCode::TOO_MANY_REQUESTS, s),
+            Self::PreconditionRequired => (
+                StatusCode::PRECONDITION_REQUIRED,
+                "HMI ops require If-Match with the ETag from the original screen read; use If-Match: * only to edit an existing screen without comparing its version".into(),
+            ),
             Self::PreconditionFailed => (StatusCode::PRECONDITION_FAILED,
                 "document changed since it was read; re-read it and reapply your edit (local edits have not been saved)".into()),
             Self::BadRequest(s) => (StatusCode::BAD_REQUEST, s),

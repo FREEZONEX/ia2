@@ -26,6 +26,10 @@ use crate::events::MutationDetail;
 use crate::routes::{with_project, ProjectName};
 use crate::state::AppState;
 
+#[cfg(test)]
+#[path = "hmi_conflict_tests.rs"]
+mod conflict_tests;
+
 // ============================================================
 //  List / CRUD
 // ============================================================
@@ -182,13 +186,16 @@ pub struct HmiOpsResponse {
 pub async fn hmi_ops(
     State(state): State<AppState>,
     project: ProjectName,
+    headers: HeaderMap,
     AxumPath(path): AxumPath<String>,
     Json(req): Json<HmiOpsRequest>,
-) -> Result<Json<HmiOpsResponse>, ApiError> {
+) -> Result<Versioned<HmiOpsResponse>, ApiError> {
     if req.ops.is_empty() {
         return Err(ApiError::BadRequest("ops must not be empty".into()));
     }
-    let (touched, issues, project_name) = with_project(&state, &project, |store| {
+    with_project(&state, &project, |store| {
+        let file = conditional::file(store, "hmi", &path)?;
+        conditional::require_match(&file, &headers)?;
         let mut doc = store.read_hmi(&path)?;
         let touched = apply_hmi_ops(&mut doc, &req.ops).map_err(ApiError::BadRequest)?;
         let issues = validate_hmi(&doc);
@@ -196,17 +203,14 @@ pub async fn hmi_ops(
             return Err(ApiError::Unprocessable(msg));
         }
         store.write_hmi(&path, &doc)?;
-        Ok((touched, issues, store.name().to_string()))
-    })?;
-    state.emit_mutation(
-        &project_name,
-        "hmi",
-        MutationDetail::HmiUpserted {
+        let detail = MutationDetail::HmiUpserted {
             path,
             touched: touched.clone(),
-        },
-    );
-    Ok(Json(HmiOpsResponse { touched, issues }))
+        };
+        let response = conditional::written(&file, HmiOpsResponse { touched, issues })?;
+        state.emit_mutation(store.name(), "hmi", detail);
+        Ok(response)
+    })
 }
 
 // ============================================================

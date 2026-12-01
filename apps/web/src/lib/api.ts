@@ -48,6 +48,10 @@ function matchVersion(document: object, contentType = "application/json"): Heade
   return { "Content-Type": contentType, "If-Match": version }
 }
 
+function projectHeaders(project: string) {
+  return { "X-IA2-Project": encodeURIComponent(project), "X-IA2-Project-Encoding": "percent" }
+}
+
 export class DocumentConflictError extends Error {
   constructor(label: string) {
     super(`${label} → 412: Changed on disk. Local changes have been kept. Reload and reconcile before saving again.`)
@@ -113,8 +117,7 @@ export async function apiFetch(input: string, init?: RequestInit): Promise<Respo
   }
   const project = currentProject()
   if (project && !headers.has("X-IA2-Project")) {
-    headers.set("X-IA2-Project", encodeURIComponent(project))
-    headers.set("X-IA2-Project-Encoding", "percent")
+    for (const [name, value] of Object.entries(projectHeaders(project))) headers.set(name, value)
   }
   return fetch(input, { ...init, headers })
 }
@@ -874,9 +877,11 @@ export async function fetchHmis(): Promise<HmiListEntry[]> {
   return jsonOrThrow(await apiFetch(`/api/hmi`), "GET /api/hmi")
 }
 
-export async function fetchHmi(path: string): Promise<HmiDoc> {
+export type HmiScreen = { project: string; path: string }
+
+export async function fetchHmi({ project, path }: HmiScreen): Promise<HmiDoc> {
   return jsonOrThrow(
-    await apiFetch(`/api/hmi/${encodeURIComponent(path)}`),
+    await apiFetch(`/api/hmi/${encodeURIComponent(path)}`, { headers: projectHeaders(project) }),
     "GET /api/hmi/{path}",
   )
 }
@@ -905,17 +910,19 @@ export async function deleteHmi(path: string): Promise<void> {
 }
 
 export async function hmiOps(
-  path: string,
+  { project, path }: HmiScreen,
+  version: string,
   ops: HmiOp[],
-): Promise<HmiOpsResponse> {
-  return jsonOrThrow(
-    await apiFetch(`/api/hmi/${encodeURIComponent(path)}/ops`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ops }),
-    }),
-    "POST /api/hmi/{path}/ops",
-  )
+): Promise<string> {
+  const response = await apiFetch(`/api/hmi/${encodeURIComponent(path)}/ops`, {
+    method: "POST",
+    headers: { ...projectHeaders(project), "Content-Type": "application/json", "If-Match": version },
+    body: JSON.stringify({ ops }),
+  })
+  await jsonOrThrow<HmiOpsResponse>(response, "POST /api/hmi/{path}/ops")
+  const saved = response.headers.get("X-IA2-Version")
+  if (!saved) throw new Error("The server accepted the edit without a saved screen version. Reload and check which edits were saved.")
+  return saved
 }
 
 export async function generateHmi(
@@ -932,9 +939,9 @@ export async function generateHmi(
   )
 }
 
-export async function checkHmi(path: string): Promise<HmiIssue[]> {
+export async function checkHmi({ project, path }: HmiScreen): Promise<HmiIssue[]> {
   return jsonOrThrow(
-    await apiFetch(`/api/hmi/${encodeURIComponent(path)}/check`),
+    await apiFetch(`/api/hmi/${encodeURIComponent(path)}/check`, { headers: projectHeaders(project) }),
     "GET /api/hmi/{path}/check",
   )
 }
@@ -947,9 +954,9 @@ import type { ProjectVariables } from "@/types/generated/ProjectVariables"
 
 /** Every variable declared in any POU, with its file + direction — the
  *  HMI editor's binding autocomplete source. */
-export async function fetchProjectVariables(): Promise<ProjectVariables> {
+export async function fetchProjectVariables(project: string): Promise<ProjectVariables> {
   return jsonOrThrow(
-    await apiFetch(`/api/project/variables`),
+    await apiFetch(`/api/project/variables`, { headers: projectHeaders(project) }),
     "GET /api/project/variables",
   )
 }
@@ -962,7 +969,7 @@ function engineeringPath(scope: EngineeringScope): string {
     : "/api/runtime/engineering-state"
 }
 function engineeringHeaders(scope: EngineeringScope): HeadersInit {
-  return { "X-IA2-Project": encodeURIComponent(scope.project), "X-IA2-Project-Encoding": "percent", "Content-Type": "application/json" }
+  return { ...projectHeaders(scope.project), "Content-Type": "application/json" }
 }
 export async function fetchEngineeringHistory(scope: EngineeringScope, signal?: AbortSignal): Promise<import("@/types/generated/EngineeringHistory").EngineeringHistory> {
   const path = engineeringPath(scope)

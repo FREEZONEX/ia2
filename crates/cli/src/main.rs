@@ -431,7 +431,9 @@ pub(crate) enum HmiCmd {
     /// Apply structured edits — the incremental authoring surface.
     /// Body is `{"ops":[...]}` or a bare `[...]`; ops are add_node /
     /// update_node / remove_node / set_meta. Batches apply atomically
-    /// and animate in open canvases. Get the symbol contract from
+    /// and animate in open canvases. Read the screen and capture its
+    /// version with `cs get hmi/<path> --etag-file FILE` before editing.
+    /// Get the symbol contract from
     /// `cs get hmi-symbols`.
     Op {
         /// Screen slug.
@@ -439,6 +441,20 @@ pub(crate) enum HmiCmd {
         /// Ops JSON file, or `-` for stdin.
         #[arg(long)]
         from: String,
+        /// Strong ETag or @FILE from the original screen read.
+        #[arg(
+            long,
+            value_name = "ETAG|@FILE",
+            required_unless_present = "force",
+            conflicts_with = "force"
+        )]
+        if_match: Option<String>,
+        /// Edit an existing screen without comparing its version.
+        #[arg(long)]
+        force: bool,
+        /// On success, write the saved screen's version to FILE.
+        #[arg(long, value_name = "FILE")]
+        etag_file: Option<PathBuf>,
     },
     /// Deterministic first-pass screen from project truth (alarmbar,
     /// per-POU sections, indicators/values/setpoints, one trend).
@@ -661,7 +677,19 @@ fn main() {
         ),
         Command::Deploy { name } => cmd_deploy(&client, &name, json),
         Command::Probe { name } => cmd_probe(&client, &name, json),
-        Command::Hmi(HmiCmd::Op { path, from }) => cmd_hmi_op(&client, &path, &from),
+        Command::Hmi(HmiCmd::Op {
+            path,
+            from,
+            if_match,
+            etag_file,
+            ..
+        }) => cmd_hmi_op(
+            &client,
+            &path,
+            &from,
+            if_match.as_deref(),
+            etag_file.as_deref(),
+        ),
         Command::Hmi(HmiCmd::Generate { path, force, title }) => {
             cmd_hmi_generate(&client, &path, force, title.as_deref())
         }

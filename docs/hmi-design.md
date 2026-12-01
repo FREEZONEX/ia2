@@ -549,6 +549,21 @@ pending action confirmations. Failed writes, layout saves and alarm acknowledgme
 remain visible. A runtime watchdog lock disables writes. While a confirmation is
 open, Tab and Shift+Tab stay in the dialog and Escape cancels the request.
 
+Arrange mode submits incremental edits with the version of the screen used
+to start them. A drag captures its document at pointerdown, and a typed
+property captures its document when typing begins. Drafts and queued edits
+belong to the project and screen in the current IDE tab. Background refreshes
+update the saved screen while the draft retains its original version. The
+saved version returned for a local write can advance subsequent edits in
+the same save sequence.
+
+On a conflict, inspect **Retained draft** to see the edits. Use **Reload to
+review** to see the current screen, then **Apply retained edits** to submit
+the draft against the reviewed version. Each submitted operation is checked
+again and remaining edits stay available if a later save fails. **Discard
+draft** clears the local edits. Drafts remain available when navigating
+within the IDE tab and last for that tab's page session.
+
 Alarm lists initially show active or unacknowledged alarms. **Show all** includes
 cleared and never-raised definitions; never-raised timestamps display a dash.
 See [the product design contract](../DESIGN.md) for common typography and themes.
