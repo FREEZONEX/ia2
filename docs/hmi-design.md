@@ -582,7 +582,8 @@ Add a native `{"type":"operation","id":"cycle_control","group":"cycle"}`
 node and size it to show the draft, PLC accepted set, Start, Stop,
 and receipts. Arrange mode displays a selectable placeholder and
 the group property. Operate mode fetches fields, units and status
-from the runtime. The IDE uses the selected local project's runtime.
+from the runtime. IDE requests follow the canvas's project even if
+another client changes the server's default project.
 When inspecting an attached edge from the IDE, use that edge's standalone
 panel to operate it.
 

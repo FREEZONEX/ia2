@@ -96,7 +96,7 @@ function HmiScreenPane({ draftKey, project, path, mode, onModeChange }: {
         ? "Attached to a remote edge — values are the edge's, writes are not proxied; read-only"
         : null,
       fetchDoc: () => fetchHmi(screen),
-      operationFetch: apiFetch,
+      operationFetch: (input, init) => apiFetch(input, init, screen.project),
       write: writeVariable,
       nav: (target) => void selectHmi(target),
       runtimeState: async () => {
