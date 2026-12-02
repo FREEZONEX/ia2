@@ -2846,6 +2846,15 @@ async fn run_loop_async(
     // Device I/O, reconnect and diagnostic writer threads already exist. Apply
     // only to this dedicated scan thread, before the first begin_cycle arms the
     // output gate. A requested policy must never silently fall back to CFS.
+    let mut use_native_sleep = cfg!(target_os = "linux");
+    if use_native_sleep {
+        if let Err(error) = iocore::realtime::set_current_thread_min_timerslack() {
+            tracing::warn!(
+                %error,
+                "failed to tighten scan thread timer slack; keeping kernel default"
+            );
+        }
+    }
     if sync_device.is_some() {
         match iocore::realtime::configured_priority("IA2_SCAN_SYNC_RT_PRIORITY").and_then(
             |priority| {
@@ -2869,7 +2878,7 @@ async fn run_loop_async(
 
     loop {
         #[cfg(feature = "scan-trace")]
-        let trace_tick = scan_trace.point();
+        let (trace_tick, preceding_sleep) = (scan_trace.point(), trace_sleep.take());
         if stop.load(Ordering::Relaxed) {
             break;
         }
@@ -3509,7 +3518,7 @@ async fn run_loop_async(
                             logic_done,
                             after,
                         ],
-                        sleep: trace_sleep,
+                        sleep: preceding_sleep,
                     });
                 }
                 if !clocks[i].warned_overrun {
@@ -3632,15 +3641,26 @@ async fn run_loop_async(
             .expect("at least one unit");
         let now = Instant::now();
         if !sync_active && earliest > now {
-            let duration = (earliest - now).min(SNAPSHOT_PERIOD);
+            let target = earliest.min(now + SNAPSHOT_PERIOD);
             #[cfg(feature = "scan-trace")]
             let trace_request = scan_trace.point();
-            tokio::time::sleep(duration).await;
+            if use_native_sleep {
+                if let Err(error) = iocore::realtime::sleep_until(target) {
+                    tracing::warn!(
+                        %error,
+                        "native monotonic scan sleep failed; falling back to Tokio timer"
+                    );
+                    use_native_sleep = false;
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(target)).await;
+                }
+            } else {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(target)).await;
+            }
             #[cfg(feature = "scan-trace")]
             {
                 trace_sleep = trace_request
                     .zip(scan_trace.point())
-                    .map(|(requested, returned)| [requested, now + duration, returned]);
+                    .map(|(requested, returned)| [requested, target, returned]);
             }
         }
     }
@@ -5519,6 +5539,39 @@ mod tests {
              two-unit project too — if this fails the budget is being spent \
              per unit-scan again"
         );
+    }
+
+    /// A 2 ms free-running task should average about 500 Hz on Linux.
+    /// Individual deadlines can be missed on a shared host.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn free_running_2ms_scan_holds_cadence_with_native_monotonic_sleep() {
+        let handle = spawn_units_inner(
+            vec![single_unit(trivial_container(), 2)],
+            DeviceSource::Prebuilt(Vec::new()),
+            Vec::new(),
+            None,
+            WriteGovernance::default(),
+        );
+
+        let mut rx = handle.subscribe();
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("first snapshot in time")
+            .expect("scan loop started");
+        let last = last_snapshot_within(&mut rx, Duration::from_millis(600)).await;
+        tokio::time::timeout(Duration::from_secs(5), handle.shutdown())
+            .await
+            .expect("shutdown joins");
+
+        let scans = last.scan_count - first.scan_count;
+        let elapsed_us = last.timestamp_us - first.timestamp_us;
+        let hz = scans as f64 * 1_000_000.0 / elapsed_us as f64;
+        assert!(
+            (450.0..=550.0).contains(&hz),
+            "2 ms scans averaged {hz:.1} Hz"
+        );
+        assert!(!handle.watchdog_tripped(), "{:?}", handle.latch_reason());
     }
 
     /// R3 regression: an injected stall must not outlive a stop request.

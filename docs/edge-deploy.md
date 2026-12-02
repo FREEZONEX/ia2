@@ -550,8 +550,11 @@ grace_secs = 30         # 1..=3600; ignored for "report"
 - **Hot patch / online change** (Codesys-style in-place code update) is
   not implemented. Deploy is stop → swap → start. Plan downtime.
 - **Real-time**: stock Linux gives soft-RT only; scan jitter is in the
-  millisecond range. A 2 ms cycle with DC SYNC0 on a dedicated NIC is
-  demonstrated on real hardware (mean 500 scans/s over 89 s — see
+  millisecond range. For free-running PLC scans, the Linux scan thread
+  requests 1 ns timer slack and sleeps until an absolute `CLOCK_MONOTONIC`
+  deadline. If a native wait fails, the runtime logs the error and uses the
+  Tokio timer for the rest of that run. A 2 ms cycle with DC SYNC0 on a
+  dedicated NIC is demonstrated on real hardware (mean 500 scans/s over 89 s — see
   `docs/bench/ethercat-2ms-dc-sync.md`); sub-ms hard real-time control
   is not.
 - **DC distributed clocks**: supported via `dc_sync = "sync0"` (per device,
@@ -581,6 +584,8 @@ recorder. It remains inactive unless `IA2_SCAN_TRACE_JSONL` names a new file.
 queue; a separate writer emits JSONL and optional markers. Existing deadline,
 cadence and watchdog decisions are preserved. Queue drops, marker errors and
 writer failures invalidate diagnostic coverage; they do not block the scan.
+Each miss records the preceding scan-timer wait in `sleep_ns`. The first scan
+after a pause has no such wait and reports `null`.
 
 This build is experimental and adds timestamp/queue overhead. Do not treat it as
 the unchanged production binary or infer a realtime guarantee from average scan

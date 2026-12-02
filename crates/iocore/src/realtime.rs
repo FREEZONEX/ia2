@@ -1,6 +1,85 @@
 //! Explicit Linux scheduling for dedicated cyclic threads, never the process.
 
-use std::{env, io};
+use std::{env, io, time::Instant};
+
+/// Set the calling thread's Linux timer slack to 1 ns (minimum coalescing).
+/// Does not require elevated privileges and leaves scheduler policy, nice
+/// value, and CPU affinity unchanged.
+pub fn set_current_thread_min_timerslack() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: PR_SET_TIMERSLACK takes an unsigned long in nanoseconds
+        // and changes only the calling thread's timer coalescing.
+        if unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1 as libc::c_ulong, 0, 0, 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "timer slack configuration requires Linux",
+    ))
+}
+
+/// Sleep the calling thread until at least `deadline` using Linux
+/// `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME)`, avoiding userspace
+/// millisecond timer-wheel quantization and `epoll_wait` timeout rounding.
+/// Handles `EINTR` and rechecks `Instant::now()` before returning.
+pub fn sleep_until(deadline: Instant) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        loop {
+            let mut now = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: now points to writable timespec storage. Linux Instant
+            // uses the same monotonic clock without exposing its representation.
+            if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // Sample Instant second so a preemption between samples can only
+            // move the kernel deadline earlier. Recheck before returning.
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Ok(());
+            };
+            let nanos = now.tv_nsec + remaining.subsec_nanos() as libc::c_long;
+            let target = libc::timespec {
+                tv_sec: now
+                    .tv_sec
+                    .saturating_add(remaining.as_secs() as _)
+                    .saturating_add((nanos / 1_000_000_000) as _),
+                tv_nsec: nanos % 1_000_000_000,
+            };
+            loop {
+                // SAFETY: target is a normalized, initialized timespec, and
+                // absolute waits do not use the remaining-time pointer.
+                let result = unsafe {
+                    libc::clock_nanosleep(
+                        libc::CLOCK_MONOTONIC,
+                        libc::TIMER_ABSTIME,
+                        &target,
+                        std::ptr::null_mut(),
+                    )
+                };
+                match result {
+                    0 => break,
+                    libc::EINTR => continue,
+                    code => return Err(io::Error::from_raw_os_error(code)),
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = deadline;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "monotonic clock_nanosleep requires Linux",
+        ))
+    }
+}
 
 /// An opt-in Linux PM QoS request. The kernel releases this request when its
 /// file is closed, including worker teardown, initialization failure and exit.
@@ -266,5 +345,50 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(policy(), parent, "parent thread policy changed");
+    }
+
+    #[test]
+    fn native_timerslack_and_sleep_until_match_platform_contract() {
+        #[cfg(target_os = "linux")]
+        {
+            use std::time::Duration;
+            std::thread::spawn(|| {
+                fn policy() -> (i32, i32) {
+                    let mut p = libc::sched_param { sched_priority: 0 };
+                    // SAFETY: current-thread query with initialized writable storage.
+                    let kind = unsafe { libc::sched_getscheduler(0) };
+                    assert_eq!(unsafe { libc::sched_getparam(0, &mut p) }, 0);
+                    (kind, p.sched_priority)
+                }
+                let before = policy();
+                set_current_thread_min_timerslack().unwrap();
+                let after = policy();
+                assert_eq!(before, after, "timerslack must not alter scheduler policy");
+                // SAFETY: PR_GET_TIMERSLACK takes no pointers and returns the thread's slack in ns.
+                let slack = unsafe { libc::prctl(libc::PR_GET_TIMERSLACK, 0, 0, 0, 0) };
+                assert_eq!(slack, 1, "expected 1 ns minimum timer slack");
+                let past = Instant::now();
+                sleep_until(past).unwrap();
+                let start = Instant::now();
+                for tick in 1..=10 {
+                    let deadline = start + Duration::from_millis(2) * tick;
+                    sleep_until(deadline).unwrap();
+                    assert!(Instant::now() >= deadline);
+                }
+            })
+            .join()
+            .unwrap();
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(
+                set_current_thread_min_timerslack().unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+            assert_eq!(
+                sleep_until(Instant::now()).unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+        }
     }
 }

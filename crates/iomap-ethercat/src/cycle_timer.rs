@@ -31,11 +31,7 @@ impl CycleTimer {
         }
         #[cfg(target_os = "linux")]
         if native {
-            // SAFETY: PR_SET_TIMERSLACK takes an unsigned long in nanoseconds
-            // and changes only the calling thread's timer coalescing.
-            if unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1 as libc::c_ulong, 0, 0, 0) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
+            iocore::realtime::set_current_thread_min_timerslack()?;
             if let Some(priority) = rt_priority {
                 iocore::realtime::set_current_thread_round_robin(priority)?;
             }
@@ -57,7 +53,7 @@ impl CycleTimer {
         if self.native {
             // The PDO exchange has completed before this wait. Mailbox
             // work and the pump can run when the next exchange yields.
-            if let Err(error) = sleep_until(deadline) {
+            if let Err(error) = iocore::realtime::sleep_until(deadline) {
                 self.native = false;
                 return Err(error);
             }
@@ -65,48 +61,6 @@ impl CycleTimer {
         }
         smol::Timer::at(deadline).await;
         Ok(())
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn sleep_until(deadline: Instant) -> io::Result<()> {
-    loop {
-        let mut now = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: now points to writable timespec storage. Linux Instant
-        // uses the same monotonic clock without exposing its representation.
-        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // Sample Instant second so a preemption between samples can only
-        // move the kernel deadline earlier. Recheck before returning.
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Ok(());
-        };
-        let nanos = now.tv_nsec + remaining.subsec_nanos() as libc::c_long;
-        let target = libc::timespec {
-            tv_sec: now.tv_sec + remaining.as_secs() as libc::time_t + nanos / 1_000_000_000,
-            tv_nsec: nanos % 1_000_000_000,
-        };
-        loop {
-            // SAFETY: target is a normalized, initialized timespec, and
-            // absolute waits do not use the remaining-time pointer.
-            let result = unsafe {
-                libc::clock_nanosleep(
-                    libc::CLOCK_MONOTONIC,
-                    libc::TIMER_ABSTIME,
-                    &target,
-                    std::ptr::null_mut(),
-                )
-            };
-            match result {
-                0 => break,
-                libc::EINTR => continue,
-                code => return Err(io::Error::from_raw_os_error(code)),
-            }
-        }
     }
 }
 
