@@ -1,0 +1,6 @@
+[[alarms]]
+id = "cycle_guard"
+variable = "guard_tripped"
+condition = "is_true"
+severity = "high"
+message = "Simulated cycle stopped by the permission interlock"

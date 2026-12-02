@@ -30,6 +30,7 @@ mod iomap_check;
 mod ld;
 mod library_permissions;
 mod library_transaction;
+pub mod operation;
 mod paths;
 mod sfc;
 mod store;

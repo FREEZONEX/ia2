@@ -15,6 +15,8 @@ pub struct ProjectManifest {
     pub governance: WriteGovernance,
     #[serde(default, skip_serializing_if = "crate::RetainPolicy::is_default")]
     pub retain: crate::RetainPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<crate::operation::OperationDefinition>,
 }
 
 fn default_version() -> String {

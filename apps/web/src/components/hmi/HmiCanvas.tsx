@@ -64,6 +64,7 @@ import type { HmiAction } from "@/types/generated/HmiAction"
 import type { HmiDoc } from "@/types/generated/HmiDoc"
 import type { HmiNode } from "@/types/generated/HmiNode"
 
+import { OperationPanel } from "./OperationPanel"
 import { useHmiHost, type HmiHost, type HmiRuntimeState } from "./host"
 import { derivePanelHealth, type PanelTone } from "./panel-health"
 import { HmiSymbol, symbolStateBindKey, type SymbolLive } from "./symbols"
@@ -816,6 +817,10 @@ function renderKind(
   switch (node.type) {
     case "group":
       return null
+    case "operation":
+      return mode === "arrange"
+        ? <div className="size-full rounded-md border border-dashed p-4 text-sm">Operation · {node.group}</div>
+        : <OperationPanel key={node.group} group={node.group} transport={host.operationFetch} blocked={host.writesBlocked} />
     case "text": {
       const cls =
         node.style === "title"

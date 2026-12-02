@@ -31,10 +31,11 @@ pub use sfc_transpile::{
 pub use errors::BridgeError;
 pub use iocore::{axis_capture, axis_replay};
 pub use runtime::{
-    spawn_units, spawn_units_with_retain, DeviceFailsafeError, DeviceHealth, DeviceReport,
-    DeviceSpec, DiscoveredSlave, FailsafeStatus, InputQuality, OutputLatchError, ProgramHandle,
-    ProgramUnit, RuntimeMode, RuntimeWriteError, VarSnapshot, VarValue, WriteOutcome,
-    DEFAULT_SCAN_INTERVAL_MS, RETAIN_FLUSH_INTERVAL, WATCHDOG_OVERRUN_THRESHOLD,
+    spawn_units, spawn_units_with_operations, spawn_units_with_retain, DeviceFailsafeError,
+    DeviceHealth, DeviceReport, DeviceSpec, DiscoveredSlave, FailsafeStatus, InputQuality,
+    OutputLatchError, ProgramHandle, ProgramUnit, RuntimeMode, RuntimeWriteError, VarSnapshot,
+    VarValue, WriteOutcome, DEFAULT_SCAN_INTERVAL_MS, RETAIN_FLUSH_INTERVAL,
+    WATCHDOG_OVERRUN_THRESHOLD,
 };
 
 // Re-exported so downstream crates (server / runtime) can name the
@@ -217,7 +218,24 @@ pub fn compile_project(store: &project::ProjectStore) -> Result<Vec<ProgramUnit>
         .read_tasks()
         .map_err(|e| BridgeError::Parse(format!("reading tasks.toml: {e}")))?
         .unwrap_or_default();
-    compile_project_units(store, &tasks)
+    let units = compile_project_units(store, &tasks)?;
+    let (operation, governance) = store
+        .read_operation_policy()
+        .map_err(|e| BridgeError::Parse(e.to_string()))?;
+    if let Some(definition) = operation {
+        let iomap = store
+            .read_iomap()
+            .map_err(|e| BridgeError::Parse(e.to_string()))?;
+        monitor::operations::bind(
+            definition,
+            store.name().to_owned(),
+            &units,
+            &iomap.mappings,
+            &governance,
+        )
+        .map_err(BridgeError::Parse)?;
+    }
+    Ok(units)
 }
 
 /// A project directory loaded and compiled exactly the way `ia2-runtime`
@@ -228,6 +246,8 @@ pub struct EdgeProject {
     pub devices: Vec<project::Device>,
     pub iomap: project::IoMap,
     pub units: Vec<ProgramUnit>,
+    pub governance: project::WriteGovernance,
+    pub operations: Option<std::sync::Arc<monitor::operations::Operations>>,
     /// What the project says the runtime does when it can no longer evaluate
     /// alarms (`[supervision]` in `alarms.toml`); `report` unless declared.
     pub supervision: project::SupervisionConfig,
@@ -272,12 +292,26 @@ pub fn load_edge_project(project_dir: &std::path::Path) -> Result<EdgeProject, S
     let supervision = alarms.supervision.unwrap_or_default();
     let units =
         compile_project_units(&store, &tasks).map_err(|e| format!("compiling project: {e}"))?;
+    let (operation, governance) = store.read_operation_policy().map_err(|e| e.to_string())?;
+    let operations = operation
+        .map(|definition| {
+            monitor::operations::bind(
+                definition,
+                store.name().to_owned(),
+                &units,
+                &iomap.mappings,
+                &governance,
+            )
+        })
+        .transpose()?;
     Ok(EdgeProject {
         store,
         tasks,
         devices,
         iomap,
         units,
+        governance,
+        operations,
         supervision,
     })
 }

@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::execution::{run_scan, ScanOutcome};
+use crate::monitor::operations::Operations;
 use crate::retain;
 use iocore::{ChannelValue, IoDevice};
 
@@ -391,6 +392,7 @@ pub struct ProgramHandle {
     observation_session: String,
     stop: Arc<AtomicBool>,
     retain: Arc<retain::RetainControl>,
+    operations: Option<Arc<Operations>>,
     snapshot_tx: broadcast::Sender<VarSnapshot>,
     cmd_tx: tokio::sync::mpsc::Sender<RuntimeCommand>,
     latch_tx: tokio::sync::mpsc::Sender<LatchRequest>,
@@ -492,6 +494,10 @@ impl ProgramHandle {
 
     pub fn retain(&self) -> Arc<retain::RetainControl> {
         self.retain.clone()
+    }
+
+    pub fn operations(&self) -> Option<Arc<Operations>> {
+        self.operations.clone()
     }
 
     /// Identity of this run, not of a drive power cycle or a mechanical origin.
@@ -929,6 +935,17 @@ pub fn spawn_units_with_retain(
     config: retain::RetainConfig,
     governance: WriteGovernance,
 ) -> ProgramHandle {
+    spawn_units_with_operations(units, device_specs, mappings, config, governance, None)
+}
+
+pub fn spawn_units_with_operations(
+    units: Vec<ProgramUnit>,
+    device_specs: Vec<DeviceSpec>,
+    mappings: Vec<Mapping>,
+    config: retain::RetainConfig,
+    governance: WriteGovernance,
+    operations: Option<Arc<Operations>>,
+) -> ProgramHandle {
     spawn_units_configured(
         units,
         DeviceSource::Specs(device_specs),
@@ -936,6 +953,7 @@ pub fn spawn_units_with_retain(
         config,
         governance,
         RECONNECT_JOIN_GRACE,
+        operations,
     )
 }
 
@@ -1083,6 +1101,7 @@ fn spawn_units_with_grace(
         },
         governance,
         reconnect_join_grace,
+        None,
     )
 }
 
@@ -1093,7 +1112,9 @@ fn spawn_units_configured(
     retain_config: retain::RetainConfig,
     governance: WriteGovernance,
     reconnect_join_grace: Duration,
+    operations: Option<Arc<Operations>>,
 ) -> ProgramHandle {
+    let scan_operations = operations.clone();
     let retain = retain::RetainControl::new(retain_config, &units);
     let retain_thread = retain.clone();
     let stop = Arc::new(AtomicBool::new(false));
@@ -1155,6 +1176,15 @@ fn spawn_units_configured(
             }
         }
         let _retain_scan = RetainScanGuard(retain_thread.clone());
+        struct OperationScanGuard(Option<Arc<Operations>>);
+        impl Drop for OperationScanGuard {
+            fn drop(&mut self) {
+                if let Some(operations) = &self.0 {
+                    operations.closed();
+                }
+            }
+        }
+        let operation_scan = OperationScanGuard(scan_operations);
         // Owns the fault sender for the whole thread, so however the
         // thread ends, a run nobody asked to stop reads as a fault.
         let exit = ExitGuard {
@@ -1326,11 +1356,15 @@ fn spawn_units_configured(
                 fault_tx,
                 &reconnect,
                 &retain_thread,
+                operation_scan.0.as_deref(),
                 &restored,
                 retain_writer.as_mut(),
             ))
             .catch_unwind()
             .await;
+            if let Some(operations) = &operation_scan.0 {
+                operations.closed();
+            }
             // Close delivery and take queued devices in one critical section.
             // Nothing can be handed to a dead scan after this point. Adapters
             // queued just before the exit join the same failsafe pass.
@@ -1445,6 +1479,7 @@ fn spawn_units_configured(
         observation_session: format!("{}-{}", std::process::id(), crate::monitor::wall_now_us()),
         stop,
         retain,
+        operations,
         snapshot_tx,
         cmd_tx,
         latch_tx,
@@ -2330,7 +2365,7 @@ fn mapped_write_outcome(
 /// never exported on any northbound surface). The monitor's pulse
 /// reset bypasses too: it is the
 /// runtime's own safety action, not an external write.
-fn enforce_write_governance(
+pub(crate) fn enforce_write_governance(
     governance: &WriteGovernance,
     name: &str,
     unit: usize,
@@ -2537,6 +2572,7 @@ async fn run_loop_async(
     fault: &tokio::sync::watch::Sender<Option<String>>,
     reconnect: &ReconnectState,
     retain_control: &retain::RetainControl,
+    operations: Option<&Operations>,
     restored: &BTreeMap<String, u64>,
     mut retain_writer: Option<&mut retain::RetainWriter>,
 ) {
@@ -3041,6 +3077,11 @@ async fn run_loop_async(
                     ack,
                 } => {
                     let result = match resolve_var(&name, &instances, &var_index_by_name) {
+                        Some((u, idx)) if operations.is_some_and(|op| op.plc.reserves(u, idx)) => {
+                            Err(RuntimeWriteError::GovernanceDenied(format!(
+                                "{name} (reserved by the operation contract)"
+                            )))
+                        }
                         Some((u, idx)) => {
                             let allowed = enforce_write_governance(
                                 &governance,
@@ -3084,16 +3125,21 @@ async fn run_loop_async(
                 RuntimeCommand::ForceVariable { name, value, ack } => {
                     // Reject unknown names early so the caller gets
                     // immediate feedback instead of a silent no-op.
-                    let result =
-                        if let Some(slot) = resolve_var(&name, &instances, &var_index_by_name) {
+                    let result = match resolve_var(&name, &instances, &var_index_by_name) {
+                        Some((u, idx)) if operations.is_some_and(|op| op.plc.reserves(u, idx)) => {
+                            Err(RuntimeWriteError::GovernanceDenied(format!(
+                                "{name} (reserved by the operation contract)"
+                            )))
+                        }
+                        Some(slot) => {
                             if let Ok(mut f) = forces.lock() {
-                                f.insert(name.clone(), value);
+                                f.insert(name, value);
                                 pulses.clear(slot);
                             }
                             Ok(value)
-                        } else {
-                            Err(RuntimeWriteError::UnknownVariable(name))
-                        };
+                        }
+                        None => Err(RuntimeWriteError::UnknownVariable(name)),
+                    };
                     let _ = ack.send(result);
                 }
                 RuntimeCommand::UnforceVariable { name, ack } => {
@@ -3184,6 +3230,9 @@ async fn run_loop_async(
             );
         }
         if matches!(current_mode, RuntimeMode::Paused) {
+            if let Some(operations) = operations {
+                operations.paused();
+            }
             prev_paused = true;
             if last_retain_flush.elapsed() >= retain_control.sample_interval() {
                 if let Some(writer) = retain_writer.as_deref_mut() {
@@ -3369,6 +3418,36 @@ async fn run_loop_async(
             #[cfg(feature = "scan-trace")]
             let trace_logic = scan_trace.point();
 
+            let operation_health = operations.map(|operations| {
+                let healthy = matches!(current_mode, RuntimeMode::Running)
+                    && !stop.load(Ordering::Relaxed)
+                    && !watchdog_tripped.load(Ordering::Relaxed)
+                    && force_set.is_empty()
+                    && input_quality[i].values().all(|input| !input.stale)
+                    && devices.iter().all(|device| device.is_healthy())
+                    && parked_output_device[i].is_empty();
+                operations.before_scan(
+                    &mut runnings[i],
+                    clocks[i].scan_count + 1,
+                    healthy,
+                    |slot, value| {
+                        let name = debug_maps[i]
+                            .var(slot)
+                            .map_or("operation variable", |v| &v.name);
+                        enforce_write_governance(
+                            &governance,
+                            name,
+                            i,
+                            slot,
+                            value,
+                            &instances,
+                            &debug_maps,
+                        )
+                    },
+                );
+                (operations, healthy)
+            });
+
             // Run one scan for this unit
             let now_us = start.elapsed().as_micros() as u64;
             let result = if execution_tasks[i].0 {
@@ -3476,6 +3555,16 @@ async fn run_loop_async(
                         }
                     }
                 }
+            }
+
+            if let Some((operations, healthy)) = operation_health {
+                operations.after_scan(
+                    &runnings[i],
+                    clocks[i].scan_count,
+                    healthy
+                        && !watchdog_tripped.load(Ordering::Relaxed)
+                        && devices.iter().all(|device| device.is_healthy()),
+                );
             }
 
             // Cadence advance + per-unit watchdog accounting. An

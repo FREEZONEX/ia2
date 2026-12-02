@@ -2099,6 +2099,7 @@ dependencies = [
  "ia2-http-guard",
  "ironplc-bridge",
  "parking_lot",
+ "percent-encoding",
  "project",
  "rumqttc",
  "rumqttd",
@@ -2426,6 +2427,7 @@ dependencies = [
  "tokio",
  "tracing",
  "ts-rs",
+ "uuid",
 ]
 
 [[package]]
@@ -5387,6 +5389,7 @@ dependencies = [
  "getrandom 0.4.2",
  "js-sys",
  "rand 0.10.2",
+ "serde_core",
  "wasm-bindgen",
 ]
 

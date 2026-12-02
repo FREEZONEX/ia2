@@ -1,0 +1,117 @@
+name = "operation_smoke"
+version = "0.1"
+
+[operation]
+id = "cycle"
+label = "Coordinated cycle"
+members = ["Simulated axis A", "Simulated axis B"]
+lease_ms = 2400
+ack_ms = 650
+run_ms = 4000
+
+[operation.plc]
+commit_request = "commit_request"
+commit_seen = "commit_seen"
+accepted_version = "accepted_version"
+start_request = "start_request"
+start_seen = "start_seen"
+run_version = "run_version"
+run_state = "run_state"
+stop_request = "stop_request"
+stop_seen = "stop_seen"
+stop_feedback = "stop_feedback"
+commit_ready = "commit_ready"
+start_ready = "start_ready"
+
+[[operation.fields]]
+id = "speed"
+label = "Speed"
+unit = "rpm"
+counts_per_unit = 1000
+min_encoded = 1000
+max_encoded = 120000
+staging = "staged_speed"
+accepted = "accepted_speed"
+
+[[operation.fields]]
+id = "ramp"
+label = "Ramp"
+unit = "s"
+counts_per_unit = 100
+min_encoded = 10
+max_encoded = 100
+staging = "staged_ramp"
+accepted = "accepted_ramp"
+
+[[operation.fields]]
+id = "hold"
+label = "Hold"
+unit = "s"
+counts_per_unit = 100
+min_encoded = 10
+max_encoded = 225
+staging = "staged_hold"
+accepted = "accepted_hold"
+
+[[operation.limits]]
+message = "Increase ramp time for this speed."
+min = 0
+terms = { ramp = 1000, speed = -1 }
+
+[[operation.limits]]
+message = "Ramp plus hold must fit in 2.50 s."
+max = 250
+terms = { ramp = 1, hold = 1 }
+
+[governance]
+write_mode = "allowlist"
+
+# Deliberately tighter than the draft limits to exercise batch rejection.
+[[governance.rules]]
+variable = "staged_speed"
+min = 1000
+max = 80000
+
+[[governance.rules]]
+variable = "staged_ramp"
+min = 10
+max = 100
+
+[[governance.rules]]
+variable = "staged_hold"
+min = 10
+max = 225
+
+[[governance.rules]]
+variable = "commit_request"
+min = 1
+
+[[governance.rules]]
+variable = "start_request"
+min = 1
+
+[[governance.rules]]
+variable = "stop_request"
+min = 1
+
+# Device-free fault stimuli and one legacy single-variable action.
+[[governance.rules]]
+variable = "test_permission"
+
+[[governance.rules]]
+variable = "test_feedback_online"
+
+[[governance.rules]]
+variable = "test_mute_start"
+
+[[governance.rules]]
+variable = "test_hold_commit"
+
+[[governance.rules]]
+variable = "test_reject_commit"
+
+[[governance.rules]]
+variable = "test_external_plan"
+
+[[governance.rules]]
+variable = "pilot"

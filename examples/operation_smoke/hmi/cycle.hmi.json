@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "title": "Cycle operation",
+  "level": 3,
+  "grid": { "w": 1080, "h": 800, "snap": 8 },
+  "root": {
+    "type": "group", "id": "root", "layout": "absolute",
+    "children": [
+      {
+        "type": "operation", "id": "cycle_operation", "group": "cycle",
+        "x": 24, "y": 24, "w": 1032, "h": 680
+      },
+      {
+        "type": "button", "id": "pilot", "label": "Toggle pilot light",
+        "x": 24, "y": 728, "w": 192, "h": 44,
+        "bind": { "on": { "variable": "pilot" } },
+        "action": { "tap": { "kind": "toggle", "variable": "pilot", "confirm": false } }
+      },
+      {
+        "type": "alarmbar", "id": "alarms",
+        "x": 224, "y": 728, "w": 832, "h": 44
+      }
+    ]
+  }
+}

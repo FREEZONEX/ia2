@@ -198,6 +198,8 @@ pub enum HmiNodeKind {
         #[serde(default)]
         unit: Option<String>,
     },
+    /// Draft, check, commit, Start, Stop and receipts for a runtime operation.
+    Operation { group: String },
     /// Jump to another screen by slug.
     Nav { label: String, target: String },
     /// Process graphics: rect/ellipse vessels, line/polyline pipes.
@@ -708,6 +710,7 @@ fn kind_name(kind: &HmiNodeKind) -> &'static str {
         HmiNodeKind::Button { .. } => "button",
         HmiNodeKind::Input { .. } => "input",
         HmiNodeKind::Nav { .. } => "nav",
+        HmiNodeKind::Operation { .. } => "operation",
         HmiNodeKind::Shape { .. } => "shape",
     }
 }
@@ -764,6 +767,12 @@ pub fn validate_hmi(doc: &HmiDoc) -> Vec<HmiIssue> {
             // whole-document save after a palette drop would bounce.
             HmiNodeKind::Trend { series, .. } if series.is_empty() => {
                 issues.push(warn(Some(&n.id), "trend has no series"));
+            }
+            HmiNodeKind::Operation { group } if !crate::operation::operation_id_valid(group) => {
+                issues.push(err(
+                    Some(&n.id),
+                    "operation group must be a nonempty ASCII operation ID",
+                ));
             }
             HmiNodeKind::Nav { target, .. } if target.trim().is_empty() => {
                 issues.push(warn(Some(&n.id), "nav target is empty"));

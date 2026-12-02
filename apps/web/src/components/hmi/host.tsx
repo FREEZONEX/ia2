@@ -65,6 +65,8 @@ export type HmiHost = {
    *  it changes — which is what invalidates an outstanding confirmation. */
   writesBlocked?: string | null
   fetchDoc(path: string): Promise<HmiDoc>
+  /** Same-origin client for the runtime operation API mounted by this host. */
+  operationFetch?(path: string, init?: RequestInit): Promise<Response>
   /** Write one variable. `typeName` comes from the live snapshot so the
    *  host can bit-pack REALs correctly. `pulseMs` asks the RUNTIME to
    *  write 0 back after that many ms — the pulse reset must survive the

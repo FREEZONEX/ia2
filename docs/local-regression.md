@@ -98,3 +98,18 @@ With WebKit installed, run `pnpm --dir apps/web test:workbench`. The check opens
 a temporary copy of `sim_smoke` on loopback. It edits source, takes a draft
 across the navigation breakpoint, renames a task instance and runs the saved
 schedule through pause and stop.
+
+### Shared operator operations in WebKit
+
+Build the debug server, runtime and CLI and generate the Web types with
+`cargo test --locked --workspace`. Build the Web panel, then run
+`pnpm --dir apps/web test:shared-operations`. The check opens an isolated
+copy of `operation_smoke` on loopback. It compares native HMI and CLI
+receipts for the same target and operation IDs, including a protected
+run, Stop with missing feedback, a late Check and a dropped Start
+response. Pass the built Web directory and an optional evidence
+directory as arguments to retain screenshots and wire observations.
+
+```sh
+pnpm --dir apps/web test:shared-operations "$PWD/apps/web/dist" "$PWD/target/operation-evidence"
+```

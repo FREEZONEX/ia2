@@ -567,3 +567,27 @@ within the IDE tab and last for that tab's page session.
 Alarm lists initially show active or unacknowledged alarms. **Show all** includes
 cleared and never-raised definitions; never-raised timestamps display a dash.
 See [the product design contract](../DESIGN.md) for common typography and themes.
+
+## Operation node
+
+Add a native `{"type":"operation","id":"cycle_control","group":"cycle"}`
+node and size it to show the draft, PLC accepted set, Start, Stop,
+and receipts. Arrange mode displays a selectable placeholder and
+the group property. Operate mode fetches fields, units and status
+from the runtime. The IDE uses the selected local project's runtime.
+When inspecting an attached edge from the IDE, use that edge's standalone
+panel to operate it.
+
+The draft is scoped to the open screen. Enter ends field editing.
+Check displays the evaluated values and its PLC version. Changing a
+field invalidates the Check. Submit waits for the accepted readback in
+its own receipt. Start uses the separately verified version. The current
+controller, any active version and the latest Stop receipt are shown
+independently. A connection loss clears the local lease and Check.
+Receipts can be looked up by operation ID, and an explicit handoff
+transfers a fresh UUID to the next controller.
+
+Ordinary nodes continue using their existing single-variable actions.
+The `operation` node accepts a group ID and uses the host's shared
+client. [HTTP contract](api.md#shared-operator-operations) ·
+[Example](../examples/operation_smoke/README.md)
