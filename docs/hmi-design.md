@@ -583,9 +583,13 @@ Check displays the evaluated values and its PLC version. Changing a
 field invalidates the Check. Submit waits for the accepted readback in
 its own receipt. Start uses the separately verified version. The current
 controller, any active version and the latest Stop receipt are shown
-independently. A connection loss clears the local lease and Check.
-Receipts can be looked up by operation ID, and an explicit handoff
-transfers a fresh UUID to the next controller.
+independently. The open panel keeps verified results for its tracked
+operations when they leave the recent window and checks their UUIDs
+when an outcome is missing. The receipt lookup follows the selected
+UUID as it advances. A connection loss clears the local lease and Check
+and marks the query's last verified receipt. A change of target clears
+the panel's receipt tracking. An explicit handoff transfers a fresh
+UUID to the next controller.
 
 Ordinary nodes continue using their existing single-variable actions.
 The `operation` node accepts a group ID and uses the host's shared

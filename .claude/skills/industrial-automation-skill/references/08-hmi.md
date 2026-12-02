@@ -274,6 +274,8 @@ ID. The node reads engineering field labels, units and constraints
 from the shared runtime endpoint. Enter ends field editing. Check and
 Submit are explicit actions, refresh starts a new draft, and Start
 references the PLC-accepted version. Keep Stop accessible during Check,
-Submit and Start, and keep its confirmation visible. Use the operation
+Submit and Start, and keep its confirmation visible. The UUID lookup
+updates as the receipt advances and labels its last verified value during
+a connection loss. Use the operation
 ID when comparing a panel receipt with the CLI.
 [Schema and behavior](../../../../docs/hmi-design.md#operation-node)

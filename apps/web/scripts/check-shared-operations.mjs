@@ -15,7 +15,7 @@ const web = fileURLToPath(new URL("..", import.meta.url))
 const root = resolve(web, "../..")
 const dist = resolve(process.argv[2] ?? join(web, "dist"))
 const evidence = process.argv[3] ? resolve(process.argv[3]) : null
-const target = resolve(process.env.CARGO_TARGET_DIR ?? join(root, "target"), "debug")
+const target = resolve(process.env.IA2_OPERATION_BIN_DIR ?? join(process.env.CARGO_TARGET_DIR ?? join(root, "target"), "debug"))
 const bin = (name) => join(target, process.platform === "win32" ? `${name}.exe` : name)
 const runtime = bin("ia2-runtime")
 const csBin = bin("cs")

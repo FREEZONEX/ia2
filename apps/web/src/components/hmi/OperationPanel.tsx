@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react"
 
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -16,6 +16,17 @@ import {
   type OperationTarget,
   type OperationView,
 } from "./operation-client"
+import {
+  emptyWatches,
+  receiptFinal,
+  receiptUuid,
+  updateWatches,
+  watchedReceipt,
+  watchesReceipt,
+  type OrdinaryAttempt,
+  type ReceiptWatch,
+  type StopAttempt,
+} from "./operation-receipts"
 
 const label: Record<OperationStatus, string> = {
   queued: "Queued",
@@ -44,7 +55,7 @@ function pending(receipt?: OperationReceipt): boolean {
   return !receipt || receipt.status === "queued" || receipt.status === "sent"
 }
 
-type Attempt = { id: string; action: "commit" | "start" | "stop"; transportError?: string }
+type Connection = { client: ReturnType<typeof operationClient>; target: OperationTarget; online: boolean }
 
 export function OperationPanel({ group, transport, blocked }: {
   group: string
@@ -59,10 +70,11 @@ export function OperationPanel({ group, transport, blocked }: {
 
 function OperationControls({ group, transport }: { group: string; transport: OperationFetch }) {
   const client = useMemo(() => operationClient(transport, group), [transport, group])
-  const target = useRef<OperationTarget | null>(null)
+  const connection = useRef<Connection | null>(null)
   const ticket = useRef(0)
-  const busy = useRef(false)
-  const stopSending = useRef(false)
+  const busy = useRef<number | null>(null)
+  const stopSending = useRef<StopAttempt | null>(null)
+  const receiptRequests = useRef(new Map<string, Connection>())
   const [view, setView] = useState<OperationView | null>(null)
   const [disconnected, setDisconnected] = useState(false)
   const [lease, setLease] = useState<string | null>(null)
@@ -74,37 +86,86 @@ function OperationControls({ group, transport }: { group: string; transport: Ope
   const [working, setWorking] = useState(false)
   const [failure, setFailure] = useState<string | null>(null)
   const [linkError, setLinkError] = useState<string | null>(null)
-  const [ordinary, setOrdinary] = useState<Attempt | null>(null)
-  const [stop, setStop] = useState<Attempt | null>(null)
+  const [watches, setWatches] = useState(emptyWatches)
   const [receiptId, setReceiptId] = useState("")
-  const [found, setFound] = useState<OperationReceipt | null>(null)
+
+  function observeReceipts(receipts: readonly OperationReceipt[]) {
+    setWatches((previous) => updateWatches(previous, receipts))
+  }
+
+  async function readReceipt(session: Connection, watch: ReceiptWatch) {
+    if (receiptRequests.current.get(watch.id) === session) return
+    receiptRequests.current.set(watch.id, session)
+    try {
+      const receipt = await session.client.receipt(watch.id)
+      if (connection.current !== session) return
+      if (!watchesReceipt(watch, receipt)) throw new Error("Receipt does not match the operation.")
+      observeReceipts([receipt])
+    } catch (error) {
+      if (connection.current !== session) return
+      const lookupError = error instanceof OperationError && error.code === "receipt_unavailable" ? "unavailable" : "unreachable"
+      setWatches((previous) => {
+        const query = previous.query
+        if (!query || query.id !== watch.id || !sameTarget(query.target, watch.target) ||
+          receiptFinal(query.receipt) || query.lookupError === lookupError) return previous
+        return { ...previous, query: { ...query, lookupError } }
+      })
+    } finally {
+      if (receiptRequests.current.get(watch.id) === session) receiptRequests.current.delete(watch.id)
+    }
+  }
+
+  const followReceipts = useEffectEvent((session: Connection, recent: OperationReceipt[]) => {
+    observeReceipts(recent)
+    for (const watch of Object.values(watches)) {
+      if (!watch || !sameTarget(watch.target, session.target) || receiptFinal(watch.receipt) ||
+        recent.some((receipt) => watchesReceipt(watch, receipt))) continue
+      if (watch.lookupError === "unavailable" && !watch.receipt &&
+        watch.id !== watches.ordinary?.id && watch.id !== watches.stop?.id) continue
+      void readReceipt(session, watch)
+    }
+  })
 
   useEffect(() => {
     let disposed = false
     let timer: ReturnType<typeof setTimeout>
+    function resetPanel() {
+      busy.current = null
+      stopSending.current = null
+      setWorking(false)
+      setDraft({})
+      setCheck(null)
+      setLease(null)
+      setWatches(emptyWatches)
+    }
+    resetPanel()
+    setView(null)
+    setDisconnected(false)
+    setLinkError(null)
+    setFailure(null)
     async function poll() {
       try {
         const next = await client.status()
         if (disposed) return
         if (next.api_version !== 1) throw new Error("Unsupported operation API version.")
-        if (target.current && !sameTarget(target.current, next.target)) {
+        const previous = connection.current
+        const changed = previous && !sameTarget(previous.target, next.target)
+        if (changed) {
           ticket.current++
-          setDraft({})
-          setCheck(null)
-          setLease(null)
-          setOrdinary(null)
-          setStop(null)
-          setFound(null)
+          resetPanel()
           setFailure("Runtime changed. Review saved receipts and take control again.")
         }
-        target.current = next.target
+        const session = previous?.online && !changed ? previous : { client, target: next.target, online: true }
+        connection.current = session
         setView(next)
+        followReceipts(session, next.recent)
         setDisconnected(false)
         setLinkError(null)
         setCheck((previous) => previous && next.plc?.accepted_version === previous.based_on_version && next.check_epoch === previous.check_epoch ? previous : null)
       } catch (error) {
         if (disposed) return
         ticket.current++
+        if (connection.current?.online) connection.current = { ...connection.current, online: false }
         setDisconnected(true)
         setCheck(null)
         setLease(null)
@@ -117,7 +178,7 @@ function OperationControls({ group, transport }: { group: string; transport: Ope
       disposed = true
       ticket.current++
       clearTimeout(timer)
-      target.current = null
+      connection.current = null
     }
   }, [client])
 
@@ -128,12 +189,12 @@ function OperationControls({ group, transport }: { group: string; transport: Ope
     let timer: ReturnType<typeof setTimeout>
     const delay = Math.max(100, Math.floor(leasePeriod / 3))
     async function renew(token: string) {
-      const current = target.current
-      if (!current || disposed) return
+      const session = connection.current
+      if (!session?.online || session.client !== client || disposed) return
       try {
-        await client.command(current, { action: "renew", lease: token })
+        await client.command(session.target, { action: "renew", lease: token })
       } catch {
-        if (disposed) return
+        if (disposed || connection.current !== session) return
         ticket.current++
         setLease(null)
         setCheck(null)
@@ -157,30 +218,34 @@ function OperationControls({ group, transport }: { group: string; transport: Ope
     setCheck(null)
   }
 
-  function active(version: number, requestedTarget: OperationTarget) {
-    return version === ticket.current && target.current !== null && sameTarget(target.current, requestedTarget)
+  function active(version: number, session: Connection) {
+    return version === ticket.current && connection.current === session
   }
 
   async function send(command: Command) {
-    const current = target.current
-    if (!current || busy.current || disconnected) return
+    const session = connection.current
+    if (!session?.online || session.client !== client || busy.current !== null) return
     const request = ++ticket.current
-    busy.current = true
+    busy.current = request
     setWorking(true)
     setFailure(null)
-    const attempt = command.action === "start" || command.action === "commit"
-      ? { action: command.action, id: command.operation_id } as const : null
-    if (attempt) setOrdinary(attempt)
+    const attempt: OrdinaryAttempt | null = command.action === "start" || command.action === "commit"
+      ? { action: command.action, id: command.operation_id, target: session.target, sequence: request } : null
+    if (attempt) setWatches((previous) => ({ ...previous, ordinary: attempt }))
     if (command.action === "commit") setCheck(null)
 
     try {
       if (command.action === "check") {
         setCheck(null)
-        const checked = await client.command<OperationCheck>(current, command)
-        if (active(request, current)) setCheck(checked)
+        const checked = await client.command<OperationCheck>(session.target, command)
+        if (active(request, session)) setCheck(checked)
+      } else if (attempt) {
+        const receipt = await client.command<OperationReceipt>(session.target, command)
+        // Stop invalidates a Check. An operation already sent still owns its receipt.
+        if (connection.current === session && watchesReceipt(attempt, receipt)) observeReceipts([receipt])
       } else {
-        await client.command(current, command)
-        if (!active(request, current)) return
+        await client.command(session.target, command)
+        if (!active(request, session)) return
         if (command.action === "acquire" || command.action === "renew") {
           setLease(command.lease)
         } else if (command.action === "release" || command.action === "transfer") {
@@ -189,9 +254,14 @@ function OperationControls({ group, transport }: { group: string; transport: Ope
         }
       }
     } catch (error) {
-      if (!active(request, current)) return
-      if (error instanceof OperationError && error.status < 500) {
-        if (attempt) setOrdinary(null)
+      if (connection.current !== session) return
+      const rejected = error instanceof OperationError && error.status < 500
+      if (attempt) {
+        setWatches((previous) => previous.ordinary?.sequence !== request || previous.ordinary.receipt
+          ? previous : { ...previous, ordinary: rejected ? null : { ...attempt, transportError: "No response from the runtime." } })
+      }
+      if (!active(request, session)) return
+      if (rejected) {
         setFailure(error.message)
         if (error.code === "lease_required") {
           setLease(null)
@@ -200,71 +270,74 @@ function OperationControls({ group, transport }: { group: string; transport: Ope
       } else {
         setLease(null)
         setCheck(null)
-        if (attempt) {
-          setOrdinary({ ...attempt, transportError: "No response from the runtime." })
-        } else {
+        if (!attempt) {
           setFailure("Operation link lost. Review the current controller before continuing.")
         }
       }
     } finally {
-      busy.current = false
-      setWorking(false)
+      if (busy.current === request) {
+        busy.current = null
+        setWorking(false)
+      }
     }
   }
 
   async function requestStop() {
-    const current = target.current
-    if (!current || stopSending.current) return
-    stopSending.current = true
+    const session = connection.current
+    if (!session || session.client !== client || stopSending.current || !view) return
     invalidateCheck()
     setFailure(null)
-    const attempt = { action: "stop", id: uuid() } as const
-    setStop(attempt)
+    const attempt: StopAttempt = {
+      action: "stop", id: uuid(), target: session.target, sequence: ticket.current, checkEpoch: view.check_epoch,
+    }
+    stopSending.current = attempt
+    setWatches((previous) => ({ ...previous, stop: attempt }))
     try {
-      await client.command<OperationReceipt>(current, { action: "stop", operation_id: attempt.id })
+      const receipt = await client.command<OperationReceipt>(session.target, { action: "stop", operation_id: attempt.id })
+      if (connection.current === session && watchesReceipt(attempt, receipt)) observeReceipts([receipt])
     } catch (error) {
-      if (!target.current || !sameTarget(target.current, current)) return
-      if (error instanceof OperationError && error.code === "stop_pending") {
-        setStop(null)
-        setFailure(error.message)
-      } else {
-        setStop({ ...attempt, transportError: error instanceof OperationError ? error.message : "No response from the runtime." })
-      }
+      if (connection.current !== session) return
+      const alreadyPending = error instanceof OperationError && error.code === "stop_pending"
+      const transportError = error instanceof OperationError ? error.message : "No response from the runtime."
+      setWatches((previous) => previous.stop?.sequence !== attempt.sequence || previous.stop.receipt
+        ? previous : { ...previous, stop: alreadyPending ? null : { ...attempt, transportError } })
+      if (alreadyPending) setFailure(error.message)
     } finally {
-      stopSending.current = false
+      if (stopSending.current === attempt) stopSending.current = null
     }
   }
 
-  async function findReceipt() {
-    const current = target.current
-    if (!current || !receiptId.trim()) return
-    setFound(null)
+  function findReceipt() {
+    const session = connection.current
+    if (!session || session.client !== client || !receiptId.trim()) return
+    const query: ReceiptWatch = { id: receiptUuid(receiptId.trim()), target: session.target }
+    setWatches((previous) => {
+      const observations = [previous.stop?.receipt, previous.ordinary?.receipt, previous.query?.receipt, ...(view?.recent ?? [])]
+      const receipt = observations.find((entry) => entry && watchesReceipt(query, entry))
+      return { ...previous, query: { ...query, receipt: receipt && watchedReceipt(previous, receipt) } }
+    })
     setFailure(null)
-    try {
-      const receipt = await client.receipt(receiptId.trim())
-      if (target.current && sameTarget(target.current, current) && sameTarget(receipt.target, current)) {
-        setFound(receipt)
-      }
-    } catch (error) {
-      if (target.current && sameTarget(target.current, current)) {
-        setFailure(error instanceof Error ? error.message : String(error))
-      }
-    }
+    if (session.online) void readReceipt(session, query)
   }
 
   if (!view) return <p role="status" className="rounded-md border bg-card p-4">{linkError || "Waiting for operation status…"}</p>
 
-  const currentStop = view.recent.find((r) => r.kind === "stop")
-  const localStop = stop && view.recent.find((r) => r.operation_id === stop.id)
-  const stopping = !!view.pending_stop || (!!stop && pending(localStop || undefined))
-  const localOrdinary = ordinary && view.recent.find((r) => r.operation_id === ordinary.id)
-  const waiting = !!ordinary && pending(localOrdinary || undefined)
-  const latestRun = view.recent.find((r) => r.kind === "start" && r.status === "running")
-  const canSend = !disconnected && !working && (!waiting || localStop?.status === "stop_confirmed") && !stopping
+  const { stop, ordinary, query } = watches
+  const recent = view.recent.filter((r) => sameTarget(r.target, view.target)).map((r) => watchedReceipt(watches, r))
+  const localStop = stop?.receipt
+  const currentStop = recent.find((r) => r.kind === "stop") ?? localStop
+  // A by-ID result can arrive before status reflects the Stop's invalidation of Start and Check.
+  const stopping = !!view.pending_stop || (!!stop && (pending(localStop) || view.check_epoch === stop.checkEpoch))
+  const localOrdinary = ordinary?.receipt
+  const waiting = !!ordinary && pending(localOrdinary)
+  const startAlreadyUsed = localOrdinary?.kind === "start" && localOrdinary.parameter_version === view.accepted?.version
+  const stoppedAfterAttempt = ordinary && stop && stop.sequence > ordinary.sequence && localStop?.status === "stop_confirmed"
+  const latestRun = recent.find((r) => r.kind === "start" && r.status === "running")
+  const canSend = !disconnected && !working && (!waiting || stoppedAfterAttempt) && !stopping
   const checked = check && sameTarget(check.target, view.target) && check.based_on_version === view.plc?.accepted_version && check.check_epoch === view.check_epoch ? check : null
-  const statusMessage = failure || (linkError && `Runtime unreachable. ${linkError}`)
   const notices = [
-    statusMessage,
+    linkError && `Runtime unreachable. ${linkError}`,
+    failure,
     stop && !localStop
       ? stop.transportError ? `Stop unconfirmed · ${stop.id}. ${stop.transportError}` : `Stop requested · ${stop.id}`
       : null,
@@ -321,7 +394,7 @@ function OperationControls({ group, transport }: { group: string; transport: Ope
           <div className="flex flex-wrap gap-2">
             <Button type="button" variant="outline" disabled={!lease || !canSend}
               onClick={() => lease && void send({ action: "check", lease, values: draft })}>Check parameters</Button>
-            <Button type="button" disabled={!lease || !canSend || !checked || !!view.commit_block}
+          <Button type="button" disabled={!lease || !canSend || !checked || view.stop_required || !!view.commit_block}
               onClick={() => lease && checked && void send({ action: "commit", lease, check_id: checked.check_id, operation_id: uuid() })}>Submit parameters</Button>
           </div>
           {checked && (
@@ -345,7 +418,7 @@ function OperationControls({ group, transport }: { group: string; transport: Ope
               ? `PLC reports version ${view.plc.accepted_version}. No matching submission receipt.`
               : "Waiting for a verified submission."}
           </p>}
-          <Button type="button" className="min-h-11" disabled={!lease || !canSend || !!view.start_block || !view.armed || !view.accepted}
+          <Button type="button" className="min-h-11" disabled={!lease || !canSend || view.stop_required || !!view.start_block || !view.armed || !view.accepted || startAlreadyUsed}
             onClick={() => lease && view.accepted && void send({
               action: "start", lease, accepted_version: view.accepted.version, operation_id: uuid(),
             })}>Start</Button>
@@ -365,13 +438,23 @@ function OperationControls({ group, transport }: { group: string; transport: Ope
       <details open>
         <summary className="cursor-pointer font-medium">Operation receipts</summary>
         <ul className="mt-2 space-y-1">
-          {view.recent.filter((r) => r.kind !== "stop").slice(0, 4).map((r) => <li key={r.operation_id}><ReceiptLine receipt={r} /></li>)}
+          {recent.filter((r) => r.kind !== "stop").slice(0, 4).map((r) => <li key={r.operation_id}><ReceiptLine receipt={r} /></li>)}
         </ul>
         <form className="mt-2 flex flex-wrap items-center gap-2" onSubmit={(e) => { e.preventDefault(); void findReceipt() }}>
-          <Input aria-label="Operation ID" className="max-w-80" value={receiptId} onChange={(e) => setReceiptId(e.target.value)} />
+          <Input aria-label="Operation ID" className="max-w-80" value={receiptId} onChange={(e) => {
+            setReceiptId(e.target.value)
+            setWatches((previous) => previous.query ? { ...previous, query: null } : previous)
+          }} />
           <Button type="submit" size="sm" variant="outline" disabled={!receiptId.trim()}>Find receipt</Button>
         </form>
-        {found && <div aria-label="Queried receipt" className="mt-2"><ReceiptLine receipt={found} /></div>}
+        {query && <div aria-label="Queried receipt" aria-live="polite" className="mt-2">
+          {disconnected
+            ? <p>{query.receipt ? "Connection lost. Last verified receipt." : "Connection lost. Lookup resumes on reconnect."}</p>
+            : query.lookupError === "unavailable" ? <p>Receipt is unavailable in this runtime instance.</p>
+            : query.lookupError === "unreachable" ? <p>Receipt lookup failed. Retrying.</p>
+            : !query.receipt && <p>Looking up receipt…</p>}
+          {query.receipt && <ReceiptLine receipt={query.receipt} />}
+        </div>}
       </details>
 
       <details>
@@ -380,7 +463,7 @@ function OperationControls({ group, transport }: { group: string; transport: Ope
           <Input aria-label="Handoff UUID" className="max-w-80" value={handoff} onChange={(e) => setHandoff(e.target.value)} />
           {lease ? <>
             <Input aria-label="Recipient label" className="w-40" value={recipient} onChange={(e) => setRecipient(e.target.value)} />
-            <Button type="button" variant="outline" disabled={!handoff.trim() || !recipient.trim() || !canSend}
+            <Button type="button" variant="outline" disabled={!handoff.trim() || !recipient.trim() || !canSend || view.stop_required}
               onClick={() => void send({ action: "transfer", lease, next_lease: handoff.trim(), owner: recipient.trim() })}>Transfer control</Button>
           </> : <>
             <Button type="button" variant="outline" onClick={() => setHandoff(uuid())}>Generate handoff UUID</Button>

@@ -109,6 +109,8 @@ receipts for the same target and operation IDs, including a protected
 run, Stop with missing feedback, a late Check and a dropped Start
 response. Pass the built Web directory and an optional evidence
 directory as arguments to retain screenshots and wire observations.
+Set `IA2_OPERATION_BIN_DIR` to test the runtime and CLI from a packaged
+build.
 
 ```sh
 pnpm --dir apps/web test:shared-operations "$PWD/apps/web/dist" "$PWD/target/operation-evidence"
