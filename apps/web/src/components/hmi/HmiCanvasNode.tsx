@@ -17,6 +17,7 @@ import { nodeWrites, type RequestHmiAction } from "./HmiCanvasActions"
 import type { CanvasMode } from "./canvas-viewport"
 import { HmiFeedbackNotice, HmiStaleSources, resolveNodeFeedback } from "./hmi-node-feedback"
 import { useHmiHost, type HmiHost } from "./host"
+import { OperationPanel } from "./OperationPanel"
 import { HmiSymbol, type SymbolLive } from "./symbols"
 import { SPAWN_STAGGER_MS, type SpawnAnimations } from "./use-hmi-document"
 import { SPARKLINE_WINDOW_S } from "./use-hmi-history"
@@ -200,6 +201,10 @@ function renderKind(
   switch (node.type) {
     case "group":
       return null
+    case "operation":
+      return mode === "arrange"
+        ? <div className="size-full rounded-md border border-dashed p-4 text-sm">Operation · {node.group}</div>
+        : <OperationPanel key={node.group} group={node.group} transport={host.operationFetch} blocked={host.writesBlocked} />
     case "text": {
       const cls =
         node.style === "title"

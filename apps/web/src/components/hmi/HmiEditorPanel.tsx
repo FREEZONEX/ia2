@@ -375,6 +375,12 @@ function TypeFields({
         </Section>
       )
     }
+    case "operation":
+      return (
+        <Section label="Operation">
+          <TextField label="group" value={node.group} toPatch={(group) => ({ group })} />
+        </Section>
+      )
     case "shape": {
       const fill = typeof node.props["fill"] === "string" ? (node.props["fill"] as string) : ""
       const stroke = typeof node.props["stroke"] === "string" ? (node.props["stroke"] as string) : ""

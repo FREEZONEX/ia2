@@ -24,6 +24,7 @@ pub enum ApiError {
     Forbidden(String),
     Unavailable(String),
     Internal(String),
+    Operation(ironplc_bridge::monitor::operations::Error),
 }
 
 impl From<StoreError> for ApiError {
@@ -99,6 +100,10 @@ impl IntoResponse for ApiError {
             Self::Forbidden(s) => (StatusCode::FORBIDDEN, s),
             Self::Unavailable(s) => (StatusCode::SERVICE_UNAVAILABLE, s),
             Self::Internal(s) => (StatusCode::INTERNAL_SERVER_ERROR, s),
+            Self::Operation(err) => {
+                let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                return (status, axum::Json(err)).into_response();
+            }
         };
         (status, body).into_response()
     }

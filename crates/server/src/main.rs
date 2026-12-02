@@ -12,6 +12,7 @@ mod hmi_routes;
 mod library;
 #[cfg(test)]
 mod listing_tests;
+mod operation_routes;
 mod routes;
 mod runtime_routes;
 mod state;
@@ -328,6 +329,15 @@ async fn main() -> anyhow::Result<()> {
             get(runtime_routes::runtime_snapshot),
         )
         .route("/api/runtime/status", get(runtime_routes::runtime_status))
+        .route("/api/runtime/operations", get(operation_routes::discover))
+        .route(
+            "/api/runtime/operations/{group}",
+            get(operation_routes::status).post(operation_routes::command),
+        )
+        .route(
+            "/api/runtime/operations/{group}/receipts/{id}",
+            get(operation_routes::receipt),
+        )
         .route("/api/runtime/retain", get(runtime_routes::runtime_retain))
         .route(
             "/api/runtime/retain/checkpoint",

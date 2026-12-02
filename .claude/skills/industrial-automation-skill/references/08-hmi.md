@@ -269,3 +269,16 @@ device/error rows. Panels show these results alongside the latch cause; a
 healthy transport or latch flag is not proof of physical safety. Simulated
 acknowledgement verifies the software contract only. An omitted/null report
 means acknowledgement is unavailable, not that every device was confirmed.
+
+## Grouped operating parameters
+
+Use a native `operation` node with `group` set to the project operation
+ID. The node reads engineering field labels, units and constraints
+from the shared runtime endpoint. Enter ends field editing. Check and
+Submit are explicit actions, refresh starts a new draft, and Start
+references the PLC-accepted version. Keep Stop accessible during Check,
+Submit and Start, and keep its confirmation visible. The UUID lookup
+updates as the receipt advances and labels its last verified value during
+a connection loss. Use the operation
+ID when comparing a panel receipt with the CLI.
+[Schema and behavior](../../../../docs/hmi-design.md#operation-node)

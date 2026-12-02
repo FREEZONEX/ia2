@@ -15,6 +15,7 @@
 pub mod alarms;
 pub mod engineering;
 pub mod history;
+pub mod operations;
 pub mod sdo;
 
 use serde::{Deserialize, Serialize};

@@ -82,6 +82,7 @@ async fn infinite_scan_faults_drains_devices_and_does_not_publish_or_persist_par
         test_retain_config(path.clone()),
         WriteGovernance::default(),
         RECONNECT_JOIN_GRACE,
+        None,
     );
     let mut snapshots = handle.subscribe();
     join_scan_thread(&handle)
@@ -196,6 +197,7 @@ async fn stop_interrupts_an_infinite_scan_without_reporting_a_fault() {
         test_retain_config(path.clone()),
         WriteGovernance::default(),
         RECONNECT_JOIN_GRACE,
+        None,
     );
     // Recovery may perform slow archive/fsync work. Wait for a real input
     // phase, then release it with Stop set: that round must reach the VM's
@@ -246,6 +248,7 @@ async fn stop_during_back_to_back_scans_still_writes_the_final_retain_checkpoint
             test_retain_config(path.clone()),
             WriteGovernance::default(),
             RECONNECT_JOIN_GRACE,
+            None,
         );
         tokio::time::sleep(Duration::from_millis(stop_after_ms)).await;
         handle.stop();
@@ -986,6 +989,7 @@ async fn retain_budget_uses_the_existing_latch_and_stops_output_writes() {
         config,
         Default::default(),
         RECONNECT_JOIN_GRACE,
+        None,
     );
     tokio::time::sleep(Duration::from_millis(180)).await;
     assert!(handle.watchdog_tripped());

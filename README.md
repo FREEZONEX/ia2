@@ -49,6 +49,14 @@ For repository work in Codex, open the **IA2 Git root** as the workspace, or lau
 Now just ask your agent to build a PLC program — it will author ST / LD / FBD / SFC, compile, wire Modbus / EtherCAT / OPC UA / CANopen I/O, run and debug the scan loop, and deploy to edge boxes, all through `cs`. Start with `cs --help` and the skill under `.claude/skills/industrial-automation-skill/`.
 
 
+## Shared HMI and CLI operations
+
+Open the device-free [coordinated cycle example](examples/operation_smoke/README.md)
+to check, submit and read back a group of parameters. Start is a separate
+action. The panel and `cs get runtime/operations` show the same PLC
+versions and receipts. Use `cs api POST /api/runtime/operations/cycle`
+for commands. [HTTP contract](docs/api.md#shared-operator-operations)
+
 ## Quickstart
 
 ### Run the IDE

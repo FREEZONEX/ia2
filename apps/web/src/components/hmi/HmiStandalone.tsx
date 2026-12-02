@@ -147,6 +147,7 @@ export function HmiStandalone() {
 
   const host = useMemo<HmiHost>(
     () => ({
+      operationFetch: panelFetch,
       fetchDoc: (p) => jget(`/api/hmi/${encodeURIComponent(p)}`),
       // no saveDoc: screens are edited in the IDE and arrive via deploy
       write: async (name, value, typeName, pulseMs) => {

@@ -229,6 +229,7 @@ pub struct AppState {
     /// (alongside the SSE `Error` + `Stopped` events); cleared by the
     /// next /api/run.
     pub last_error: Arc<Mutex<Option<String>>>,
+    pub operation_controls: SharedOperations,
     pub retain_controls:
         Arc<Mutex<std::collections::HashMap<String, Arc<ironplc_bridge::retain::RetainControl>>>>,
     /// What the most-recent /api/run call asked the bridge to run.
@@ -292,6 +293,10 @@ pub enum RunningInfo {
     Scheduled { programs: Vec<String> },
 }
 
+type SharedOperations = Arc<
+    Mutex<std::collections::HashMap<String, Arc<ironplc_bridge::monitor::operations::Operations>>>,
+>;
+
 impl AppState {
     pub fn new(
         demo_slave: DemoSlave,
@@ -314,6 +319,7 @@ impl AppState {
             attachments: AttachmentRegistry::new(),
             last_snapshot: Arc::new(Mutex::new(None)),
             last_error: Arc::new(Mutex::new(None)),
+            operation_controls: Arc::default(),
             retain_controls: Arc::new(Mutex::new(std::collections::HashMap::new())),
             running_info: Arc::new(Mutex::new(None)),
             agent: Arc::new(Mutex::new(AgentActivityState::default())),

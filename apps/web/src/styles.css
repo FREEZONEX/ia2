@@ -493,9 +493,10 @@ input, textarea { font: inherit; }
 .hmi-controls-view [data-hmi-type] { position: relative; min-width: 0; }
 .hmi-controls-view [data-hmi-type="group"] { display: contents; }
 .hmi-controls-view [data-hmi-geometry] { display: none; }
-.hmi-controls-view :is([data-hmi-type="text"], [data-hmi-type="trend"], [data-hmi-type="alarmbar"], [data-hmi-type="alarmlist"]) { grid-column: 1 / -1; }
+.hmi-controls-view :is([data-hmi-type="text"], [data-hmi-type="trend"], [data-hmi-type="alarmbar"], [data-hmi-type="alarmlist"], [data-hmi-type="operation"]) { grid-column: 1 / -1; }
 .hmi-controls-view [data-hmi-type="trend"] { height: 200px; }
 .hmi-controls-view [data-hmi-type="alarmlist"] { max-height: 20rem; overflow: auto; }
+.hmi-controls-view [data-hmi-type="operation"] > section { max-height: max(280px, calc(100dvh - 8.5rem)); }
 .hmi-controls-view :is([data-hmi-type="value"], [data-hmi-type="input"], [data-hmi-type="symbol"][role="button"]) {
   padding: 8px 12px;
   background: var(--hmi-surface);

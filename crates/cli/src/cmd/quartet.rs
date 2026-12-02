@@ -30,8 +30,10 @@ pub(crate) fn cmd_ls(client: &Client, path: Option<&str>, json: bool) -> Result<
     let Some(plan) = resource::resolve_ls(path).map_err(UsageError::wrap)? else {
         return ls_root(client, json);
     };
-    let Plan::Ls { kind, prefix } = plan else {
-        unreachable!()
+    let (kind, prefix) = match plan {
+        Plan::Ls { kind, prefix } => (kind, prefix),
+        Plan::Get { path, .. } => return print_json(&client.get(&path)?),
+        _ => unreachable!(),
     };
 
     // Collection → (rows, secondary column) — every row is (name, info).

@@ -514,6 +514,7 @@ pub async fn close_project(
     if !removed {
         return Err(ApiError::NoProject);
     }
+    state.operation_controls.lock().remove(&target);
     save_open_projects(&state);
     // Wipe runtime caches if the program we stopped belonged to this
     // project — otherwise leave them so the other window can still
@@ -2106,7 +2107,7 @@ pub async fn validate_project(
         //  - missing tasks.toml programs / unknown PROGRAM names
         //  - parser / analyzer / codegen diagnostics
         //  - file read failures
-        if let Err(e) = ironplc_bridge::compile_project_units(store, &tasks) {
+        if let Err(e) = ironplc_bridge::compile_project(store) {
             out.push(diag("project-validate", e.to_string()));
         }
         // Static iomap lint: device exists, channel exists, direction
@@ -2360,7 +2361,8 @@ pub async fn run(
     };
     let req_program = req.program.clone();
     let req_file_path = req.file_path.clone();
-    let (units, device_specs, mappings, alarm_defs, governance, retain_config) =
+    let runtime_project = project_name.clone();
+    let (units, device_specs, mappings, alarm_defs, governance, retain_config, operations) =
         tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
             let store = &store;
             let req = RunRequest {
@@ -2425,13 +2427,27 @@ pub async fn run(
                     config: d.config,
                 })
                 .collect::<Vec<_>>();
+            let (operation, governance) = store
+                .read_operation_policy()
+                .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+            let operations = operation
+                .map(|definition| {
+                    ironplc_bridge::monitor::operations::bind(
+                        definition,
+                        runtime_project,
+                        &units,
+                        &iomap.mappings,
+                        &governance,
+                    )
+                })
+                .transpose()
+                .map_err(ApiError::BadRequest)?;
             Ok((
                 units,
                 specs,
                 iomap.mappings,
                 alarms,
-                // Per-run freshness, same as tasks/iomap/alarms above.
-                fresh_governance(store)?,
+                governance,
                 {
                     let policy = store.read_retain_policy()?;
                     let path = policy
@@ -2440,6 +2456,7 @@ pub async fn run(
                         .map(|_| store.root().join("retain-state/retain.json"));
                     ironplc_bridge::retain::RetainConfig { path, policy }
                 },
+                operations,
             ))
         })
         .await
@@ -2474,13 +2491,22 @@ pub async fn run(
 
     // A declared RETAIN identity enables project-local persistence. Unconfigured
     // IDE runs remain ephemeral; required-data policy is never discarded.
-    let handle = ironplc_bridge::spawn_units_with_retain(
+    let handle = ironplc_bridge::spawn_units_with_operations(
         units,
         device_specs,
         mappings,
         retain_config,
         governance,
+        operations.clone(),
     );
+    {
+        let mut controls = state.operation_controls.lock();
+        if let Some(operations) = operations {
+            controls.insert(project_name.clone(), operations);
+        } else {
+            controls.remove(&project_name);
+        }
+    }
     state
         .retain_controls
         .lock()
@@ -2920,7 +2946,10 @@ fn emit_mutation(
 /// `ProjectName`) out of the registry. Used by mutation-emission
 /// callsites that need to tag the event with `project: …` but don't
 /// need the full store.
-fn resolve_project_name(state: &AppState, project: &ProjectName) -> Result<String, ApiError> {
+pub(crate) fn resolve_project_name(
+    state: &AppState,
+    project: &ProjectName,
+) -> Result<String, ApiError> {
     let guard = state.projects.lock();
     match project.as_deref() {
         Some(name) => {

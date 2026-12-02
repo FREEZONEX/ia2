@@ -43,6 +43,7 @@ use tracing_subscriber::EnvFilter;
 
 mod axis_capture;
 mod northbound;
+mod operation_routes;
 mod panic_guard;
 mod supervisor;
 mod tap;
@@ -373,6 +374,8 @@ async fn main() -> Result<()> {
         devices,
         iomap,
         units,
+        governance,
+        operations,
         supervision,
     } = ironplc_bridge::load_edge_project(&args.project_dir).map_err(|e| anyhow!(e))?;
     let project_name = store.name().to_string();
@@ -486,12 +489,13 @@ async fn main() -> Result<()> {
     }
 
     // ---- Spawn the bridge ----
-    let handle: ProgramHandle = ironplc_bridge::spawn_units_with_retain(
+    let handle: ProgramHandle = ironplc_bridge::spawn_units_with_operations(
         units,
         device_specs,
         iomap.mappings,
         retain_config,
-        store.governance().clone(),
+        governance,
+        operations,
     );
 
     // Historian: persisted JSONL segments under the state dir so an
@@ -626,6 +630,15 @@ async fn main() -> Result<()> {
             .route("/alarms/{id}/ack", post(alarms_ack))
             .route("/alarms-journal", get(alarms_journal))
             .route("/stop", post(stop_handler))
+            .route("/api/runtime/operations", get(operation_routes::discover))
+            .route(
+                "/api/runtime/operations/{group}",
+                get(operation_routes::status).post(operation_routes::command),
+            )
+            .route(
+                "/api/runtime/operations/{group}/receipts/{id}",
+                get(operation_routes::receipt),
+            )
             .route("/api/hmi", get(hmi_list))
             .route("/api/hmi/{path}", get(hmi_get)),
     )

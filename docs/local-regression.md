@@ -126,3 +126,19 @@ asset fingerprints, screen geometry, write requests and readback. Missing
 browsers, missing libraries and failed assertions return a nonzero step
 status and fail the selected gate. Later steps are marked `NOT_RUN` in
 `summary.json` if an earlier step failed.
+
+### Shared operator operations in WebKit
+
+After the release gate builds the Web assets and CLI, run
+`pnpm --dir apps/web test:shared-operations`. The check uses a device-free
+`operation_smoke` project on loopback. It compares native HMI and CLI
+receipts for the same target and operation IDs, including a protected
+run, Stop with missing feedback, a late Check and a dropped Start
+response. Pass the built Web directory and an optional evidence
+directory to keep screenshots and wire observations. Set
+`IA2_OPERATION_BIN_DIR` to select the runtime and CLI from a release
+package.
+
+```sh
+pnpm --dir apps/web test:shared-operations "$PWD/apps/web/dist" "$PWD/target/operation-evidence"
+```
