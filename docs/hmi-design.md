@@ -147,6 +147,10 @@ may be a literal or a `$token` reference into the design-token vocabulary
 exported from the IDE theme (`$highlight`, `$warn`, `$surface`…), which is
 how screens follow light/dark and stay on-palette without ever naming a hex.
 
+The [device-free flow layout prototype](prototypes/hmi-flow/README.md) explores
+how one document can reflow controls and trends while preserving local process
+geometry. Its design contract covers editing, version conflicts and migration.
+
 **Bindings** are per-node maps from a prop name to a binding spec. The v1
 spec is one of: a bare variable name (`"level_pct"`, resolved against the
 running program exactly as Monitor resolves names, including

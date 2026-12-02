@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>联动循环操作台 · IA2 HMI</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="demo-shell">
+    <div id="preview-tools" class="preview-tools" hidden>
+      <span>尺寸预览</span>
+      <div class="preview-buttons" role="group" aria-label="演练容器尺寸">
+        <button type="button" data-size="full">随窗口</button>
+        <button type="button" data-size="800x480">触屏 800 × 480</button>
+        <button type="button" data-size="480x600">IDE 480 × 600</button>
+      </div>
+      <output id="preview-size" aria-live="off"></output>
+    </div>
+    <section id="hmi-host" class="hmi-host" aria-label="联动循环操作台">
+      <div class="hmi-surface">
+        <header class="topbar">
+          <div class="brand">
+            <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+            <div><strong>IA2 HMI</strong><span id="context"></span></div>
+          </div>
+          <nav class="top-nav" aria-label="画面区段"></nav>
+          <div class="top-tools">
+            <span class="offline"><i aria-hidden="true"></i>无设备演练</span>
+            <button id="stop" type="button" class="control stop" data-intent="stop">
+              <span class="stop-marker" aria-hidden="true"></span><span data-intent-label></span>
+            </button>
+          </div>
+        </header>
+
+        <div class="content-frame">
+          <main class="scroller">
+            <div class="page">
+              <header class="hero">
+                <div>
+                  <h1 id="screen-title"></h1>
+                  <p>双轴联动 · 参数、状态与趋势</p>
+                </div>
+                <div class="build-context"><span>回执来源</span><code id="source-commit"></code></div>
+              </header>
+
+              <aside class="alarm-summary" aria-label="演练告警">
+                <span class="alarm-icon" aria-hidden="true">!</span>
+                <div><strong>演练告警 · <span id="alarm-count"></span> 项</strong><p id="alarm-title"></p></div>
+                <a class="control subtle" id="open-alarms" href="#alarm-detail">查看告警 <span aria-hidden="true">↓</span></a>
+              </aside>
+
+              <div class="dashboard">
+                <section class="card operation" data-region="cycle_operation">
+                  <div class="card-heading">
+                    <h2 tabindex="-1"></h2>
+                    <span class="tag"><span class="api-dot"></span> 本地夹具</span>
+                  </div>
+                  <p class="section-subtitle" id="operation-subtitle"></p>
+                  <div class="operation-fields"></div>
+                  <div class="operation-actions">
+                    <button class="control secondary" type="button" data-intent="check"><span data-intent-label></span></button>
+                    <button class="control primary" type="button" data-intent="commit"><span data-intent-label></span></button>
+                    <button class="control start" type="button" data-intent="start"><span data-intent-label></span><span aria-hidden="true">→</span></button>
+                  </div>
+                  <div class="operation-feedback" aria-live="polite">
+                    <strong id="operation-status" tabindex="-1"></strong>
+                    <p id="operation-detail"></p>
+                  </div>
+                </section>
+
+                <section class="card readback" data-region="cycle_readback">
+                  <div class="card-heading">
+                    <h2 tabindex="-1"></h2>
+                    <span class="tag">封存回执</span>
+                  </div>
+                  <div class="readings"></div>
+                  <p id="readback-state" class="readback-state"><span aria-hidden="true"></span><strong></strong></p>
+                </section>
+
+                <section class="card trend" data-region="cycle_trend">
+                  <div class="card-heading">
+                    <h2 tabindex="-1"></h2>
+                    <span class="tag">示意曲线</span>
+                  </div>
+                  <div class="trend-tools">
+                    <div id="trend-legend" class="legend"></div>
+                    <div class="trend-window" role="group" aria-label="趋势时间范围">
+                      <button type="button" class="control" data-window="30">30 s</button>
+                      <button type="button" class="control" data-window="60" aria-pressed="true">60 s</button>
+                    </div>
+                  </div>
+                  <div class="chart"><canvas aria-hidden="true"></canvas></div>
+                  <div class="trend-cursor">
+                    <label for="trend-index">采样位置</label>
+                    <input id="trend-index" type="range" step="1" aria-describedby="trend-position">
+                    <output id="trend-position" for="trend-index"></output>
+                  </div>
+                </section>
+
+                <section class="card process" data-region="cycle_process">
+                  <div class="card-heading">
+                    <h2 tabindex="-1"></h2>
+                    <span class="tag">局部坐标</span>
+                  </div>
+                  <p class="section-subtitle">联动顺序与反馈链路</p>
+                  <div class="diagram-viewport" tabindex="0" role="region" aria-label="可局部平移的工艺图">
+                    <div class="diagram-track"><div class="diagram-world"></div></div>
+                  </div>
+                  <div class="diagram-meta">
+                    <span><i aria-hidden="true"></i><output id="pilot-state"></output></span>
+                    <div class="pan-controls" role="group" aria-label="工艺图局部平移" hidden>
+                      <button type="button" class="control subtle" data-pan="-1" aria-label="工艺图向左平移">←</button>
+                      <button type="button" class="control subtle" data-pan="1" aria-label="工艺图向右平移">→</button>
+                    </div>
+                  </div>
+                  <div id="alarm-detail" class="alarm-detail">
+                    <h3 tabindex="-1">告警明细 <span>演练数据</span></h3>
+                    <ul></ul>
+                  </div>
+                </section>
+
+                <section class="card evidence" data-region="cycle_evidence">
+                  <div class="card-heading">
+                    <h2 tabindex="-1"></h2>
+                    <span class="tag">API v<span id="api-version"></span></span>
+                  </div>
+                  <div class="evidence-grid">
+                    <div>
+                      <h3>组合构件实采样例</h3>
+                      <div class="receipt-list" role="group" aria-label="八条封存回执"></div>
+                    </div>
+                    <div class="receipt-details" aria-live="polite">
+                      <h3 id="receipt-status"></h3>
+                      <p id="receipt-summary"></p>
+                      <dl id="receipt-fields"></dl>
+                      <details class="raw-disclosure">
+                        <summary>回执 JSON</summary>
+                        <pre id="receipt-json"></pre>
+                      </details>
+                    </div>
+                    <div class="request-details">
+                      <h3>本地演练请求 <span id="request-count">0</span></h3>
+                      <p id="request-empty">请求记录为空</p>
+                      <ol id="requests"></ol>
+                    </div>
+                  </div>
+                </section>
+              </div>
+            </div>
+          </main>
+
+          <div class="confirmation-cover" hidden>
+            <section class="confirmation" role="dialog" aria-modal="false" aria-labelledby="confirm-title" aria-describedby="confirm-note">
+              <h2 id="confirm-title">确认提交参数</h2>
+              <p id="confirm-note">提交通过检查的参数。启动循环需要再执行启动。</p>
+              <dl id="confirmation-facts"></dl>
+              <div id="confirmation-values"></div>
+              <div class="dialog-actions">
+                <button id="cancel" class="control secondary" type="button">取消</button>
+                <button id="approve" class="control primary" type="button">确认提交</button>
+              </div>
+            </section>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script src="fixture.js"></script>
+  <script src="app.js"></script>
+  <script src="operations.js"></script>
+</body>
+</html>
