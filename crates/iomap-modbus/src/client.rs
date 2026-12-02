@@ -449,7 +449,7 @@ fn apply_rs485_linux(stream: &SerialStream, cfg: &ModbusRs485) -> std::io::Resul
     // Wrong size → the ioctl reads/writes out of bounds; catch it at compile
     // time rather than corrupting kernel state.
     const _: () = assert!(std::mem::size_of::<SerialRs485>() == 32);
-    const TIOCSRS485: libc::c_ulong = 0x542F;
+    const TIOCSRS485: libc::Ioctl = 0x542F;
 
     let rs = SerialRs485 {
         flags: rs485::flags(cfg),
