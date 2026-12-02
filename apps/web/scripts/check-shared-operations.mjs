@@ -302,6 +302,19 @@ try {
   await page.getByRole("button", { name: "Stop", exact: true }).waitFor()
   assert.equal(await page.getByRole("button", { name: "Stop", exact: true }).isVisible(), true)
   await capture("08-narrow-and-fresh-draft")
+  const stopButton = page.getByRole("button", { name: "Stop", exact: true })
+  const beforeScroll = await stopButton.boundingBox()
+  const panel = page.getByRole("region", { name: "Coordinated cycle" })
+  const scrolledBy = await panel.evaluate((el) => {
+    el.scrollTop = el.scrollHeight
+    return el.scrollTop
+  })
+  const afterScroll = await stopButton.boundingBox()
+  assert.ok(scrolledBy > 100, "the narrow panel must scroll internally")
+  assert.ok(afterScroll.y >= beforeScroll.y - 20 && afterScroll.y <= beforeScroll.y + 20,
+    "Stop must stay at the top while scrolling through receipts")
+  note("narrow_stop_visibility", { beforeScroll, afterScroll, scrolledBy })
+  await capture("09-narrow-stop-while-scrolling")
 
   assert.deepEqual(diagnostics, [])
   if (evidence) await writeFile(join(evidence, "result.json"), JSON.stringify({
