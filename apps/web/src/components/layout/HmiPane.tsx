@@ -16,6 +16,7 @@ import { HmiInspector, HmiPalette } from "@/components/hmi/HmiEditorPanel"
 import { HmiHostProvider, type HmiHost } from "@/components/hmi/host"
 import {
   ackRuntimeAlarm,
+  apiFetch,
   checkHmi,
   documentVersion,
   fetchHmi,
@@ -95,6 +96,7 @@ function HmiScreenPane({ draftKey, project, path, mode, onModeChange }: {
         ? "Attached to a remote edge — values are the edge's, writes are not proxied; read-only"
         : null,
       fetchDoc: () => fetchHmi(screen),
+      operationFetch: (input, init) => apiFetch(input, init, screen.project),
       write: writeVariable,
       nav: (target) => void selectHmi(target),
       runtimeState: async () => {

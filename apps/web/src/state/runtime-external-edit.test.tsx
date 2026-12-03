@@ -7,6 +7,7 @@
 // so nothing recorded the change at all, and the next Save, Revert-then-
 // edit, or Run (which saves first) wrote the stale buffer over the other
 // writer's version without a word. Run then compiled and started it.
+import { useLayoutEffect } from "react"
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { Pou } from "@/types/generated/Pou"
@@ -16,7 +17,7 @@ vi.mock("@/lib/api", async (original) => ({
   ...await original<typeof import("@/lib/api")>(),
   fetchProject: vi.fn(), fetchPou: vi.fn(), fetchProjects: vi.fn(), fetchRuntimeStatus: vi.fn(),
   fetchTasks: vi.fn(), fetchIomap: vi.fn(),
-  checkProgram: vi.fn(), savePou: vi.fn(), runProgram: vi.fn(),
+  checkProgram: vi.fn(), createPou: vi.fn(), savePou: vi.fn(), runProgram: vi.fn(),
 }))
 vi.mock("@/lib/lsp-client", () => ({
   pouDocumentUri: (path: string) => `file:///${path}.st`,
@@ -206,6 +207,134 @@ describe("changes that are not a conflict", () => {
     await externalWrite(THEIRS)
     await waitFor(() => expect(runtime.source).toBe(THEIRS))
     expect(runtime.externalChange).toBeNull()
+  })
+
+  it.each(["initial GET", "first editor commit"] as const)("catches an update during %s", async (phase) => {
+    const originalApi = await vi.importActual<typeof api>("@/lib/api")
+    vi.mocked(api.fetchPou).mockImplementation(originalApi.fetchPou)
+    vi.mocked(api.savePou).mockImplementation(originalApi.savePou)
+    let release!: () => void
+    const initialRead = new Promise<void>((resolve) => { release = resolve })
+    const request = vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method === "PUT") return Response.json({ ok: true }, { headers: { ETag: '"saved"' } })
+      // The server samples the version before the response reaches the editor.
+      const sampled = disk
+      if (sampled === ORIGINAL) await initialRead
+      return Response.json(pou(sampled), { headers: { ETag: sampled === ORIGINAL ? '"old"' : '"fresh"' } })
+    })
+    vi.stubGlobal("fetch", request)
+    function Editor() {
+      const { currentPou } = useRuntime()
+      useLayoutEffect(() => {
+        if (phase === "first editor commit" && currentPou?.path === "main") {
+          disk = THEIRS
+          invalidationBus.emit(Topic.pou("main"))
+        }
+      }, [currentPou?.path])
+      return <Probe />
+    }
+    render(<RuntimeProvider><Editor /></RuntimeProvider>)
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(1))
+    if (phase === "initial GET") await externalWrite(THEIRS)
+    await act(async () => { release() })
+    await waitFor(() => expect(runtime.source).toBe(THEIRS))
+    expect(runtime.externalChange).toBeNull()
+    expect(runtime.isDirty).toBe(false)
+    expect(api.documentVersion(runtime.currentPou!)).toBe('"fresh"')
+    expect(request).toHaveBeenCalledTimes(2)
+    act(() => runtime.setSource(MINE))
+    await act(async () => { await runtime.saveCurrentPou() })
+    const [, put] = request.mock.calls[2]
+    expect(put?.method).toBe("PUT")
+    expect(new Headers(put?.headers).get("If-Match")).toBe('"fresh"')
+  })
+
+  it.each(["clean", "dirty"] as const)("discards a late older refresh of a %s buffer", async (buffer) => {
+    render(<RuntimeProvider><Probe /></RuntimeProvider>)
+    await waitFor(() => expect(runtime.currentPou?.path).toBe("main"))
+    if (buffer === "dirty") act(() => runtime.setSource(MINE))
+    let release!: (value: Pou) => void
+    vi.mocked(api.fetchPou).mockReturnValueOnce(new Promise((resolve) => { release = resolve }))
+    await externalWrite("older read")
+    await externalWrite(THEIRS)
+    await act(async () => { release(pou("older read")) })
+    expect(runtime.source).toBe(buffer === "dirty" ? MINE : THEIRS)
+    expect(runtime.externalChange?.source ?? null).toBe(buffer === "dirty" ? THEIRS : null)
+    expect(api.savePou).not.toHaveBeenCalled()
+  })
+
+  it("coalesces mutations of a POU being created while its reply is pending", async () => {
+    render(<RuntimeProvider><Probe /></RuntimeProvider>)
+    await waitFor(() => expect(runtime.currentPou?.path).toBe("main"))
+    let created!: (value: Pou) => void
+    vi.mocked(api.createPou).mockReturnValueOnce(new Promise((resolve) => { created = resolve }))
+    const path = "folder/new"
+    let pending!: Promise<boolean>
+    await act(async () => { pending = runtime.createPou(path, "program") })
+    vi.mocked(api.fetchPou).mockClear().mockResolvedValue({ ...pou(THEIRS), path })
+    act(() => {
+      invalidationBus.emit(Topic.pou("unrelated"))
+      invalidationBus.emit(Topic.pou(path))
+      invalidationBus.emit(Topic.pou(path))
+    })
+    await act(async () => { created({ ...pou(ORIGINAL), path }); await pending })
+    expect(api.fetchPou).toHaveBeenCalledExactlyOnceWith(path)
+    expect(runtime.source).toBe(THEIRS)
+    expect(runtime.isDirty).toBe(false)
+  })
+
+  it("ignores a read from an earlier visit to the same POU", async () => {
+    render(<RuntimeProvider><Probe /></RuntimeProvider>)
+    await waitFor(() => expect(runtime.currentPou?.path).toBe("main"))
+    let release!: (value: Pou) => void
+    vi.mocked(api.fetchPou).mockReturnValueOnce(new Promise((resolve) => { release = resolve }))
+    await externalWrite("older visit")
+    vi.mocked(api.fetchPou).mockImplementation(async (path) => ({ ...pou(THEIRS), path }))
+    await act(async () => { await runtime.selectPou("other") })
+    await act(async () => { await runtime.selectPou("main") })
+    await act(async () => { release(pou("older visit")) })
+    expect(runtime.currentPou?.path).toBe("main")
+    expect(runtime.source).toBe(THEIRS)
+    expect(runtime.externalChange).toBeNull()
+  })
+
+  it("keeps the current POU when reselected during a slower navigation", async () => {
+    render(<RuntimeProvider><Probe /></RuntimeProvider>)
+    await waitFor(() => expect(runtime.currentPou?.path).toBe("main"))
+    let release!: (value: Pou) => void
+    vi.mocked(api.fetchPou).mockReturnValueOnce(new Promise((resolve) => { release = resolve }))
+    let pending!: Promise<void>
+    await act(async () => { pending = runtime.selectPou("slow") })
+    await act(async () => { await runtime.selectPou("main") })
+    await act(async () => { release({ ...pou("other document"), path: "slow" }); await pending })
+    expect(runtime.currentPou?.path).toBe("main")
+    await externalWrite(THEIRS)
+    expect(runtime.source).toBe(THEIRS)
+  })
+
+  it("keeps input entered in the same turn that a pending GET returns", async () => {
+    render(<RuntimeProvider><Probe /></RuntimeProvider>)
+    await waitFor(() => expect(runtime.currentPou?.path).toBe("main"))
+    let release!: (value: Pou) => void
+    vi.mocked(api.fetchPou).mockReturnValueOnce(new Promise((resolve) => { release = resolve }))
+    await externalWrite(THEIRS)
+    await act(async () => {
+      runtime.setSource(MINE)
+      release(pou(THEIRS))
+    })
+    expect(runtime.source).toBe(MINE)
+    expect(runtime.currentPou?.source).toBe(ORIGINAL)
+    expect(runtime.externalChange?.source).toBe(THEIRS)
+  })
+
+  it("reports a failed current refresh and keeps the buffer", async () => {
+    render(<RuntimeProvider><Probe /></RuntimeProvider>)
+    await waitFor(() => expect(runtime.currentPou?.path).toBe("main"))
+    vi.mocked(api.fetchPou).mockRejectedValueOnce(new Error("GET main returned 503"))
+    await externalWrite(THEIRS)
+    expect(runtime.error).toContain("GET main returned 503")
+    expect(runtime.source).toBe(ORIGINAL)
+    expect(api.savePou).not.toHaveBeenCalled()
   })
 
   it("does not mistake this window's own save for someone else's", async () => {

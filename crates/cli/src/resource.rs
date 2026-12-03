@@ -50,7 +50,7 @@ pub(crate) const KINDS: &[(&str, &str)] = &[
     ("device-catalog", "known-device templates (ls)"),
     (
         "runtime",
-        "runtime/{status,snapshot,forces,history,alarms,alarms-journal,engineering-state}",
+        "runtime/{operations,status,snapshot,forces,history,alarms,alarms-journal,engineering-state}",
     ),
     ("hmi-symbols", "HMI symbol palette contract (get)"),
 ];
@@ -160,6 +160,12 @@ pub(crate) fn resolve_ls(path: Option<&str>) -> Result<Option<Plan>> {
             known_kinds_hint()
         );
     };
+    if kind == "runtime" && rest == ["operations"] {
+        return Ok(Some(Plan::Get {
+            path: "/api/runtime/operations".into(),
+            render: Render::Json,
+        }));
+    }
     match kind {
         "projects" | "pous" | "devices" | "edges" | "hmi" | "library" | "device-catalog" => {
             Ok(Some(Plan::Ls {
@@ -274,6 +280,18 @@ pub(crate) fn resolve_get(path: &str) -> Result<Plan> {
             },
             other => bail!("`cs get project/{other}`: expected project, project/variables or project/pous"),
         },
+        "runtime" if rest.first().is_some_and(|part| part == "operations") => {
+            let valid_id = |part: &str| {
+                !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            };
+            match rest.as_slice() {
+                [_] => (),
+                [_, group] if valid_id(group) => (),
+                [_, group, receipts, id] if valid_id(group) && receipts == "receipts" && valid_id(id) => (),
+                _ => bail!("expected runtime/operations[/<group>[/receipts/<id>]]"),
+            }
+            Plan::Get { path: format!("/api/runtime/{joined}"), render: Render::Json }
+        }
         "runtime" => match joined.as_str() {
             "status" | "snapshot" | "forces" | "history" | "alarms" | "alarms-journal"
             | "retain" | "retain/checkpoint" | "engineering-state" => {

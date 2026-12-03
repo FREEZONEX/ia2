@@ -281,3 +281,12 @@ a storage error or an exceeded data-loss budget. An acknowledged alarm does not
 waive admission or clear an output latch. Process/fsync failure and abrupt exit
 need `scripts/retain-process-regression.py` and Rust storage tests; simulation
 alone does not establish physical power-loss durability.
+
+## Operation handshake fixture
+
+[`operation_smoke`](../../../../examples/operation_smoke/README.md)
+runs a device-free PLC with grouped Commit, Start and Stop. The
+`idle_interlocks.toml` scenario checks idle feedback and simple writes.
+Use the CLI API regression to exercise controller expiry, stale checks
+and PLC readback, and the operator-panel WebKit regression to exercise
+the same running-project receipts from the panel and CLI.

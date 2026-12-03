@@ -18,6 +18,14 @@ before workspace tests, which generate the Web types and discover the CLI
 and storage integration tests. It then builds the four release binaries,
 type-checks and builds the Web app, runs its tests, and checks the Git diff.
 
+Use `just release-check` or `python3 scripts/offline-regression.py --suite release`
+for release validation on macOS or Linux. It adds the WebKit operator panel,
+engineering workbench, and shared HMI checks to the full suite. Install the
+browser for the locked Playwright version before running the offline gate.
+Both suites build the debug LSP launcher beside the debug server for the
+engineering editor. Use `--suite browser` to build these debug binaries,
+the runtime and Web assets and run the browser checks and diff check.
+
 Use `--suite cli` for the real server and CLI sim tests,
 `--suite rust` for workspace tests, and `--suite web` for types, Web
 build and Web tests. The `fmt` and `clippy` suites run only their named
@@ -82,19 +90,55 @@ IA2_TEST_SERVER_LOG_DIR="$PWD/target/startup-fault-evidence" \
   cargo test --locked -p ia2-cli --test sim_e2e test_server_fixtures:: -- --nocapture
 ```
 
-### Operator panel in WebKit
+### Device-free browser checks in WebKit
 
-Build the UI with `pnpm --dir apps/web build` and the local runtime with
-`cargo build --locked -p ia2-runtime`. Install WebKit once with
-`pnpm --dir apps/web exec playwright-core install webkit`, then run
-`pnpm --dir apps/web test:operator-panel`. The check starts a device-free
-runtime on its own loopback port, resizes a setpoint entry, cancels it, then
-confirms one write and reads the value back from the running program.
+After the locked Web dependencies are installed, run
+`pnpm --dir apps/web exec playwright-core install webkit` once. On Linux,
+install WebKit's system dependencies as needed using Playwright's
+`install-deps webkit` command. If you set `PLAYWRIGHT_BROWSERS_PATH` for
+installation, use the same path when running the gate.
 
-### Engineering workbench in WebKit
+The gate runs the following scripts against isolated projects and kernel-selected
+loopback ports. All three commands use the Web assets in `apps/web/dist`
+and debug binaries in `target/debug`. The gate honors `CARGO_TARGET_DIR`.
 
-On macOS or Linux, build the Web UI and the server (`cargo build --locked -p server`).
-With WebKit installed, run `pnpm --dir apps/web test:workbench`. The check opens
-a temporary copy of `sim_smoke` on loopback. It edits source, takes a draft
-across the navigation breakpoint, renames a task instance and runs the saved
-schedule through pause and stop.
+- `pnpm --dir apps/web test:operator-panel` resizes a setpoint entry,
+  cancels it, then confirms one write and reads the value back.
+- `pnpm --dir apps/web test:workbench` checks the source editor's LSP
+  WebSocket during project opening. It records the matching initialize
+  response and the client's initialized notification in `workbench.log`.
+  The server loads its sibling `lsp-launcher`. The journey then takes an
+  editor draft across the navigation breakpoint, saves a renamed task
+  instance, and runs, pauses and stops the schedule.
+- `pnpm --dir apps/web test:hmi-hosts` uses the same screen in the IDE and
+  standalone HMI. Its loopback gateway controls snapshot delivery for
+  stale feedback, same-stream recovery and connection or run changes. The
+  server and runtime still answer status reads and perform writes. It checks navigation,
+  mapped-input warning geometry, trend gaps, alarms, write counts and
+  independent runtime readback. The IDE journey switches to Arrange and back
+  while a status reply is in flight. It also checks that property edits and
+  drags retain their drafts on HTTP 412 and can be
+  reapplied after a re-read.
+
+The browser version and startup errors appear in each step log.
+`browser/hmi-hosts/result.json` records the shared HMI run, including the
+asset fingerprints, screen geometry, write requests and readback. Missing
+browsers, missing libraries and failed assertions return a nonzero step
+status and fail the selected gate. Later steps are marked `NOT_RUN` in
+`summary.json` if an earlier step failed.
+
+### Shared operator operations in WebKit
+
+After the release gate builds the Web assets and CLI, run
+`pnpm --dir apps/web test:shared-operations`. The check uses a device-free
+`operation_smoke` project on loopback. It compares native HMI and CLI
+receipts for the same target and operation IDs, including a protected
+run, Stop with missing feedback, a late Check and a dropped Start
+response. Pass the built Web directory and an optional evidence
+directory to keep screenshots and wire observations. Set
+`IA2_OPERATION_BIN_DIR` to select the runtime and CLI from a release
+package.
+
+```sh
+pnpm --dir apps/web test:shared-operations "$PWD/apps/web/dist" "$PWD/target/operation-evidence"
+```

@@ -536,6 +536,118 @@ when empty, so clients can consume diagnostics without missing-field checks.
 | `GET` | `/api/project/variables` | Flat list of every variable across every POU in the project. Returns `ProjectVariables { variables: [...] }`. A file that cannot be parsed contributes none. | Cross-POU index for agents
 | `GET` | `/api/project/pous` | Every IEC POU declared anywhere in the project (parser-driven). Returns `ProjectPous { pous: [{ file_path, name, type, language }] }` — `type` ∈ `program` / `function_block` / `function`. A file that cannot be parsed contributes none. | Source of truth for "what's schedulable" — multi-POU files (one .st declaring PROGRAM + FB + FUNCTION) are correctly enumerated, unlike `application.kind` which is a heuristic |
 
+## Shared operator operations
+
+The IDE server and edge runtime mount the same version 1 contract at the
+paths below. An opt-in `[operation]` table in `project.toml` supplies
+one group and its engineering rules. Both clients operate against
+the same runtime instance. Use the edge's loopback/SSH HTTP origin
+for a deployed panel.
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/api/runtime/operations` | Discover the configured group and read its status. |
+| `GET` | `/api/runtime/operations/{group}` | Read the group fields, controller, qualified PLC observation, readiness, accepted set and recent receipts. |
+| `POST` | `/api/runtime/operations/{group}` | Submit a command against the exact `target` returned by GET. |
+| `GET` | `/api/runtime/operations/{group}/receipts/{id}` | Read one operation UUID, including its latest outcome and correlated PLC readback. |
+
+The view contains `api_version: 1` and `target { project, group,
+instance, rules_version }`. The instance is generated for each run
+and the rules version is a SHA-256 of the loaded definition and write
+policy. A stale target gets HTTP 409 `target_changed`. The IDE selects
+the open project via `X-IA2-Project`. The edge serves its deployed
+project. A project with no operation returns 404. See
+[`operation_smoke/project.toml`](../examples/operation_smoke/project.toml)
+for the complete definition.
+
+POST bodies are `{ "target": <GET target>, "command": { "action": "...", ... } }`.
+
+| Action | Command fields besides `action` | Reply |
+|---|---|---|
+| `acquire` | `lease` (fresh non-nil UUID), `owner` | Status. A competing owner receives 409. |
+| `renew` | `lease` | Status and renewed lease. Renew well before the announced `lease_ms`. |
+| `transfer` | `lease`, `next_lease` (fresh recipient UUID), `owner` (recipient label) | Status. Transfers an idle group and invalidates checks and Start eligibility. Recipient renews the transferred UUID. |
+| `release` | `lease` | Status. Cancels queued work. Release or expiry with armed or dispatched work requests Stop. |
+| `check` | `lease`, `values` (every parameter ID and a decimal string in its displayed unit) | Target, `check_id`, `checked_scan`, `based_on_version`, `check_epoch`, `expires_in_ms`, exact engineering and encoded values, and `commit_block`. Check performs no PLC writes. |
+| `commit` | `lease`, `check_id`, `operation_id` | Receipt. The check is consumed at dispatch. |
+| `start` | `lease`, `accepted_version`, `operation_id` | Receipt. Requires an armed version from a verified Commit. Start consumes its eligibility on admission. |
+| `stop` | `operation_id` | Independent receipt for the same target. Any client within the existing runtime trust boundary can request Stop. |
+
+A Check lasts 30 seconds. A changed draft or mismatched `check_epoch`
+requires a new Check.
+The server rechecks the loaded rules, base accepted version, control and
+PLC conditions at dispatch. An exact decimal must represent an integer
+multiple of the project field's resolution. An engineering error returns
+HTTP 422. Other command conflicts carry `{code, message}` with HTTP 409.
+`fresh` qualifies the most recent completed scan using its age, input
+quality, runtime mode, transport and force status. `plc` is the last PLC
+observation and can remain visible when stale. `accepted` is a verified
+receipt-backed set and `armed` separately says if it can still be started.
+
+The caller supplies a fresh operation UUID for each intent. Exact
+retries of Commit, Start and Stop return the same receipt. A different
+command sharing its ID gets 409. On a missing response, read by the
+original ID before making any decision. A new runtime instance has its
+own receipts and rejects demands for the old target. The IDE retains
+the last service until that project is closed or restarted. A runtime holds
+up to 4,096 Commit/Start receipts and 256 recent Stop receipts. At the
+ordinary receipt or lease limit, Stop remains available. Retired Stop
+IDs fall out of the 256-record window. Save required evidence before
+process exit.
+
+| Receipt status | Evidence |
+|---|---|
+| `queued` | Intent recorded and waiting for a scan. A successful POST can end here. |
+| `sent` | The request marker was written in `issued_scan`. |
+| `accepted` | PLC echoed the Commit and its accepted version and every encoded field agreed. No Start was issued by Commit. |
+| `running`, `completed`, `protection_stopped`, `operator_stopped` | The PLC echoed Start and supplied a matching run version, parameter set and phase. |
+| `cancelled` | Dispatch was prevented by Stop, loss of control, shutdown or a queue deadline. |
+| `rejected` | A pre-dispatch condition or policy failed, or the PLC explicitly saw and declined the request. Check `issued_scan` and `plc_readback` to tell these apart. |
+| `unknown` | A dispatched request lacks a matching result, including a timeout, incompatible readback or scan loss. Recover by reading the receipt and following the Stop result. |
+| `stop_confirmed` | A fresh qualified scan carries the same `stop_sequence`, asserted Stop feedback, and a non-running PLC phase. Physical meaning comes from the project's feedback wiring and PLC implementation. |
+| `stop_unconfirmed` | A matching qualified Stop observation was unavailable before the deadline or runtime shutdown. Further Commit and Start remain blocked until a Stop is verified. |
+
+Receipts carry `target`, `operation_id`, `kind`, `status`, `origin`,
+`owner`, `parameter_version` (the requested version for Commit or
+Start), `parameters { values, encoded }`, `stop_sequence`, `issued_scan`,
+`observed_scan`, `plc_readback` and `detail`. A matching PLC readback
+records its actual `accepted_version`, encoded values, run version and
+phase, and Stop feedback. The origin and owner describe the client
+claims under the existing runtime trust boundary.
+
+### PLC handshake
+
+Version 1 binds one operation group to one scheduled PROGRAM
+instance. Each field uses a DINT staging variable and a separate
+PLC-owned accepted DINT. `counts_per_unit`, field limits, and inclusive
+linear cross-field constraints over encoded values come from the project.
+Configured member labels identify a group. Its coordination and
+interlocks live in the PLC.
+
+The request, echo, accepted version, run version, phase and Stop sequence
+variables are distinct internal DINTs. Commit eligibility, Start
+eligibility and qualified Stop feedback are internal BOOLs. These slots
+are outside mapped I/O and RETAIN. Runtime write and force, including
+northbound writes, cannot modify them directly. The same governance is
+applied to every staged write and request. A clamp would change the
+checked set, so it rejects the batch. The Stop request rule must allow
+all positive DINT sequences. Unreserved variables keep their existing
+debug and HMI semantics.
+
+The scan dispatches all staging writes before the Commit marker.
+PLC logic evaluates Stop first and clears pending Commit/Start markers
+and prior Start eligibility. Commit copies the complete set and updates
+its version only after the PLC's own admission checks. PLC records the
+last seen Commit/Start even on explicit rejection. An accepted Start
+locks the parameters and reports that version through terminal outcome.
+`run_state` is 0 for idle, 1 for running, 2 for completion, 3 for a
+protection stop, and 4 for an operator stop. Stop feedback must account
+for all group members. A Stop invalidates checked and armed work
+as soon as it is queued, and dispatch precedes ordinary work. A marker
+already issued keeps its own receipt and can have an unknown result.
+Runtime lifecycle `POST /api/stop` retains its separate shutdown
+semantics.
+
 ## Runtime debug control
 
 Online debugging of the locally-running program (the IDE-side bridge). For

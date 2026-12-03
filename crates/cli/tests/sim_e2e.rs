@@ -1385,3 +1385,6 @@ expect = { var = "value", op = "eq", value = 42, within_ms = 3000 }
         }
     }
 }
+
+#[path = "support/operation_cases.rs"]
+mod operation_cases;

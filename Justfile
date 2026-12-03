@@ -7,6 +7,10 @@ default:
 ci:
     python3 scripts/offline-regression.py
 
+# Complete gate with the isolated WebKit operator and IDE journeys.
+release-check:
+    python3 scripts/offline-regression.py --suite release
+
 fmt:
     python3 scripts/offline-regression.py --suite fmt
 

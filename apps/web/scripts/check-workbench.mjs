@@ -6,6 +6,7 @@ import { access, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/pro
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { webkit } from 'playwright-core'
 
@@ -13,6 +14,48 @@ const web = fileURLToPath(new URL('..', import.meta.url))
 const root = resolve(web, '../..')
 const binary = resolve(process.env.CARGO_TARGET_DIR ?? join(root, 'target'), 'debug/server')
 const dist = resolve(process.argv[2] ?? join(web, 'dist'))
+
+// Observe the editor's own WebSocket. Each request, reply and acknowledgement
+// must belong to the same connection, in that order.
+function observeEditorLsp(page, url) {
+  const ready = Promise.withResolvers()
+  const sessions = []
+  page.on('websocket', socket => {
+    if (socket.url() !== url) return
+    const session = { requestId: null, response: null, initialized: false, closed: false }
+    sessions.push(session)
+    function frame(payload) {
+      try { return JSON.parse(payload) } catch { return null }
+    }
+    socket.on('framesent', ({ payload }) => {
+      const message = frame(payload)
+      if (message?.jsonrpc !== '2.0') return
+      if (message.method === 'initialize' && message.id != null) {
+        session.requestId = message.id
+        session.response = null
+      }
+      if (message.method === 'initialized' && message.id === undefined && session.response?.capabilities) {
+        session.initialized = true
+        ready.resolve(session)
+      }
+    })
+    socket.on('framereceived', ({ payload }) => {
+      const message = frame(payload)
+      if (message?.jsonrpc !== '2.0' || session.requestId === null || message.id !== session.requestId) return
+      const capabilities = message.result?.capabilities
+      const valid = !message.error && capabilities && typeof capabilities === 'object' && !Array.isArray(capabilities)
+      session.response = { id: message.id, capabilities: valid ? Object.keys(capabilities).sort() : null,
+        error: message.error?.message }
+    })
+    socket.on('close', () => { session.closed = true })
+  })
+  return async () => {
+    const receipt = await Promise.race([ready.promise, delay(8000, null, { ref: false })])
+    assert.ok(receipt, `Editor LSP initialization failed on ${url}: ${JSON.stringify(sessions)}`)
+    console.log('Editor LSP handshake', JSON.stringify({ url, ...receipt }))
+  }
+}
+
 // The server uses OS Known Folders on Windows. A child HOME isolates its store on POSIX.
 assert.notEqual(process.platform, 'win32', 'Run this isolated-server check on macOS or Linux')
 await Promise.all([access(binary), access(join(dist, 'index.html'))])
@@ -25,7 +68,11 @@ try {
   await mkdir(config)
   await writeFile(join(config, 'user-dirs.dirs'), 'XDG_DOCUMENTS_DIR="$HOME/Documents"\n')
   server = spawn(binary, ['--bind', '127.0.0.1:0', '--demo-modbus-addr', '', '--static-dir', dist], {
-    cwd: home, env: { ...process.env, HOME: home, XDG_CONFIG_HOME: config, IA2_PRINT_LISTEN_ADDR: '1' },
+    cwd: home, env: {
+      ...process.env, HOME: home, XDG_CONFIG_HOME: config, IA2_PRINT_LISTEN_ADDR: '1',
+      IA2_LIBRARY_DIR: join(root, 'library'),
+      LSP_LAUNCHER: undefined, // Exercise the server's default sibling lookup.
+    },
     stdio: ['ignore', 'pipe', 'inherit'],
   })
   closed = once(server, 'close')
@@ -37,6 +84,7 @@ try {
   }
   assert.ok(origin, 'Server did not publish its loopback address')
   browser = await webkit.launch()
+  console.log(`WebKit ${browser.version()} (${webkit.executablePath()}) · ${binary} · ${dist}`)
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce' })
   page.setDefaultTimeout(8000)
   const errors = []
@@ -48,8 +96,10 @@ try {
   const button = name => page.getByRole('button', {name, exact: true})
   const screen = width => page.setViewportSize({width, height: 800})
   await page.goto(origin)
+  const checkLsp = observeEditorLsp(page, origin.replace('http:', 'ws:') + '/api/lsp')
   await page.getByRole('button', {name: 'sim_smoke', exact: true}).click()
   await button('Expand Monitor').waitFor()
+  await checkLsp()
   const sourceFile = join(project, 'pous/main.st')
   const original = await readFile(sourceFile, 'utf8')
   await page.locator('.monaco-editor .view-lines').first().click()

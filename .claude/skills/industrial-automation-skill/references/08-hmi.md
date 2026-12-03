@@ -137,7 +137,9 @@ slower (capped at 30 s), because `scan_count` advances once per PLC scan and
 otherwise. Duplicate scans do not renew
 freshness, one dropped frame does not widen the budget, and the learned cadence
 is dropped on reconnect, restart or a stream repoint. Delayed status responses
-from a previous connection/run cannot restore that old cadence. Both no-confirm and
+from a previous connection/run cannot restore that old cadence. When the feed
+exceeds its freshness budget, outstanding confirmations expire. After data
+recovers, request the action again. Both no-confirm and
 confirmed variable actions read fresh runtime status with a 2-second deadline,
 then recheck connection/run generation, screen identity, Operate mode, current
 `bind.enable` and the target variable's type before dispatch. A watchdog lock,
@@ -251,8 +253,9 @@ actions, inputs and a vertically scrolling layout. Switch back to **Fit** for
 equipment and pipe geometry. A draft input or trend scale survives a resize or
 view switch. On a trend, tap a point or focus the plot and use the arrow keys.
 **Operate** permits configured writes, while **Arrange** only
-edits layout. Switching modes clears pending write confirmations. An unsuccessful
-write, layout save or alarm acknowledgment stays visibly failed.
+edits layout. Switching modes invalidates pending confirmations and actions
+still checking runtime status. Request the action again after returning to
+Operate. An unsuccessful write, layout save or alarm acknowledgment stays visibly failed.
 
 Alarm lists show active or unacknowledged alarms by default. **Show all** includes
 cleared and never-raised definitions; a never-raised timestamp is a dash. Check
@@ -266,3 +269,16 @@ device/error rows. Panels show these results alongside the latch cause; a
 healthy transport or latch flag is not proof of physical safety. Simulated
 acknowledgement verifies the software contract only. An omitted/null report
 means acknowledgement is unavailable, not that every device was confirmed.
+
+## Grouped operating parameters
+
+Use a native `operation` node with `group` set to the project operation
+ID. The node reads engineering field labels, units and constraints
+from the shared runtime endpoint. Enter ends field editing. Check and
+Submit are explicit actions, refresh starts a new draft, and Start
+references the PLC-accepted version. Keep Stop accessible during Check,
+Submit and Start, and keep its confirmation visible. The UUID lookup
+updates as the receipt advances and labels its last verified value during
+a connection loss. Use the operation
+ID when comparing a panel receipt with the CLI.
+[Schema and behavior](../../../../docs/hmi-design.md#operation-node)

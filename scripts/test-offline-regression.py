@@ -49,6 +49,9 @@ with open(os.environ['IA2_FIXTURE_RUNNING'], 'w') as running:
         child.wait()
 if args[:3] == ['test', '--locked', '--workspace']:
     print('test manual_fixture ... ignored, manual only')
+if 'test:operator-panel' in args and os.getenv('IA2_FIXTURE_BROWSER_FAIL'):
+    print('fixture WebKit launch failed', file=sys.stderr, flush=True)
+    sys.exit(19)
 """
 
 DENY_KILL = """\
@@ -140,6 +143,39 @@ class RegressionRunnerTest(unittest.TestCase):
             "cargo build --locked -p server", "cargo test --locked -p ia2-cli --test sim_e2e",
         ])
         self.assertTrue(all(step["state"] == "NOT_RUN" for step in report["steps"][3:]))
+
+    def test_release_builds_browser_binaries_and_runs_browser_checks(self):
+        run = self.run_suite("release")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        directory, report = self.summary()
+        self.assertEqual(report["env"]["IA2_BROWSER_EVIDENCE_DIR"], str(directory / "browser"))
+        calls = self.calls.read_text().splitlines()
+        self.assertEqual(calls[-6:], [
+            "pnpm --filter @cs/web test",
+            "cargo build --locked -p ia2-runtime",
+            "cargo build --locked -p lsp-launcher",
+            "pnpm --filter @cs/web test:operator-panel",
+            "pnpm --filter @cs/web test:workbench",
+            "pnpm --filter @cs/web test:hmi-hosts",
+        ])
+        for step in report["steps"]:
+            if step["name"] in ("operator-panel", "workbench", "hmi-hosts"):
+                self.assertEqual((step["state"], step["exit_code"]), ("PASS", 0))
+
+    def test_browser_startup_failure_stops_gate_and_preserves_exit_code(self):
+        self.env["IA2_FIXTURE_BROWSER_FAIL"] = "1"
+        run = self.run_suite("browser")
+        self.assertEqual(run.returncode, 19, run.stderr)
+        directory, report = self.summary()
+        steps = {step["name"]: step for step in report["steps"]}
+        self.assertEqual(self.calls.read_text().splitlines()[-2:], [
+            "cargo build --locked -p lsp-launcher", "pnpm --filter @cs/web test:operator-panel",
+        ])
+        operator = steps["operator-panel"]
+        self.assertEqual((operator["state"], operator["exit_code"]), ("FAIL", 19))
+        self.assertIn("fixture WebKit launch failed", (directory / operator["log"]).read_text())
+        self.assertEqual(steps["workbench"]["state"], "NOT_RUN")
+        self.assertEqual(steps["hmi-hosts"]["state"], "NOT_RUN")
 
     def test_failed_command_preserves_both_streams_and_original_code(self):
         self.env["IA2_FIXTURE_FAIL"] = "1"

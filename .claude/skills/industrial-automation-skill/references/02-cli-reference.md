@@ -303,6 +303,31 @@ drift) keeps `ok:true` for installation only; the IDE marks operation
 unconfirmed. Drift also has a structured `warning`.
 Attach/detach streaming: `cs api POST /api/edges/<n>/attach` / `detach`.
 
+### Shared operator operations
+
+On an opted-in project, discover the running target with
+`cs --server "$SRV" --project "$PROJECT" ls runtime/operations`. Read
+receipts using `cs --server "$SRV" --project "$PROJECT" get
+runtime/operations/<group>/receipts/<operation-id>`. Send action bodies
+using the existing escape hatch.
+
+```sh
+cs --server "$SRV" --project "$PROJECT" --json api POST   /api/runtime/operations/cycle --from "$IA2_OPERATION_REQUEST"
+```
+
+The request file holds the exact `target` from discovery and a
+`command` object. Acquire a UUID lease, renew it while controlling,
+and use decimal strings in engineering units for Check. Commit references
+the returned `check_id` and its own operation UUID. Read back
+`accepted` and its correlated PLC evidence before starting that
+version with a fresh UUID. A retry uses the original UUID. On connection
+loss, query its receipt first and acquire a fresh lease once conditions
+permit. Stop references the target and a UUID, and works without taking
+control. Interpret its confirmation separately from the run receipt.
+Commands on the IDE use the usual `cs agent run` wrapper. The direct
+edge operation API has its own lease and origin attribution.
+[Shared HTTP contract](../../../../docs/api.md#shared-operator-operations)
+
 ### HMI authoring actions
 
 ```

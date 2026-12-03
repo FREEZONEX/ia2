@@ -3,6 +3,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -309,6 +310,18 @@ type AppState = {
 
 const Ctx = createContext<AppState | null>(null)
 
+// An edit and a completed GET can share a React batch. Event handlers need
+// the last accepted buffer/base immediately, before React publishes the render.
+function useEditorValue<T>(initial: T) {
+  const [value, renderValue] = useState(initial)
+  const current = useRef(initial)
+  const setValue = useCallback((next: T) => {
+    current.current = next
+    renderValue(() => next)
+  }, [])
+  return [value, setValue, current] as const
+}
+
 export function RuntimeProvider({ children }: { children: ReactNode }) {
   const [project, setProject] = useState<ProjectTree | null>(null)
   const [projectLoading, setProjectLoading] = useState(true)
@@ -320,8 +333,8 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const listRequest = useRef(0)
 
   const [view, setView] = useState<View | null>(null)
-  const [currentPou, setCurrentPou] = useState<Pou | null>(null)
-  const [source, setSource] = useState("")
+  const [currentPou, setCurrentPou, currentPouRef] = useEditorValue<Pou | null>(null)
+  const [source, setSource, sourceRef] = useEditorValue("")
   const { confirmDiscard, discardDialog } = useDiscardChanges(!!currentPou && source !== currentPou.source)
   const { askExternalChange, externalChangeDialog } = useExternalChangePrompt()
   // What another writer left on disk while this buffer was dirty. Kept raw
@@ -336,6 +349,29 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const externalChangeRef = useRef<Pou | null>(null)
   externalChangeRef.current = externalChange
   const pouSelectionRef = useRef(0)
+  // Keep the read covered from the initial GET (or create) through the
+  // commit that installs the editor's live subscription. Coalesce any
+  // intervening mutations of this particular file into one catch-up read.
+  const openingPou = useRef<{ path: string; changed: boolean; unsubscribe: () => void } | null>(null)
+  const finishOpeningPou = useCallback(() => {
+    const opening = openingPou.current
+    opening?.unsubscribe()
+    openingPou.current = null
+  }, [])
+  const beginOpeningPou = useCallback((path: string) => {
+    finishOpeningPou()
+    const opening = {
+      path,
+      changed: false,
+      unsubscribe: invalidationBus.subscribe(Topic.pou(path), () => { opening.changed = true }),
+    }
+    openingPou.current = opening
+    return ++pouSelectionRef.current
+  }, [finishOpeningPou])
+  useEffect(() => () => {
+    ++pouSelectionRef.current
+    finishOpeningPou()
+  }, [finishOpeningPou])
   const [diagnostics, setDiagnostics] = useState<CheckDiagnostic[]>([])
   const [projectEpoch, setProjectEpoch] = useState(0)
   const [currentDevice, setCurrentDevice] = useState<Device | null>(null)
@@ -358,28 +394,15 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
 
   const esRef = useRef<EventSource | null>(null)
 
-  // Refs mirroring state that the SSE Mutation handler needs to read
-  // *at event time* without retearing the EventSource on every
-  // keystroke. Plain `currentPou`/`source` as effect deps would
-  // rebuild the connection ~50× per minute while the user types.
-  const currentPouRef = useRef<Pou | null>(null)
-  const sourceRef = useRef("")
   const selectPouRef = useRef<((path: string) => Promise<void>) | null>(null)
   const displayedProjectRef = useRef<string | null>(null)
   useEffect(() => {
     displayedProjectRef.current = project?.name ?? null
   }, [project?.name])
-  useEffect(() => {
-    currentPouRef.current = currentPou
-  }, [currentPou])
-  useEffect(() => {
-    sourceRef.current = source
-  }, [source])
 
   const clearEditorState = useCallback(() => {
     ++pouSelectionRef.current
-    currentPouRef.current = null
-    sourceRef.current = ""
+    finishOpeningPou()
     setCurrentPou(null)
     setCurrentDevice(null)
     setCurrentEdge(null)
@@ -389,7 +412,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     setDiagnostics([])
     setIomap({ mappings: [] })
     setTasks({ tasks: [], programs: [] })
-  }, [])
+  }, [finishOpeningPou])
 
   const clearProjectState = useCallback(() => {
     clearEditorState()
@@ -536,7 +559,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
 
   // Auto-select the first POU when a project loads and nothing is open yet.
   useEffect(() => {
-    if (!project || view !== null) return
+    if (!project || view !== null || openingPou.current) return
     if (project.pous.length === 0) return
     void selectPou(project.pous[0].path)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -799,56 +822,52 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     }
   }, [refreshProjects])
 
-  // Per-POU live-reload. Subscribes to `pou:<currentPou.path>` only
-  // for as long as the editor is on that POU; tears down when the
-  // user switches POUs. Solves the race where an auto-jump's
-  // in-flight fetchPou is still resolving when the agent's
-  // `pou_updated` mutation arrives — the subscription is established
-  // *after* setCurrentPou completes, so the refetch always sees the
-  // newest source on disk. If the local buffer has unsaved edits
-  // we deliberately skip the silent refetch (the SSE handler will
-  // surface a Reload toast instead).
-  //
-  // A dirty buffer is never replaced, but the change is always fetched and
-  // recorded: skipping the fetch used to leave nothing behind (the Reload
-  // toast it deferred to was removed), so the next Save or Run wrote the
-  // stale buffer over the other writer's version without a word.
-  useEffect(() => {
+  // Each subscription owns its reads, also when two projects have the
+  // same POU path. Only the newest request can update the base or conflict.
+  useLayoutEffect(() => {
     const path = currentPou?.path
     setExternalDisk(null)
     if (!path) return
-    return invalidationBus.subscribe(Topic.pou(path), () => {
-      if (currentPouRef.current?.path !== path) return
-      void fetchPou(path)
-        .then((fresh) => {
-          // Re-read through refs at resolve time: `currentPou` and
-          // `source` captured at subscribe time would mis-classify edits
-          // made while the fetch was in flight.
-          const cur = currentPouRef.current
-          if (cur?.path !== path) return  // user moved away
-          if (fresh.source === cur.source) {
-            setExternalDisk(null)
-            return
-          }
-          if (sourceRef.current === fresh.source) {
-            // Disk already holds exactly this buffer (typically our own
-            // save, echoed before its PUT returned): adopt it as the base.
-            setCurrentPou(fresh)
-            setExternalDisk(null)
-            return
-          }
-          if (sourceRef.current !== cur.source) {
-            setExternalDisk(fresh)
-            return
-          }
+    const projectSelector = currentProject()
+    const isOpen = () => currentPouRef.current?.path === path && currentProject() === projectSelector
+    let revision = 0
+    const reload = async () => {
+      if (!isOpen()) return
+      const request = ++revision
+      try {
+        const fresh = await fetchPou(path)
+        const cur = currentPouRef.current
+        if (request !== revision || !cur || !isOpen()) return
+        if (fresh.source === cur.source) {
+          if (sourceRef.current === cur.source) setCurrentPou(fresh)
+          setExternalDisk(null)
+        } else if (sourceRef.current === fresh.source) {
+          // Our save can echo before the PUT reply.
+          setCurrentPou(fresh)
+          setExternalDisk(null)
+        } else if (sourceRef.current !== cur.source) {
+          setExternalDisk(fresh)
+        } else {
           setCurrentPou(fresh)
           setSource(fresh.source)
           setExternalDisk(null)
           pouSpawnStore.bump()
-        })
-        .catch(() => {})
-    })
-  }, [currentPou?.path])
+        }
+      } catch (error) {
+        if (request === revision && isOpen()) setError(String(error))
+      }
+    }
+    const unsubscribe = invalidationBus.subscribe(Topic.pou(path), reload)
+    const opening = openingPou.current
+    if (opening?.path === path) {
+      finishOpeningPou()
+      if (opening.changed) void reload()
+    }
+    return () => {
+      ++revision
+      unsubscribe()
+    }
+  }, [currentPou?.path, project?.name, finishOpeningPou])
 
   // Clean buffer + recorded change = the user reverted (or typed their way
   // back to the base). There is nothing left to protect, and leaving the
@@ -958,9 +977,16 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   // ---------------- POU / Device actions ----------------
 
   const selectPou = useCallback(async (path: string) => {
-    if (currentPouRef.current?.path === path) { setView("app"); return }
+    if (currentPouRef.current?.path === path) {
+      if (openingPou.current && openingPou.current.path !== path) {
+        ++pouSelectionRef.current
+        finishOpeningPou()
+      }
+      setView("app")
+      return
+    }
     if (!await confirmDiscard()) return
-    const selection = ++pouSelectionRef.current
+    const selection = beginOpeningPou(path)
     setError(null)
     try {
       const pou = await fetchPou(path)
@@ -969,9 +995,12 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       setSource(pou.source)
       setView("app")
     } catch (e) {
-      if (selection === pouSelectionRef.current) setError(String(e))
+      if (selection === pouSelectionRef.current) {
+        finishOpeningPou()
+        setError(String(e))
+      }
     }
-  }, [confirmDiscard])
+  }, [confirmDiscard, beginOpeningPou, finishOpeningPou])
 
   // Mirror selectPou into the ref so the SSE Mutation handler (which
   // lives outside React's render scope) can call the latest version.
@@ -1128,21 +1157,25 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       language: PouLanguage = "st",
     ): Promise<boolean> => {
       if (!await confirmDiscard()) return false
-      ++pouSelectionRef.current
+      const selection = beginOpeningPou(path)
       setError(null)
       try {
         const pou = await apiCreatePou(path, type_, language)
         await refreshProject()
+        if (selection !== pouSelectionRef.current) return true
         setCurrentPou(pou)
         setSource(pou.source)
         setView("app")
         return true
       } catch (e) {
-        setError(String(e))
+        if (selection === pouSelectionRef.current) {
+          finishOpeningPou()
+          setError(String(e))
+        }
         return false
       }
     },
-    [refreshProject, confirmDiscard],
+    [refreshProject, confirmDiscard, beginOpeningPou, finishOpeningPou],
   )
 
   const deletePou = useCallback(

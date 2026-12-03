@@ -22,6 +22,8 @@ STEPS = {
     "format": ("cargo", "fmt", "--all", "--", "--check"),
     "clippy": ("cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"),
     "debug-server": ("cargo", "build", "--locked", "-p", "server"),
+    "debug-runtime": ("cargo", "build", "--locked", "-p", "ia2-runtime"),
+    "debug-lsp-launcher": ("cargo", "build", "--locked", "-p", "lsp-launcher"),
     "workspace-tests": ("cargo", "test", "--locked", "--workspace"),
     "cli-sim": ("cargo", "test", "--locked", "-p", "ia2-cli", "--test", "sim_e2e"),
     "web-types": ("cargo", "test", "--locked", "-p", "server"),
@@ -30,13 +32,20 @@ STEPS = {
     "web-typecheck": ("pnpm", "--filter", "@cs/web", "exec", "tsc", "--noEmit"),
     "web-build": ("pnpm", "--filter", "@cs/web", "build"),
     "web-tests": ("pnpm", "--filter", "@cs/web", "test"),
+    "operator-panel": ("pnpm", "--filter", "@cs/web", "test:operator-panel"),
+    "workbench": ("pnpm", "--filter", "@cs/web", "test:workbench"),
+    "hmi-hosts": ("pnpm", "--filter", "@cs/web", "test:hmi-hosts"),
     "diff": ("git", "diff", "--check"),
 }
+FULL_STEPS = (
+    "adaptation", "runner-tests", "format", "clippy", "debug-server", "workspace-tests",
+    "release", "web-typecheck", "web-build", "web-tests",
+)
+BROWSER_STEPS = ("debug-lsp-launcher", "operator-panel", "workbench", "hmi-hosts")
 SUITES = {
-    "full": (
-        "adaptation", "runner-tests", "format", "clippy", "debug-server", "workspace-tests",
-        "release", "web-typecheck", "web-build", "web-tests", "diff",
-    ),
+    "full": (*FULL_STEPS, "diff"),
+    "release": (*FULL_STEPS, "debug-runtime", *BROWSER_STEPS, "diff"),
+    "browser": ("debug-server", "debug-runtime", "web-build", *BROWSER_STEPS, "diff"),
     "fmt": ("format",),
     "clippy": ("clippy",),
     "rust": ("debug-server", "workspace-tests", "diff"),
@@ -51,6 +60,7 @@ SKIPPED = re.compile(
 RELEVANT_ENV = (
     "CARGO_BUILD_JOBS", "CARGO_BUILD_TARGET", "CARGO_TARGET_DIR", "CARGO_NET_OFFLINE",
     "RUSTFLAGS", "RUST_TEST_THREADS", "TS_RS_EXPORT_DIR", "IA2_TEST_SERVER_LOG_DIR", "TMPDIR",
+    "PLAYWRIGHT_BROWSERS_PATH", "IA2_BROWSER_EVIDENCE_DIR",
 )
 CLEANUP_GRACE = 0.5
 
@@ -226,6 +236,7 @@ def main():
     env["CARGO_NET_OFFLINE"] = "true"
     env["TS_RS_EXPORT_DIR"] = str(ROOT / "apps/web/src/types/generated")
     env["IA2_TEST_SERVER_LOG_DIR"] = str(directory / "test-servers")
+    env["IA2_BROWSER_EVIDENCE_DIR"] = str(directory / "browser")
     env["TMPDIR"] = str(directory / "tmp")
     env["NO_COLOR"] = "1"
 

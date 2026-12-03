@@ -689,3 +689,14 @@ descriptor-owned idle latency request. It does not update boot configuration,
 provide PREEMPT_RT, or eliminate explicit non-preemptible sections. Keep the
 prior/selected mode in deployment evidence and repeat disabled acceptance.
 See Linux [scheduler preemption](https://www.kernel.org/doc/html/latest/scheduler/sched-preemption.html).
+
+### Shared operator operations
+
+A project with `[operation]` needs a candidate runtime and panel bundle
+that both support the shared API version announced by
+`GET /api/runtime/operations`. Validate the PLC handshake, readback,
+governance, timing and rollback with the paired artifacts before
+moving an existing operator workflow to the native panel. The
+device-free example exercises the API. A deployed machine's mechanical stop requires
+separate qualified feedback.
+[API contract](api.md#shared-operator-operations)

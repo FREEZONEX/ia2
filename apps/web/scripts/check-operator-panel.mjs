@@ -45,6 +45,7 @@ try {
   }
   assert.ok(origin, 'runtime did not publish its loopback address')
   browser = await webkit.launch()
+  console.log(`WebKit ${browser.version()} (${webkit.executablePath()}) · ${runtime} · ${dist}`)
   const page = await browser.newPage({ viewport: { width: 800, height: 480 }, hasTouch: true })
   const writes = []
   page.on('request', request => {

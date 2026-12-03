@@ -48,6 +48,7 @@ impl ProjectStore {
             .retain
             .validate()
             .map_err(|e| StoreError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+        validate_operation(manifest.operation.as_ref())?;
         let store = Self { root, manifest };
         store.migrate_applications_to_pous()?;
         Ok(store)
@@ -87,6 +88,7 @@ impl ProjectStore {
             version: "0.1".into(),
             governance: crate::types::WriteGovernance::default(),
             retain: crate::RetainPolicy::default(),
+            operation: None,
         };
         write_atomic(&manifest_path, toml::to_string_pretty(&manifest)?)?;
         write_atomic(
@@ -157,6 +159,28 @@ impl ProjectStore {
         Ok(manifest.retain)
     }
 
+    /// Read the operation and write policy from the same on-disk manifest.
+    pub fn read_operation_policy(
+        &self,
+    ) -> Result<
+        (
+            Option<crate::operation::OperationDefinition>,
+            crate::WriteGovernance,
+        ),
+        StoreError,
+    > {
+        let _guard = library_transaction::read_guard(&self.root)?;
+        let text = fs::read_to_string(self.root.join("project.toml"))?;
+        let manifest: ProjectManifest = toml::from_str(&text)?;
+        manifest.governance.validate().map_err(invalid_governance)?;
+        validate_operation(manifest.operation.as_ref())?;
+        manifest
+            .retain
+            .validate()
+            .map_err(|e| StoreError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+        Ok((manifest.operation, manifest.governance))
+    }
+
     /// The project's write-governance policy (`[governance]` in
     /// project.toml). Defaults to fully open when absent.
     ///
@@ -173,15 +197,8 @@ impl ProjectStore {
     /// loud error, never a silently-open policy. Same per-call
     /// freshness contract as `read_tasks` / `read_alarms`.
     pub fn read_governance(&self) -> Result<crate::types::WriteGovernance, StoreError> {
-        let _guard = library_transaction::read_guard(&self.root)?;
-        let text = fs::read_to_string(self.root.join("project.toml"))?;
-        let manifest: ProjectManifest = toml::from_str(&text)?;
-        manifest.governance.validate().map_err(invalid_governance)?;
-        manifest
-            .retain
-            .validate()
-            .map_err(|e| StoreError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
-        Ok(manifest.governance)
+        self.read_operation_policy()
+            .map(|(_, governance)| governance)
     }
 
     /// Project tree without parsed declarations — the server fills those
@@ -1187,6 +1204,19 @@ pub const LIBRARY_SLUG_PREFIX: &str = "lib";
 /// subtree.
 pub fn is_library_slug(slug: &str) -> bool {
     slug == LIBRARY_SLUG_PREFIX || slug.starts_with("lib/")
+}
+
+fn validate_operation(
+    definition: Option<&crate::operation::OperationDefinition>,
+) -> Result<(), StoreError> {
+    definition
+        .map_or(Ok(()), crate::operation::OperationDefinition::validate)
+        .map_err(|e| {
+            StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("[operation] is invalid: {e}"),
+            ))
+        })
 }
 
 /// Wrap a `WriteGovernance::validate` failure as a load error. The

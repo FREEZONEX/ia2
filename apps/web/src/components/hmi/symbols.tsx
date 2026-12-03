@@ -62,6 +62,8 @@ type Props = {
   /** Inline feedback badge for horizontal row symbols (`indicator`, `switch`)
    *  so quality markers sit in-flow without covering icons, alarms, or labels. */
   feedbackBadge?: ReactNode
+  /** Mapped-input warning for a row whose state badge uses a different bind. */
+  sourceBadge?: ReactNode
   /** Resolved color from the node's `color` bind (map output), when set.
    *  Wins over `props.color`; both fall back to the symbol default. */
   liveColor?: string | null
@@ -77,7 +79,7 @@ type SymProps = {
   liveColor?: string | null
 }
 
-type FeedbackSymProps = SymProps & { feedback: StateFeedback; feedbackBadge?: ReactNode }
+type FeedbackSymProps = SymProps & { feedback: StateFeedback; feedbackBadge?: ReactNode; sourceBadge?: ReactNode }
 
 const STROKE = 1.5
 const FAULT_STROKE = 2
@@ -116,7 +118,7 @@ function accent(
   return cssColor(liveColor ?? str(props, "color") ?? dflt)
 }
 
-export function HmiSymbol({ symbol, w, h, live, props, feedback = "unknown", feedbackBadge, liveColor, history }: Props) {
+export function HmiSymbol({ symbol, w, h, live, props, feedback = "unknown", feedbackBadge, sourceBadge, liveColor, history }: Props) {
   switch (symbol) {
     case "tank":
       return <Tank w={w} h={h} live={live} props={props} liveColor={liveColor} />
@@ -135,7 +137,7 @@ export function HmiSymbol({ symbol, w, h, live, props, feedback = "unknown", fee
     case "gauge":
       return <Gauge w={w} h={h} live={live} props={props} />
     case "indicator":
-      return <Indicator w={w} h={h} live={live} props={props} feedback={feedback} feedbackBadge={feedbackBadge} />
+      return <Indicator w={w} h={h} live={live} props={props} feedback={feedback} feedbackBadge={feedbackBadge} sourceBadge={sourceBadge} />
     case "setpoint":
       return <SetpointChip w={w} h={h} live={live} props={props} />
     case "analog":
@@ -151,7 +153,7 @@ export function HmiSymbol({ symbol, w, h, live, props, feedback = "unknown", fee
     case "conveyor":
       return <Conveyor w={w} h={h} live={live} props={props} feedback={feedback} />
     case "switch":
-      return <Switch w={w} h={h} live={live} props={props} feedback={feedback} feedbackBadge={feedbackBadge} />
+      return <Switch w={w} h={h} live={live} props={props} feedback={feedback} feedbackBadge={feedbackBadge} sourceBadge={sourceBadge} />
     default:
       // Unknown symbol: visible placeholder, never a silent hole —
       // validate warns about it too.
@@ -777,7 +779,7 @@ function Sparkline({
 
 /** Status lamp + label. Off = hollow ring, on = ink dot, alarm = the
  *  alarm badge in place of the lamp (shape and colour both change). */
-function Indicator({ live, props, feedback, feedbackBadge }: FeedbackSymProps) {
+function Indicator({ live, props, feedback, feedbackBadge, sourceBadge }: FeedbackSymProps) {
   const isOn = feedback === "on"
   const alarm = alarmActive(live["alarm"])
   return (
@@ -805,6 +807,7 @@ function Indicator({ live, props, feedback, feedbackBadge }: FeedbackSymProps) {
         {label(props) ?? "—"}
       </span>
       {feedbackBadge}
+      {sourceBadge}
     </div>
   )
 }
@@ -813,7 +816,7 @@ function Indicator({ live, props, feedback, feedbackBadge }: FeedbackSymProps) {
  *  momentary button (RFC #33-C1): track and thumb, the state word in
  *  mono. On = ink track. Pair with an `action.tap` toggle; bind `on` to
  *  the state it shows. */
-function Switch({ props, feedback, feedbackBadge }: FeedbackSymProps) {
+function Switch({ props, feedback, feedbackBadge, sourceBadge }: FeedbackSymProps) {
   const isOn = feedback === "on"
   const known = !unavailable(feedback)
   const onText = str(props, "on_text") ?? "ON"
@@ -846,6 +849,7 @@ function Switch({ props, feedback, feedbackBadge }: FeedbackSymProps) {
       {lbl && (
         <span className="ml-auto min-w-0 truncate font-sans text-[12px] text-hmi-text-muted">{lbl}</span>
       )}
+      {sourceBadge}
     </div>
   )
 }

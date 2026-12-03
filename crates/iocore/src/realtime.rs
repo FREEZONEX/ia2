@@ -199,19 +199,15 @@ pub fn set_current_thread_round_robin(priority: i32) -> io::Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
-        let mut params = libc::sched_param {
+        let params = KernelSchedParam {
             sched_priority: priority,
         };
-        // SAFETY: pid 0 is the calling thread, and params is initialized storage.
-        if unsafe { libc::sched_setscheduler(0, libc::SCHED_RR, &params) } != 0 {
+        // SAFETY: pid 0 selects the calling thread. The kernel ABI takes
+        // this single integer, and the call only reads it.
+        if unsafe { libc::syscall(libc::SYS_sched_setscheduler, 0, libc::SCHED_RR, &params) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: getscheduler has no pointer; getparam writes initialized storage.
-        let policy = unsafe { libc::sched_getscheduler(0) };
-        if policy < 0 || unsafe { libc::sched_getparam(0, &mut params) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if policy != libc::SCHED_RR || params.sched_priority != priority {
+        if linux_thread_policy()? != (libc::SCHED_RR, priority) {
             return Err(io::Error::other("round-robin scheduling readback mismatch"));
         }
         Ok(())
@@ -221,6 +217,26 @@ pub fn set_current_thread_round_robin(priority: i32) -> io::Result<()> {
         io::ErrorKind::Unsupported,
         "round-robin scheduling requires Linux",
     ))
+}
+
+// Use the Linux ABI directly. Some musl builds stub the libc sched_* calls,
+// and their POSIX sched_param layout includes extra sporadic-server fields.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct KernelSchedParam {
+    sched_priority: libc::c_int,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_thread_policy() -> io::Result<(i32, i32)> {
+    let mut params = KernelSchedParam { sched_priority: 0 };
+    // SAFETY: pid 0 queries the calling thread. getscheduler has no pointer
+    // and getparam writes one C integer into the kernel layout above.
+    let policy = unsafe { libc::syscall(libc::SYS_sched_getscheduler, 0) };
+    if policy < 0 || unsafe { libc::syscall(libc::SYS_sched_getparam, 0, &mut params) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((policy as i32, params.sched_priority))
 }
 
 #[cfg(test)]
@@ -314,11 +330,7 @@ mod tests {
     #[test]
     fn policy_is_thread_local_and_permission_failure_is_explicit() {
         fn policy() -> (i32, i32) {
-            let mut p = libc::sched_param { sched_priority: 0 };
-            // SAFETY: current-thread query with initialized writable storage.
-            let kind = unsafe { libc::sched_getscheduler(0) };
-            assert_eq!(unsafe { libc::sched_getparam(0, &mut p) }, 0);
-            (kind, p.sched_priority)
+            linux_thread_policy().unwrap()
         }
         let parent = policy();
         std::thread::spawn(move || {
@@ -353,16 +365,9 @@ mod tests {
         {
             use std::time::Duration;
             std::thread::spawn(|| {
-                fn policy() -> (i32, i32) {
-                    let mut p = libc::sched_param { sched_priority: 0 };
-                    // SAFETY: current-thread query with initialized writable storage.
-                    let kind = unsafe { libc::sched_getscheduler(0) };
-                    assert_eq!(unsafe { libc::sched_getparam(0, &mut p) }, 0);
-                    (kind, p.sched_priority)
-                }
-                let before = policy();
+                let before = linux_thread_policy().unwrap();
                 set_current_thread_min_timerslack().unwrap();
-                let after = policy();
+                let after = linux_thread_policy().unwrap();
                 assert_eq!(before, after, "timerslack must not alter scheduler policy");
                 // SAFETY: PR_GET_TIMERSLACK takes no pointers and returns the thread's slack in ns.
                 let slack = unsafe { libc::prctl(libc::PR_GET_TIMERSLACK, 0, 0, 0, 0) };

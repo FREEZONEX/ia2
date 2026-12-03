@@ -83,6 +83,19 @@ describe("operator-write snapshot freshness", () => {
     liveFeedStore.setSnapshot(tick(scan))
     expect(liveFeedStore.getFreshSnapshot()).toBeNull()
   })
+
+  it("starts a new freshness period after invalid data without changing run identity", () => {
+    liveFeedStore.setSnapshot(tick(1))
+    const run = liveFeedStore.getGeneration()
+    const freshness = liveFeedStore.getFreshnessGeneration()
+    liveFeedStore.setSnapshot(tick(NaN, 2))
+    expect(liveFeedStore.getFreshSnapshot()).toBeNull()
+    liveFeedStore.setSnapshot(tick(3))
+    liveFeedStore.setSnapshot(tick(4))
+    expect(liveFeedStore.getFreshSnapshot()).not.toBeNull()
+    expect(liveFeedStore.getGeneration()).toBe(run)
+    expect(liveFeedStore.getFreshnessGeneration()).not.toBe(freshness)
+  })
 })
 
 describe("scan-cadence budget", () => {

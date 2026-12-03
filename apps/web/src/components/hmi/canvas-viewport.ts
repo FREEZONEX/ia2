@@ -1,3 +1,5 @@
+export type CanvasMode = "operate" | "arrange"
+
 /** Fit the entire authored screen inside the measured viewport, including its
  * padding. A short workbench pane must not hide the screen's bottom controls. */
 export function fitCanvasScale(width: number, height: number, screenWidth: number, screenHeight: number): number {

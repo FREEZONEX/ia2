@@ -1,0 +1,34 @@
+description = "Idle cycle stays stopped while qualification and feedback change"
+
+[[steps]]
+expect = { var = "commit_ready", op = "is_true", within_ms = 1000 }
+
+[[steps]]
+set = { var = "test_permission", value = false }
+
+[[steps]]
+expect = { var = "start_ready", op = "is_false", within_ms = 1000 }
+
+[[steps]]
+expect = { var = "commit_ready", op = "is_false", within_ms = 1000 }
+
+[[steps]]
+set = { var = "test_feedback_online", value = false }
+
+[[steps]]
+expect = { var = "stop_feedback", op = "is_false", within_ms = 1000 }
+
+[[steps]]
+set = { var = "pilot", value = true }
+
+[[steps]]
+expect = { var = "pilot", op = "is_true", within_ms = 1000 }
+
+[[steps]]
+expect = { var = "accepted_version", op = "eq", value = 0, within_ms = 1000 }
+
+[[steps]]
+expect = { var = "issued_start_count", op = "eq", value = 0, within_ms = 1000 }
+
+[[steps]]
+expect_never = { var = "active_axis_a", op = "is_true", during_ms = 100 }

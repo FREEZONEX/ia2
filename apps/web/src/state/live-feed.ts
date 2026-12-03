@@ -48,6 +48,8 @@ class LiveFeedStore {
   private scanGaps: number[] = []
   private reportedScanPeriodMs: number | null = null
   private generation = 0
+  // One connection/run can contain several uninterrupted periods of fresh data.
+  private freshnessGeneration = 0
   private snapshotListeners = new Set<Listener>()
   private connectedListeners = new Set<Listener>()
   private freshnessListeners = new Set<Listener>()
@@ -58,6 +60,7 @@ class LiveFeedStore {
   getSnapshot = (): VarSnapshot | null => this.snapshot
   getConnected = (): boolean => this.connected
   getGeneration = (): number => this.generation
+  getFreshnessGeneration = (): number => this.freshnessGeneration
 
   /** The freshness window in force right now. A fixed window asks the
    *  wrong question: `scan_count` advances once per PLC scan, `interval_ms`
@@ -96,14 +99,18 @@ class LiveFeedStore {
   // response from a previous connection/run must not widen the current budget.
   setScanPeriodMs = (ms: number | null | undefined, generation = this.generation): void => {
     if (generation !== this.generation) return
+    const at = performance.now()
+    const wasFresh = this.freshForMs(at) > 0
     this.reportedScanPeriodMs =
       typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? ms : null
+    // A wider budget can make a retained scan fresh again.
+    if (!wasFresh && this.freshForMs(at) > 0) this.freshnessGeneration++
     this.notifyFreshness()
   }
 
-  private freshForMs(): number {
+  private freshForMs(at = performance.now()): number {
     if (!this.connected || this.progressedAt == null) return 0
-    const age = performance.now() - this.progressedAt
+    const age = at - this.progressedAt
     return age >= 0 ? Math.max(0, this.getActionBudgetMs() - age) : 0
   }
 
@@ -188,6 +195,9 @@ class LiveFeedStore {
       if (!valid || !this.connected) this.progressedAt = null
       else if (advanced) {
         const at = performance.now()
+        // Check the old deadline before this advance renews it or changes
+        // the observed cadence. A suspended tab can miss the expiry timer.
+        if (this.freshForMs(at) === 0) this.freshnessGeneration++
         // Only measurable against a previous advance in the SAME run; an
         // invalid frame drops one sample rather than the whole cadence.
         if (this.progressedAt != null) this.recordScanGap(at - this.progressedAt)

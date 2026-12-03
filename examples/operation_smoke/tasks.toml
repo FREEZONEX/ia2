@@ -1,0 +1,9 @@
+[[tasks]]
+name = "cycle_task"
+interval_ms = 10
+priority = 1
+
+[[programs]]
+instance = "cycle_inst"
+program = "main"
+task = "cycle_task"

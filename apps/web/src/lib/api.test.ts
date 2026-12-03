@@ -23,6 +23,20 @@ describe("project request headers", () => {
     expect(headers.get("X-IA2-Project")).toBe("a%20b")
     expect(headers.has("X-IA2-Project-Encoding")).toBe(false)
   })
+
+  it("keeps an operation request scoped to the displayed screen's project", async () => {
+    vi.stubGlobal("window", { location: { search: "?project=other" } })
+    const fetch = vi.fn().mockResolvedValue(new Response("{}"))
+    vi.stubGlobal("fetch", fetch)
+    await apiFetch("/api/runtime/operations/cycle", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+    }, "Cycle 工程")
+    const headers = fetch.mock.calls[0][1].headers as Headers
+    expect(headers.get("X-IA2-Project")).toBe(encodeURIComponent("Cycle 工程"))
+    expect(headers.get("X-IA2-Project-Encoding")).toBe("percent")
+    expect(headers.get("Content-Type")).toBe("application/json")
+    expect(headers.get("X-IA2-Origin")).toBe("gui")
+  })
 })
 
 describe("replacement writes use the draft's version", () => {

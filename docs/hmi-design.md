@@ -369,8 +369,12 @@ Field-input freshness is per variable, not just per SSE connection.
 `VarValue.input = { device, channel, stale }` identifies mapped input values;
 stale ones are unknown to HMI bindings and expression/interlock evaluation.
 Affected nodes show a device-quality warning while unrelated live variables
-remain usable. Monitor keeps the last value visibly marked stale; trends break
-across stale samples/buckets. This metadata does not propagate through arbitrary
+remain usable. The source label fits inside the affected node in the diagram.
+Horizontal readings and status symbols reserve space for it beside the
+reading or lamp, and Controls lays it out with the widget. The full source
+name is available in the tooltip if the label is truncated. Monitor keeps the
+last value visibly marked stale, and trends break across stale samples/buckets.
+This metadata does not propagate through arbitrary
 PLC calculations, and it does not disable explicit Stop writes merely because
 an unrelated device is down.
 
@@ -407,9 +411,12 @@ The canvas checks both direct actions and confirmed actions against the current
 live-feed store at dispatch time. A connected SSE socket alone is insufficient:
 a snapshot must have arrived after connection and its scan count and timestamp
 must have advanced within the freshness budget. Repeated frozen snapshots do not
-renew that budget. Disconnects, cleared snapshots, observed counter resets and
-repointing the stream at another runtime (Debug attach/detach) invalidate
-outstanding confirmations; reconnecting does not resend anything.
+renew that budget. A gap that exhausts the budget invalidates outstanding
+confirmations, including ones waiting for runtime status. After recovery the
+operator must request the action again. A card can stay open across any number
+of continuously fresh scans. Disconnects, cleared snapshots, observed counter
+resets and repointing the stream at another runtime (Debug attach/detach) also
+invalidate outstanding confirmations. Recovery never resends a write.
 
 The budget is 2 seconds or twice the runtime's scan cadence, whichever is
 larger, capped at 30 seconds. The cadence comes from `scan_period_ms` on
@@ -544,8 +551,9 @@ arrow keys. Trend plots stay within the bounds of their node.
 **Operate** enables configured actions and locks the layout. **Arrange** enables
 layout editing and suppresses operator writes. Selecting an element opens its properties
 beside the canvas, or below it when the available pane is narrower than 720 px.
-Changing mode or screen cancels
-pending action confirmations. Failed writes, layout saves and alarm acknowledgments
+Changing mode or screen cancels pending action confirmations, including a
+confirmed action still waiting for runtime status. Returning to the previous
+view requires a new action. Failed writes, layout saves and alarm acknowledgments
 remain visible. A runtime watchdog lock disables writes. While a confirmation is
 open, Tab and Shift+Tab stay in the dialog and Escape cancels the request.
 
@@ -567,3 +575,32 @@ within the IDE tab and last for that tab's page session.
 Alarm lists initially show active or unacknowledged alarms. **Show all** includes
 cleared and never-raised definitions; never-raised timestamps display a dash.
 See [the product design contract](../DESIGN.md) for common typography and themes.
+
+## Operation node
+
+Add a native `{"type":"operation","id":"cycle_control","group":"cycle"}`
+node and size it to show the draft, PLC accepted set, Start, Stop,
+and receipts. Arrange mode displays a selectable placeholder and
+the group property. Operate mode fetches fields, units and status
+from the runtime. IDE requests follow the canvas's project even if
+another client changes the server's default project.
+When inspecting an attached edge from the IDE, use that edge's standalone
+panel to operate it.
+
+The draft is scoped to the open screen. Enter ends field editing.
+Check displays the evaluated values and its PLC version. Changing a
+field invalidates the Check. Submit waits for the accepted readback in
+its own receipt. Start uses the separately verified version. The current
+controller, any active version and the latest Stop receipt are shown
+independently. The open panel keeps verified results for its tracked
+operations when they leave the recent window and checks their UUIDs
+when an outcome is missing. The receipt lookup follows the selected
+UUID as it advances. A connection loss clears the local lease and Check
+and marks the query's last verified receipt. A change of target clears
+the panel's receipt tracking. An explicit handoff transfers a fresh
+UUID to the next controller.
+
+Ordinary nodes continue using their existing single-variable actions.
+The `operation` node accepts a group ID and uses the host's shared
+client. [HTTP contract](api.md#shared-operator-operations) ·
+[Example](../examples/operation_smoke/README.md)
