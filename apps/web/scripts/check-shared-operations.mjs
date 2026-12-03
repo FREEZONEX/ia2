@@ -72,9 +72,15 @@ try {
     return JSON.parse(exit === 0 ? result.stdout : result.stderr.trim().split("\n").at(-1))
   }
   const view = () => cli(["get", resource])
-  const plc = () => {
-    const status = cli(["api", "GET", "/status"])
-    return Object.fromEntries(status.last_snapshot.vars.map(({ name, value }) => [name, value]))
+  const plc = (minScan = 0) => {
+    const snapshot = cli(["api", "GET", "/status"]).last_snapshot
+    if (!snapshot || snapshot.scan_count < minScan) return null
+    return Object.fromEntries(snapshot.vars.map(({ name, value }) => [name, value]))
+  }
+  // Operation receipts update each scan; /status publishes snapshots every 100 ms.
+  const plcFor = ({ observed_scan }) => {
+    assert.ok(Number.isSafeInteger(observed_scan))
+    return wait(() => plc(observed_scan), `no PLC snapshot at or after scan ${observed_scan}`)
   }
   const wire = (runtimeTarget, command, exit = 0) => cli(["api", "POST", group, "--from", "-"], { target: runtimeTarget, command }, exit)
   const receipt = (id) => cli(["get", `${resource}/receipts/${id}`])
@@ -171,8 +177,9 @@ try {
   assert.equal(done.origin, "hmi")
   assert.equal(done.plc_readback.run_version, accepted.parameter_version)
   assert.deepEqual(done.plc_readback.encoded, accepted.plc_readback.encoded)
-  assert.equal(plc().issued_start_count, "1")
-  assert.equal(plc().running_speed, "12500")
+  const completedPlc = await plcFor(done)
+  assert.equal(completedPlc.issued_start_count, "1")
+  assert.equal(completedPlc.running_speed, "12500")
   await capture("02-completed")
 
   await page.getByText("Control handoff", { exact: true }).click()
@@ -198,7 +205,7 @@ try {
   await page.getByLabel("Operation ID").fill(cliStart.operation_id)
   await click("Find receipt")
   await page.locator(`[aria-label="Queried receipt"] [data-operation-id="${cliStart.operation_id}"][data-operation-status="protection_stopped"]`).waitFor()
-  assert.equal(plc().issued_start_count, "2")
+  assert.equal((await plcFor(tripped)).issued_start_count, "2")
   await capture("03-cli-protection")
   wire(runtimeTarget, { action: "release", lease: contender })
   write("test_permission", 1)
@@ -266,7 +273,7 @@ try {
   assert.ok(inFlight?.operation_id)
   const recovered = await readUntil(inFlight.operation_id, "completed")
   await verifyUiReceipt(recovered.operation_id, "completed")
-  assert.equal(plc().issued_start_count, "3")
+  assert.equal((await plcFor(recovered)).issued_start_count, "3")
   assert.equal(await page.getByText(/^Result unknown for start/).count(), 0)
   await page.unroute(origin + group, drop)
   await capture("06-recovered-start-receipt")
@@ -283,7 +290,7 @@ try {
   const interrupted = await readUntil(toStop.command.operation_id, "operator_stopped")
   await verifyUiReceipt(interrupted.operation_id, "operator_stopped")
   await verifyUiReceipt(explicitStop.operation_id, "stop_confirmed")
-  assert.equal(plc().issued_start_count, "4")
+  assert.equal((await plcFor(interrupted)).issued_start_count, "4")
   await capture("07-explicit-stop-during-run")
 
   await page.reload()
@@ -296,7 +303,7 @@ try {
   const pilot = await pilotResponse
   note("legacy_pilot_response", { status: pilot.status(), body: await pilot.json() })
   assert.ok(pilot.ok())
-  await wait(() => plc().pilot === "TRUE", "legacy pilot write not read back")
+  await wait(() => plc()?.pilot === "TRUE", "legacy pilot write not read back")
   await page.getByRole("button", { name: "Controls", exact: true }).click()
   await page.setViewportSize({ width: 480, height: 700 })
   await page.getByRole("button", { name: "Stop", exact: true }).waitFor()
