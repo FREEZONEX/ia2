@@ -10,7 +10,7 @@ The same document reflows operations, readback and trends while preserving equip
 2. Open confirmation again. Approve it using a held Enter key. The action log gains one Commit. Focus moves to the result. Activate Start separately to use the accepted version.
 3. Request Stop in an idle session or while confirmation is open. The fixture returns `stop_unconfirmed`. Change the ramp, resize the pane and inspect the archived confirmed-stop receipt. The local warning and disabled actions stay in place. Refresh the page to begin a new fixture session.
 
-The regression suite runs the shipped scripts in an in-memory DOM using the repository's existing Web dependencies. From the repository root, after installing the locked dependencies, run `node --test docs/prototypes/hmi-flow/check-intents.mjs`.
+The browser checks open the local file in WebKit and exercise confirmation, resizing and unconfirmed Stop. After installing the locked Web dependencies, run `pnpm --dir apps/web exec playwright-core install webkit` once, then `node --test docs/prototypes/hmi-flow/check-intents.mjs` from the repository root.
 
 ## Design and acceptance
 

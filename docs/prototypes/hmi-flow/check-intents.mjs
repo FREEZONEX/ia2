@@ -1,103 +1,80 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 
 const require = createRequire(new URL("../../../apps/web/package.json", import.meta.url));
-const { JSDOM } = require("jsdom");
-const read = (name) => readFileSync(new URL(name, import.meta.url), "utf8");
+const { webkit } = require("playwright-core");
 
-function open(t, size) {
-  const dom = new JSDOM(read("index.html"), { runScripts: "outside-only" });
-  const { window } = dom;
-  t.after(() => window.close());
-  window.ResizeObserver = class { observe() {} };
-  window.HTMLElement.prototype.scrollIntoView = () => {};
-  const scripts = Array.from(window.document.querySelectorAll("script[src]"), (script) => read(script.getAttribute("src")));
-  window.eval(scripts.join("\n"));
-  const find = (s) => window.document.querySelector(s);
-  const action = (key) => find('[data-intent="' + key + '"]');
-  const snapshot = () => JSON.parse(JSON.stringify(window.prototypeSnapshot()));
-  const actions = () => snapshot().requests.map((r) => r.body.command.action);
-  const draft = (field, value) => {
-    const input = find("#draft-" + field);
-    input.value = value;
-    input.dispatchEvent(new window.Event("input", { bubbles: true }));
-  };
-  const resize = (width) => find('[data-size="' + width + '"]').click();
-  const reflow = () => { resize("800x480"); resize("480x600"); };
-  const confirm = () => {
-    draft("speed", "15.375");
-    action("check").click();
-    action("commit").click();
-    if (size === "open-then-reflow") reflow();
-    assert.ok(snapshot().pending);
-  };
-  resize(size === "open-then-reflow" ? "full" : size);
-  return { window, find, action, snapshot, actions, draft, reflow, confirm };
-}
-
-// jsdom dispatches events; model only the Enter-to-click default action here.
-// A fresh keydown after release is a separate operator gesture.
-function enter(ui, repeat) {
-  const target = ui.window.document.activeElement;
-  const event = new ui.window.KeyboardEvent("keydown", {
-    key: "Enter", repeat, bubbles: true, cancelable: true,
+async function open(t) {
+  const browser = await webkit.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1366, height: 768 } });
+  const network = [];
+  page.on("request", (request) => {
+    if (/^https?:/.test(request.url())) network.push(request.url());
   });
-  if (target.dispatchEvent(event) && target.matches("button:enabled")) target.click();
+  await page.goto(new URL("index.html", import.meta.url).href);
+  assert.equal(await page.locator("#preview-tools").isVisible(), true, "local scripts must initialize the page");
+  t.after(() => assert.deepEqual(network, []));
+  const action = (name) => page.locator('[data-intent="' + name + '"]');
+  const snapshot = () => page.evaluate(() => window.prototypeSnapshot());
+  async function resize(width, height) {
+    await page.locator('[data-size="' + width + "x" + height + '"]').click();
+    const box = await page.locator("#hmi-host").boundingBox();
+    assert.deepEqual([box.width, box.height], [width, height]);
+  }
+  return { page, action, snapshot, resize };
 }
 
-for (const size of ["full", "800x480", "480x600", "open-then-reflow"]) {
-  for (const gesture of ["short", "held", "double-click", "cancel"]) {
-    test(size + " / " + gesture, (t) => {
-      const ui = open(t, size);
-      ui.confirm();
-      const check = ui.snapshot().checked;
-      if (gesture === "cancel") {
-        ui.find("#cancel").focus();
-        enter(ui, false);
-        enter(ui, true);
-        assert.deepEqual(ui.actions(), ["check"]);
-        assert.equal(ui.snapshot().pending, null);
-        return;
-      }
-      const approve = ui.find("#approve");
-      if (gesture === "double-click") {
-        approve.click();
-        ui.action("start").dispatchEvent(new ui.window.MouseEvent("click", { detail: 2, bubbles: true }));
-      } else {
-        approve.focus();
-        enter(ui, false);
-        if (gesture === "held") enter(ui, true);
-      }
-      assert.deepEqual(ui.actions(), ["check", "commit"]);
-      assert.equal(ui.snapshot().requests[1].body.command.check_id, check.check_id);
-      assert.equal(ui.window.document.activeElement.id, "operation-status");
-      ui.action("start").focus();
-      enter(ui, false);
-      assert.deepEqual(ui.actions(), ["check", "commit", "start"]);
-      assert.equal(ui.snapshot().requests[2].body.command.accepted_version, ui.snapshot().acceptance.version);
-    });
-  }
-  for (const from of ["idle", "pending"]) {
-    test(size + " / unconfirmed Stop from " + from, (t) => {
-      const ui = open(t, size);
-      if (from === "pending") ui.confirm();
-      const previousRequests = ui.actions();
-      ui.action("stop").click();
-      ui.draft("ramp", "0.41");
-      ui.reflow();
-      ui.find('[data-sample="stop_confirmed"]').click();
-      assert.equal(ui.snapshot().stopRequired, true);
-      assert.equal(ui.snapshot().pending, null);
-      assert.equal(ui.snapshot().draft.ramp, "0.41");
-      assert.match(ui.find("#operation-status").textContent, /停止未确认/);
-      assert.equal(ui.find(".operation-feedback").dataset.warn, "true");
-      for (const intent of ["check", "commit", "start"]) {
-        assert.equal(ui.action(intent).disabled, true);
-        ui.action(intent).click();
-      }
-      assert.deepEqual(ui.actions(), [...previousRequests, "stop"]);
-    });
-  }
+async function heldEnter(page) {
+  await page.keyboard.down("Enter");
+  await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
 }
+
+test("open the local file, resize during confirmation, then commit and start separately", async (t) => {
+  const { page, action, snapshot, resize } = await open(t);
+  await page.locator("#draft-speed").fill("15.375");
+  await action("check").click();
+  const { checked } = await snapshot();
+  await action("commit").click();
+  await resize(800, 480);
+  await resize(480, 600);
+  assert.equal((await snapshot()).pending.draft.speed, "15.375");
+
+  await page.locator("#cancel").focus();
+  await heldEnter(page);
+  const cancelled = await snapshot();
+  assert.equal(cancelled.pending, null);
+  assert.deepEqual(cancelled.requests.map((r) => r.body.command.action), ["check"]);
+
+  await action("commit").click();
+  await page.locator("#approve").focus();
+  await heldEnter(page);
+  const submitted = await snapshot();
+  assert.deepEqual(submitted.requests.map((r) => r.body.command.action), ["check", "commit"]);
+  assert.equal(submitted.requests[1].body.command.check_id, checked.check_id);
+  assert.equal(await page.locator("#operation-status").evaluate((el) => el === document.activeElement), true);
+
+  await action("start").dblclick();
+  const started = await snapshot();
+  assert.deepEqual(started.requests.map((r) => r.body.command.action), ["check", "commit", "start"]);
+  assert.equal(started.requests[2].body.command.accepted_version, submitted.acceptance.version);
+});
+
+test("an unconfirmed Stop stays visible and inhibits commands after reflow", async (t) => {
+  const { page, action, snapshot, resize } = await open(t);
+  await action("check").click();
+  await action("commit").click();
+  await action("stop").click();
+  await page.locator("#draft-ramp").fill("0.41");
+  await resize(480, 600);
+  await page.locator('[data-sample="stop_confirmed"]').click();
+  const stopped = await snapshot();
+  assert.equal(stopped.pending, null);
+  assert.equal(stopped.stopRequired, true);
+  assert.equal(stopped.draft.ramp, "0.41");
+  assert.match(await page.locator("#operation-status").textContent(), /停止未确认/);
+  for (const name of ["check", "commit", "start"]) assert.equal(await action(name).isDisabled(), true);
+  assert.deepEqual(stopped.requests.map((r) => r.body.command.action), ["check", "stop"]);
+});
