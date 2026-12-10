@@ -100,6 +100,7 @@ export function HmiStandalone() {
   const [alarmsStanding, setAlarmsStanding] = useState(0)
   useEffect(() => {
     let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
     const tick = async () => {
       const generation = liveFeedStore.getGeneration()
       try {
@@ -116,12 +117,12 @@ export function HmiStandalone() {
       } catch {
         if (!cancelled && generation === liveFeedStore.getGeneration()) setFailedPolls((n) => n + 1)
       }
+      if (!cancelled) timer = setTimeout(() => void tick(), 2000)
     }
     void tick()
-    const id = setInterval(tick, 2000)
     return () => {
       cancelled = true
-      clearInterval(id)
+      if (timer !== null) clearTimeout(timer)
     }
   }, [])
 

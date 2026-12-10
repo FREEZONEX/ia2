@@ -3,7 +3,7 @@ import { EmptyState } from "@/components/ui/empty-state"
 import { useConnected, useLastSnapshot, useSnapshotFresh } from "@/state/live-feed"
 import type { HmiDoc } from "@/types/generated/HmiDoc"
 import { HmiConfirmDialog, useHmiActions } from "./HmiCanvasActions"
-import { HmiCanvasLayout, type BeginHmiMove } from "./HmiCanvasLayout"
+import { HmiCanvasLayout, type BeginHmiMove, type BeginHmiResize } from "./HmiCanvasLayout"
 import type { CanvasMode } from "./canvas-viewport"
 import { useHmiHost } from "./host"
 import { useHmiDocument } from "./use-hmi-document"
@@ -13,7 +13,7 @@ export type { CanvasMode } from "./canvas-viewport"
 
 /** Shared by the IDE and standalone panel. Their HmiHost supplies all I/O. */
 export function HmiCanvas({
-  path, project, mode, selected, onSelect, onDocLoaded, refreshToken, beginMove,
+  path, project, mode, selected, onSelect, onDocLoaded, refreshToken, beginMove, beginResize,
 }: {
   path: string
   project?: string
@@ -23,6 +23,7 @@ export function HmiCanvas({
   onDocLoaded?: (doc: HmiDoc | null) => void
   refreshToken?: number
   beginMove?: BeginHmiMove
+  beginResize?: BeginHmiResize
 }) {
   const host = useHmiHost()
   const { loaded, loadError, load, isCurrentRevision, spawn } =
@@ -44,7 +45,7 @@ export function HmiCanvas({
     <div className="relative flex h-full min-h-0 min-w-0 flex-col bg-muted">
       <HmiCanvasLayout
         doc={doc} path={path} mode={mode} selected={selected} onSelect={onSelect}
-        beginMove={beginMove} snapshot={snapshot} snapshotFresh={snapshotFresh}
+        beginMove={beginMove} beginResize={beginResize} snapshot={snapshot} snapshotFresh={snapshotFresh}
         connected={connected} spawn={spawn} history={history.current}
         requestAction={requestAction} fallback={fallback}
       />

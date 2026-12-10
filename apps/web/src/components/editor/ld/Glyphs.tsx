@@ -9,6 +9,7 @@ export function ContactGlyph({
   negated,
   selected,
   powered,
+  closedOnly = false,
   onClick,
 }: {
   x: number
@@ -18,16 +19,20 @@ export function ContactGlyph({
   negated: boolean
   selected: boolean
   powered: boolean | null
+  /** True when this contact itself is closed, but upstream power is broken. */
+  closedOnly?: boolean
   onClick: () => void
 }) {
   const cx = x + width / 2
   const half = 10
   const wireClass = powerClass(powered)
-  const barClass = powerClass(powered)
+  // If the contact is locally closed but unpowered from upstream, draw crisp
+  // foreground contact bars on dimmed wires so operators distinguish
+  // "closed waiting on upstream" from "open".
+  const barClass = closedOnly ? "stroke-foreground" : powerClass(powered)
+  const wireWidth = powered === true ? 2 : 1.5
   return (
     <g onClick={onClick} className="cursor-pointer">
-      {/* Wider invisible hit target so small contact glyphs are easy
-          to click on a touchpad. */}
       <rect
         x={x + 4}
         y={y - 18}
@@ -41,7 +46,7 @@ export function ContactGlyph({
         x2={cx - half}
         y2={y}
         className={wireClass}
-        strokeWidth={1}
+        strokeWidth={wireWidth}
         vectorEffect="non-scaling-stroke"
       />
       <line
@@ -50,16 +55,36 @@ export function ContactGlyph({
         x2={x + width}
         y2={y}
         className={wireClass}
-        strokeWidth={1}
+        strokeWidth={wireWidth}
         vectorEffect="non-scaling-stroke"
       />
+      {powered === true && (
+        <>
+          <line
+            x1={x}
+            y1={y}
+            x2={cx - half}
+            y2={y}
+            className="stroke-background/75 ia2-flow-dash pointer-events-none"
+            strokeWidth={1.5}
+          />
+          <line
+            x1={cx + half}
+            y1={y}
+            x2={x + width}
+            y2={y}
+            className="stroke-background/75 ia2-flow-dash pointer-events-none"
+            strokeWidth={1.5}
+          />
+        </>
+      )}
       <line
         x1={cx - half}
         y1={y - 9}
         x2={cx - half}
         y2={y + 9}
         className={barClass}
-        strokeWidth={1.5}
+        strokeWidth={2}
         vectorEffect="non-scaling-stroke"
       />
       <line
@@ -68,7 +93,7 @@ export function ContactGlyph({
         x2={cx + half}
         y2={y + 9}
         className={barClass}
-        strokeWidth={1.5}
+        strokeWidth={2}
         vectorEffect="non-scaling-stroke"
       />
       {negated && (
@@ -78,7 +103,7 @@ export function ContactGlyph({
           x2={cx + half}
           y2={y - 9}
           className={barClass}
-          strokeWidth={1.5}
+          strokeWidth={1.75}
           vectorEffect="non-scaling-stroke"
         />
       )}
@@ -126,10 +151,7 @@ export function ConstGlyph({
   powered: boolean | null
   onClick: () => void
 }) {
-  // When live, a const node's "wire-powered" state is its declared
-  // value (TRUE = always conducting, FALSE = never). When not live,
-  // fall back to the static representation (solid vs dashed).
-  const effectivePowered = powered === null ? null : value
+  const effectivePowered = powered === null ? null : powered && value
   return (
     <g onClick={onClick} className="cursor-pointer">
       <rect
@@ -151,10 +173,20 @@ export function ConstGlyph({
               : "stroke-muted-foreground"
             : powerClass(effectivePowered)
         }
-        strokeWidth={1}
+        strokeWidth={effectivePowered === true ? 2 : 1.5}
         strokeDasharray={value ? undefined : "4 3"}
         vectorEffect="non-scaling-stroke"
       />
+      {effectivePowered === true && (
+        <line
+          x1={x}
+          y1={y}
+          x2={x + width}
+          y2={y}
+          className="stroke-background/75 ia2-flow-dash pointer-events-none"
+          strokeWidth={1.5}
+        />
+      )}
       <text
         x={x + width / 2}
         y={y - 8}
@@ -182,16 +214,6 @@ export function ConstGlyph({
   )
 }
 
-/** Compare block — rendered as a **square-cornered** rectangle in
- *  three rows: left operand on top, comparator in the middle (bigger,
- *  bold), right operand on the bottom. This is the canonical IEC /
- *  Codesys / TIA shape for in-network comparison blocks — engineers
- *  reading the rung can resolve "is `temperature` < `50.0`?" in a
- *  single glance because the operands stack vertically.
- *
- *  This is the IEC 61131-3 mechanism for bridging numeric variables
- *  into the boolean network — without it, an LD POU has no way to
- *  react to `temperature > 50` or `level < 0.2`. */
 export function CompareGlyph({
   x,
   y,
@@ -199,6 +221,7 @@ export function CompareGlyph({
   left,
   cmp,
   right,
+  liveHint,
   selected,
   powered,
   onClick,
@@ -209,18 +232,18 @@ export function CompareGlyph({
   left: string
   cmp: string
   right: string
+  liveHint?: string | null
   selected: boolean
   powered: boolean | null
   onClick: () => void
 }) {
-  // Square box, three rows. Height slightly larger than a contact so
-  // the three operand rows can breathe.
   const pad = 10
   const boxX = x + pad
   const boxW = width - pad * 2
   const boxH = 38
   const boxY = y - boxH / 2
   const cls = powerClass(powered)
+  const wireWidth = powered === true ? 2 : 1.5
   const labelClass =
     powered === null
       ? "fill-foreground"
@@ -229,7 +252,6 @@ export function CompareGlyph({
         : "fill-muted-foreground"
   return (
     <g onClick={onClick} className="cursor-pointer">
-      {/* hit target covers full cell */}
       <rect
         x={x + 2}
         y={y - 22}
@@ -237,14 +259,13 @@ export function CompareGlyph({
         height={44}
         fill="transparent"
       />
-      {/* lead-in / lead-out wires — meet the box at its vertical centre */}
       <line
         x1={x}
         y1={y}
         x2={boxX}
         y2={y}
         className={cls}
-        strokeWidth={1}
+        strokeWidth={wireWidth}
         vectorEffect="non-scaling-stroke"
       />
       <line
@@ -253,23 +274,19 @@ export function CompareGlyph({
         x2={x + width}
         y2={y}
         className={cls}
-        strokeWidth={1}
+        strokeWidth={wireWidth}
         vectorEffect="non-scaling-stroke"
       />
-      {/* Square-cornered rectangle (rx=0) — matches IEC compare-block
-          convention from Codesys / TIA / Step7. */}
       <rect
         x={boxX}
         y={boxY}
         width={boxW}
         height={boxH}
-        fill="none"
-        className={cls}
-        strokeWidth={1.25}
+        rx={3}
+        className={`fill-card ${cls}`}
+        strokeWidth={powered === true ? 1.75 : 1.25}
         vectorEffect="non-scaling-stroke"
       />
-      {/* Three rows: left operand / comparator / right operand. The
-          comparator is bold so the eye finds it first. */}
       <text
         x={boxX + boxW / 2}
         y={boxY + 11}
@@ -301,12 +318,25 @@ export function CompareGlyph({
       >
         {right}
       </text>
+      {liveHint && (
+        <text
+          x={boxX + boxW / 2}
+          y={boxY + boxH + 10}
+          textAnchor="middle"
+          className="fill-muted-foreground pointer-events-none"
+          fontSize="8.5"
+          fontFamily='"IBM Plex Mono", ui-monospace, monospace'
+        >
+          {liveHint}
+        </text>
+      )}
       {selected && (
         <rect
           x={boxX - 2}
           y={boxY - 2}
           width={boxW + 4}
           height={boxH + 4}
+          rx={4}
           fill="none"
           className="stroke-highlight"
           strokeWidth={1.5}
@@ -338,36 +368,22 @@ export function FbCallGlyph({
   powered: boolean | null
   onClick: () => void
 }) {
-  // Industrial-LD convention for an inline FB-call glyph:
-  //   - **instance name** sits above the box (small, regular weight).
-  //     This is the variable name the rest of the program references.
-  //   - **FB type** is the BIG label inside the box, bold and centred
-  //     ("TON", "CTU", "R_TRIG"). The type is what tells you what the
-  //     block DOES, so it gets the prime real estate.
-  //   - **.outputPin** is a small bottom-right annotation, indicating
-  //     which output feeds the network. Only printed when the FB has
-  //     more than one BOOL output (CTUD); for single-output FBs ".Q"
-  //     is implicit and we omit it for readability.
-  //   - Square corners (rx=0), 1.25px border — matches Compare block
-  //     so a mixed rung reads as a single visual family.
   const pad = 10
   const boxX = x + pad
   const boxW = width - pad * 2
   const boxH = 38
   const boxY = y - boxH / 2
   const cls = powerClass(powered)
+  const wireWidth = powered === true ? 2 : 1.5
   const labelClass =
     powered === null
       ? "fill-foreground"
       : powered
         ? "fill-highlight"
         : "fill-muted-foreground"
-  // Hide `.Q` (the universal default) to reduce noise; show alternate
-  // outputs explicitly.
   const showPinTag = outputPin !== "Q"
   return (
     <g onClick={onClick} className="cursor-pointer">
-      {/* hit target */}
       <rect
         x={x + 2}
         y={y - 24}
@@ -375,9 +391,6 @@ export function FbCallGlyph({
         height={48}
         fill="transparent"
       />
-      {/* Instance name above the box, like a label on a real-world
-          relay or component. Always foreground colour — independent
-          of power state, because it's identity, not behaviour. */}
       <text
         x={boxX + boxW / 2}
         y={boxY - 4}
@@ -388,14 +401,13 @@ export function FbCallGlyph({
       >
         {instance}
       </text>
-      {/* lead-in / lead-out wires */}
       <line
         x1={x}
         y1={y}
         x2={boxX}
         y2={y}
         className={cls}
-        strokeWidth={1}
+        strokeWidth={wireWidth}
         vectorEffect="non-scaling-stroke"
       />
       <line
@@ -404,21 +416,19 @@ export function FbCallGlyph({
         x2={x + width}
         y2={y}
         className={cls}
-        strokeWidth={1}
+        strokeWidth={wireWidth}
         vectorEffect="non-scaling-stroke"
       />
-      {/* The rectangle — square corners, same border weight as Compare. */}
       <rect
         x={boxX}
         y={boxY}
         width={boxW}
         height={boxH}
-        fill="none"
-        className={cls}
-        strokeWidth={1.25}
+        rx={3}
+        className={`fill-card ${cls}`}
+        strokeWidth={powered === true ? 1.75 : 1.25}
         vectorEffect="non-scaling-stroke"
       />
-      {/* FB type — the headline, bold + centred. */}
       <text
         x={boxX + boxW / 2}
         y={y + 5}
@@ -430,7 +440,6 @@ export function FbCallGlyph({
       >
         {fbType}
       </text>
-      {/* Output-pin annotation, bottom-right, only when non-default. */}
       {showPinTag && (
         <text
           x={boxX + boxW - 4}
@@ -449,6 +458,7 @@ export function FbCallGlyph({
           y={boxY - 2}
           width={boxW + 4}
           height={boxH + 4}
+          rx={4}
           fill="none"
           className="stroke-highlight"
           strokeWidth={1.5}
@@ -479,11 +489,6 @@ export function CoilGlyph({
   const cx = x + w / 2
   const inner =
     coil.kind === "set" ? "S" : coil.kind === "reset" ? "R" : null
-  // Coil "energised" colour reflects the coil's variable value, not
-  // the network's output — set/reset latches hold their state across
-  // scans even when the network goes back to 0, and a glowing coil
-  // means "this output is currently driven HIGH", which is what
-  // operators care about. For null (not live) use neutral.
   const arcClass =
     energised === null
       ? "stroke-foreground"
@@ -505,6 +510,14 @@ export function CoilGlyph({
         height={36}
         fill="transparent"
       />
+      {energised === true && (
+        <circle
+          cx={cx}
+          cy={y}
+          r={r - 1}
+          className="fill-highlight/15 pointer-events-none"
+        />
+      )}
       <text
         x={cx}
         y={y - 14}
@@ -519,14 +532,14 @@ export function CoilGlyph({
         d={`M ${cx - r} ${y - r} A ${r * 1.2} ${r * 1.2} 0 0 0 ${cx - r} ${y + r}`}
         fill="none"
         className={arcClass}
-        strokeWidth={1.5}
+        strokeWidth={energised === true ? 2 : 1.75}
         vectorEffect="non-scaling-stroke"
       />
       <path
         d={`M ${cx + r} ${y - r} A ${r * 1.2} ${r * 1.2} 0 0 1 ${cx + r} ${y + r}`}
         fill="none"
         className={arcClass}
-        strokeWidth={1.5}
+        strokeWidth={energised === true ? 2 : 1.75}
         vectorEffect="non-scaling-stroke"
       />
       {inner && (

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { bindingNumber, bindingVariable, lookupVar } from "@/lib/hmi-binding"
 import { historyToSamples, pushTimedHistory, seedTimedBuffer, type TimedSample } from "@/lib/var-history"
 import type { HmiDoc } from "@/types/generated/HmiDoc"
@@ -10,13 +10,15 @@ import type { HmiHost } from "./host"
 export function useHmiHistory(host: HmiHost, doc: HmiDoc | null, snapshot: VarSnapshot | null) {
   const historyRef = useRef<Map<string, TimedSample[]>>(new Map())
   const [, bumpSeed] = useState(0)
+  // Memoize the trend/sparkline variable window map per doc instead of
+  // re-walking the whole HMI tree on every 10 Hz snapshot tick.
+  const windows = useMemo(() => (doc ? trendWindows(doc) : null), [doc])
+
   useEffect(() => {
-    if (!snapshot || !doc) return
-    // Samples ride the snapshot's own time base (scan-relative micros →
-    // seconds) so backfilled history lands on the same axis and merges.
+    if (!snapshot || !windows || windows.size === 0) return
     if (snapshot.timestamp_us <= 0n) return
     const t = Number(snapshot.timestamp_us) / 1e6
-    for (const [name, windowS] of trendWindows(doc)) {
+    for (const [name, windowS] of windows) {
       const found = lookupVar(snapshot, name)
       const parsed = found ? bindingNumber(found.raw, found.type_name) : NaN
       const n = Number.isFinite(parsed) ? parsed : null
@@ -27,18 +29,14 @@ export function useHmiHistory(host: HmiHost, doc: HmiDoc | null, snapshot: VarSn
       }
       pushTimedHistory(buf, t, n, windowS)
     }
-  }, [snapshot, doc])
+  }, [snapshot, windows])
 
   // Backfill: when the screen's trend/sparkline variables change, seed
   // their ring buffers from stored history so a reload keeps the trace
-  // instead of starting empty. Best-effort — the live feed fills forward
-  // regardless. Re-runs on every doc reload; already-buffered live
-  // samples are preserved by the merge.
+  // instead of starting empty.
   useEffect(() => {
-    if (!doc) return
-    const windows = trendWindows(doc)
+    if (!windows || windows.size === 0) return
     const vars = [...windows.keys()]
-    if (vars.length === 0) return
     let cancelled = false
     void host
       .history(vars, 1000)
@@ -58,7 +56,7 @@ export function useHmiHistory(host: HmiHost, doc: HmiDoc | null, snapshot: VarSn
     return () => {
       cancelled = true
     }
-  }, [doc, host])
+  }, [windows, host])
 
   return historyRef
 }

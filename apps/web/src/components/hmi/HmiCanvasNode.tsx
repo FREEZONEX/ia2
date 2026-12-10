@@ -1,5 +1,6 @@
-import { useId, useState, type ReactNode } from "react"
+import { memo, useId, useState, type ReactNode } from "react"
 import { ChevronRight } from "lucide-react"
+import { roundedOrthoPath } from "@/components/editor/sfc/layout"
 import { parseCommitText } from "@/lib/hmi-action"
 import { canHostAction } from "@/lib/hmi-actions"
 import {
@@ -22,10 +23,9 @@ import { HmiSymbol, type SymbolLive } from "./symbols"
 import { SPAWN_STAGGER_MS, type SpawnAnimations } from "./use-hmi-document"
 import { SPARKLINE_WINDOW_S } from "./use-hmi-history"
 
-// One node. Split out so a snapshot tick re-renders the tree cheaply —
-// the components are small and the tree is tens of nodes, so plain
-// rendering is fine at 10 Hz; memoization can come with evidence.
-export function HmiCanvasNode({
+// Memoized per-node renderer: prevents unchanged nodes from re-rendering
+// unnecessarily during drags, selections, or hover interactions.
+export const HmiCanvasNode = memo(function HmiCanvasNode({
   node,
   snapshot,
   snapshotFresh,
@@ -182,7 +182,7 @@ export function HmiCanvasNode({
         ))}
     </div>
   )
-}
+})
 
 function renderKind(
   node: HmiNode,
@@ -402,26 +402,86 @@ function renderKind(
           />
         )
       }
-      // line / polyline: draw through the points within the node box.
+      // line / polyline: supports optional rounded corners (`radius`/`rx`),
+      // double-wall pipe casing (`casing`), end arrowhead (`arrow`), and
+      // live animated flow streaks (`bind.flow`).
       const pts =
         node.points.length >= 2
           ? node.points
           : ([[0, 0], [node.w || 100, node.h || 0]] as [number, number][])
-      const path = pts.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x} ${y}`).join(" ")
+      const bendRadius =
+        typeof p["radius"] === "number"
+          ? (p["radius"] as number)
+          : typeof p["rx"] === "number"
+            ? (p["rx"] as number)
+            : 0
+      const path =
+        bendRadius > 0 && pts.length > 2
+          ? roundedOrthoPath(
+              pts.map(([x, y]) => ({ x, y })),
+              bendRadius,
+            )
+          : pts.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x} ${y}`).join(" ")
+      const flowB = node.bind["flow"]
+      const flowVal = flowB !== undefined ? resolveBinding(snapshot, flowB) : null
+      const flowing = flowVal != null && flowVal !== 0
+      const casing = p["casing"] === true
+      const arrow = p["arrow"] === true
+      const sw = strokeW ?? (casing ? 4 : 3)
+      const last = pts[pts.length - 1]
+      const prev = pts[pts.length - 2]
+      const angleDeg =
+        arrow && last && prev
+          ? (Math.atan2(last[1] - prev[1], last[0] - prev[0]) * 180) / Math.PI
+          : 0
+
       return (
         <svg
           width={node.w || 100}
           height={Math.max(node.h, 8)}
           className="overflow-visible"
         >
+          {casing && (
+            <path
+              d={path}
+              className="fill-none stroke-hmi-line-strong/45"
+              strokeWidth={sw + 2.5}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          )}
           <path
             d={path}
-            className={cn("fill-none", !stroke && "stroke-hmi-line")}
+            className={cn(
+              "fill-none",
+              flowing && !stroke ? "stroke-hmi-process-line" : !stroke && "stroke-hmi-line",
+            )}
             style={stroke ? { stroke: cssColor(stroke) } : undefined}
-            strokeWidth={strokeW ?? 3}
+            strokeWidth={sw}
             strokeDasharray={dash ?? undefined}
             strokeLinecap="round"
+            strokeLinejoin="round"
           />
+          {flowing && (
+            <path
+              d={path}
+              className="fill-none stroke-hmi-surface/85 ia2-flow-dash"
+              style={flowVal < 0 ? { animationDirection: "reverse" } : undefined}
+              strokeWidth={Math.max(1.5, sw * 0.42)}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          )}
+          {arrow && last && (
+            <polygon
+              points="0,0 -8,-4 -8,4"
+              transform={`translate(${last[0]} ${last[1]}) rotate(${angleDeg})`}
+              className={cn(
+                flowing && !stroke ? "fill-hmi-process-line" : !stroke && "fill-hmi-line-strong",
+              )}
+              style={stroke ? { fill: cssColor(stroke) } : undefined}
+            />
+          )}
         </svg>
       )
     }

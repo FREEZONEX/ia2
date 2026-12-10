@@ -36,6 +36,7 @@ import { useEffect, useMemo, useState } from "react"
 
 import { DiagnosticsBanner } from "@/components/editor/DiagnosticsBanner"
 import { ActionBtn, DetailLabel, Separator } from "@/components/editor/shared/DetailBar"
+import { DiagramViewport } from "@/components/editor/shared/DiagramViewport"
 import {
   indexDiagnostics,
   type DiagnosticKey,
@@ -47,6 +48,8 @@ import {
   useProgramEditor,
   type ParseResult,
 } from "@/components/editor/shared/useProgramEditor"
+import { SfcCanvas, type SfcSelection } from "@/components/editor/sfc/SfcCanvas"
+import { layoutSfc } from "@/components/editor/sfc/layout"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import {
@@ -75,13 +78,18 @@ import {
   updateTransition,
 } from "@/lib/sfc-edit"
 import type { CheckDiagnostic } from "@/types/generated/CheckDiagnostic"
-import type { SfcAction } from "@/types/generated/SfcAction"
 import type { SfcLocation } from "@/types/generated/SfcLocation"
 import type { SfcProgram } from "@/types/generated/SfcProgram"
 import type { SfcQualifier } from "@/types/generated/SfcQualifier"
-import type { SfcTransition } from "@/types/generated/SfcTransition"
 
-const NO_TRANSITIONS: SfcTransition[] = []
+const EMPTY_SFC: SfcProgram = {
+  name: "",
+  pou_type: "program",
+  variables: [],
+  initial_step: "",
+  steps: [],
+  transitions: [],
+}
 
 // =================================================================
 //   Selection state
@@ -90,11 +98,7 @@ const NO_TRANSITIONS: SfcTransition[] = []
 /** Whatever element the user has currently clicked. The detail bar
  *  reads this to decide which controls to show. `null` = nothing
  *  selected, the canvas is in "view" mode. */
-type Selection =
-  | { kind: "step"; name: string }
-  | { kind: "action"; step: string; index: number }
-  | { kind: "transition"; index: number }
-  | null
+type Selection = SfcSelection
 
 // =================================================================
 //   Component
@@ -155,20 +159,12 @@ export function SFCEditor({
     [diagnostics],
   )
 
-  // Cache outbound transitions per step so the render pass doesn't
-  // re-scan transitions[] for every step. Also keep the **global**
-  // transition index for each entry — SfcTransition has no id, the
-  // detail bar needs an index to mutate by.
-  const transitions = parsed.kind === "ok" ? parsed.program.transitions : NO_TRANSITIONS
-  const outboundByStep = useMemo(() => {
-    const m = new Map<string, Array<{ t: SfcTransition; index: number }>>()
-    transitions.forEach((t, index) => {
-      const list = m.get(t.from) ?? []
-      list.push({ t, index })
-      m.set(t.from, list)
-    })
-    return m
-  }, [transitions])
+  // Compute the directed-graph layout unconditionally (before any early
+  // parse-error return) so React's hook count never shifts.
+  const layout = useMemo(
+    () => layoutSfc(parsed.kind === "ok" ? parsed.program : EMPTY_SFC, readOnly),
+    [parsed, readOnly],
+  )
 
   if (parsed.kind === "error") {
     return (
@@ -214,10 +210,18 @@ export function SFCEditor({
         }}
         onAddTransition={() => {
           if (prog.steps.length < 2) return
+          const fromIdx =
+            sel?.kind === "step"
+              ? Math.max(
+                  0,
+                  prog.steps.findIndex((s) => s.name === sel.name),
+                )
+              : 0
+          const toIdx = (fromIdx + 1) % prog.steps.length
           const next = addTransition(
             prog,
-            prog.steps[0].name,
-            prog.steps[1].name,
+            prog.steps[fromIdx].name,
+            prog.steps[toIdx].name,
             "TRUE",
           )
           commit(next)
@@ -230,7 +234,7 @@ export function SFCEditor({
           formatLocation={(d) => describeLocation(d.sfc_location)}
         />
       )}
-      <div className="flex-1 overflow-auto bg-background">
+      <div className="flex min-h-0 flex-1 flex-col bg-background">
         <ReadonlyVariablePanel
           variables={prog.variables}
           byVariable={diagIndex.byVariable}
@@ -245,86 +249,30 @@ export function SFCEditor({
             }}
           />
         ) : (
-          <div className="py-6">
-            {prog.steps.map((step, i) => {
-              const isActive = activeStep === step.name
-              const isInitial = step.name === prog.initial_step
-              const outbound = outboundByStep.get(step.name) ?? []
-              const stepSelected =
-                sel?.kind === "step" && sel.name === step.name
-              const hasStepError = diagIndex.byElement.has(step.name)
-              return (
-                <div
-                  key={step.name}
-                  className="flex flex-col items-stretch"
-                >
-                  {/* Connector dropping in from above (transition or
-                      canvas edge). Skip for the very first step. */}
-                  {i > 0 && (
-                    <Connector
-                      active={isActive}
-                      length={16}
-                    />
-                  )}
-
-                  {/* Step row: spacer | step + actions | spacer.
-                      Step + actions are kept together so a horizontal
-                      connector can join them; spacers centre the step
-                      column on the canvas while still allowing the
-                      actions block to stretch right. */}
-                  <div className="flex w-full items-stretch px-4">
-                    <div className="flex-1" />
-                    <StepBox
-                      name={step.name}
-                      isInitial={isInitial}
-                      isActive={isActive}
-                      selected={stepSelected}
-                      hasError={hasStepError}
-                      onClick={() => setSel({ kind: "step", name: step.name })}
-                    />
-                    <ActionList
-                      step={step.name}
-                      actions={step.actions}
-                      stepActive={isActive}
-                      selection={sel}
-                      readOnly={readOnly}
-                      onSelectAction={(index) =>
-                        setSel({ kind: "action", step: step.name, index })
-                      }
-                      onAddAction={() => {
-                        const next = addAction(prog, step.name)
-                        commit(next)
-                        setSel({
-                          kind: "action",
-                          step: step.name,
-                          index: step.actions.length,
-                        })
-                      }}
-                    />
-                    <div className="flex-1" />
-                  </div>
-
-                  {/* Outbound transitions or fall-through connector. */}
-                  {outbound.length > 0 ? (
-                    outbound.map(({ t, index }) => (
-                      <TransitionRow
-                        key={`${t.from}-${t.to}-${index}`}
-                        transition={t}
-                        index={index}
-                        active={isActive}
-                        selected={
-                          sel?.kind === "transition" && sel.index === index
-                        }
-                        onClick={() => setSel({ kind: "transition", index })}
-                      />
-                    ))
-                  ) : i < prog.steps.length - 1 ? (
-                    <Connector active={isActive} length={16} />
-                  ) : null}
-                </div>
-              )
-            })}
-          </div>
+          <DiagramViewport
+            contentWidth={layout.width}
+            contentHeight={layout.height}
+          >
+            <SfcCanvas
+              layout={layout}
+              activeStep={activeStep}
+              online={online}
+              selection={sel}
+              diagIndex={diagIndex}
+              readOnly={readOnly}
+              onSelect={setSel}
+              onAddAction={(stepName) => {
+                const target = prog.steps.find((s) => s.name === stepName)
+                const next = addAction(prog, stepName)
+                commit(next)
+                setSel({
+                  kind: "action",
+                  step: stepName,
+                  index: target ? target.actions.length : 0,
+                })
+              }}
+            />
+          </DiagramViewport>
         )}
       </div>
       {!readOnly && sel && (
@@ -410,212 +358,6 @@ function EmptyState({
             Add first step
           </button>
         )}
-      </div>
-    </div>
-  )
-}
-
-// =================================================================
-//   Step / Action / Transition rendering
-// =================================================================
-
-/** Thin vertical connector line between consecutive elements. Turns
- *  highlight-coloured when the upstream step is active, hinting at
- *  the current control-flow path. */
-function Connector({ active, length }: { active: boolean; length: number }) {
-  return (
-    <div
-      className={cn(
-        "mx-auto w-px",
-        active ? "bg-highlight" : "bg-foreground",
-      )}
-      style={{ height: `${length}px` }}
-    />
-  )
-}
-
-function StepBox({
-  name,
-  isInitial,
-  isActive,
-  selected,
-  hasError,
-  onClick,
-}: {
-  name: string
-  isInitial: boolean
-  isActive: boolean
-  selected: boolean
-  hasError: boolean
-  onClick: () => void
-}) {
-  // Initial step uses the classic IEC "double frame": an outer 2px
-  // border with a small inset and an inner 2px border. We do it via
-  // padding on the outer wrapper so the two borders are properly
-  // separated visually without absolute positioning.
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={cn(
-        "block cursor-pointer outline-none",
-        isInitial ? "border-2 border-foreground p-[3px]" : "",
-        selected && "ring-2 ring-offset-1 ring-highlight",
-        hasError && "border-destructive",
-      )}
-    >
-      <div
-        className={cn(
-          "border-2 min-w-[140px] px-6 py-2 text-center font-mono text-sm font-semibold",
-          hasError
-            ? "border-destructive bg-card text-foreground"
-            : isActive
-              ? "border-highlight bg-highlight text-background"
-              : "border-foreground bg-card text-foreground",
-        )}
-      >
-        {name}
-      </div>
-    </button>
-  )
-}
-
-function ActionList({
-  step,
-  actions,
-  stepActive,
-  selection,
-  readOnly,
-  onSelectAction,
-  onAddAction,
-}: {
-  step: string
-  actions: SfcAction[]
-  stepActive: boolean
-  selection: Selection
-  readOnly: boolean
-  onSelectAction: (index: number) => void
-  onAddAction: () => void
-}) {
-  // Render the actions as a flex column to the right of the step,
-  // joined by a short horizontal connector line. Each action is its
-  // own two-column box: qualifier letter (bold) | body (mono text).
-  // Following Codesys's convention this gets the actions out of the
-  // step's body, where 3+ actions otherwise cause vertical bloat.
-  if (actions.length === 0 && readOnly) return null
-  return (
-    <div className="flex items-center pl-2">
-      {/* Connector line from the step's right edge into the action
-          stack. Drawn only when there are actions to point at. */}
-      {actions.length > 0 && (
-        <div
-          className={cn(
-            "h-[2px] w-4",
-            stepActive ? "bg-highlight" : "bg-foreground",
-          )}
-        />
-      )}
-      <ul className="flex flex-col gap-1">
-        {actions.map((a, i) => {
-          const sel =
-            selection?.kind === "action" &&
-            selection.step === step &&
-            selection.index === i
-          return (
-            <li key={i}>
-              <button
-                type="button"
-                onClick={() => onSelectAction(i)}
-                className={cn(
-                  "flex items-stretch border-2 border-foreground bg-card text-left outline-none",
-                  sel && "ring-2 ring-highlight ring-offset-1",
-                )}
-                title={qualifierTooltip(a.qualifier)}
-              >
-                <span className="border-r-2 border-foreground bg-muted/30 px-1.5 py-0.5 font-mono text-xs font-bold text-foreground">
-                  {a.qualifier}
-                </span>
-                <pre className="max-w-xs whitespace-pre-wrap px-2 py-0.5 font-mono text-[13px] text-foreground">
-                  {a.body || (
-                    // An empty body compiles to a transpile error — flag
-                    // it as something to fill, not a neutral placeholder.
-                    <span className="italic text-destructive/80">
-                      empty — add an ST statement
-                    </span>
-                  )}
-                </pre>
-              </button>
-            </li>
-          )
-        })}
-        {!readOnly && (
-          <li>
-            <button
-              type="button"
-              onClick={onAddAction}
-              className="flex items-center gap-1 border border-dashed border-muted-foreground/50 bg-transparent px-2 py-0.5 text-xs text-muted-foreground hover:bg-accent/30 hover:text-foreground"
-              title={`Add an action to ${step}`}
-            >
-              <Plus className="size-3" />
-              action
-            </button>
-          </li>
-        )}
-      </ul>
-    </div>
-  )
-}
-
-function TransitionRow({
-  transition,
-  index: _index,
-  active,
-  selected,
-  onClick,
-}: {
-  transition: SfcTransition
-  index: number
-  active: boolean
-  selected: boolean
-  onClick: () => void
-}) {
-  // Layout (IEC § 2.6.3): a thick horizontal bar that visually
-  // CROSSES the vertical flow line. We achieve that with three flex
-  // columns:
-  //    [ left spacer ] [ bar centred on the flow ] [ right: cond / target ]
-  // The bar's width is fixed (small enough to look like a "cross-
-  // hatch" mark, not a separator). The connector lines above and
-  // below the bar are part of this row so the gap is consistent.
-  return (
-    <div className="flex w-full items-stretch px-4">
-      <div className="flex-1" />
-      <div className="flex flex-col items-center">
-        <div
-          className={cn(
-            "h-3 w-px",
-            active ? "bg-highlight" : "bg-foreground",
-          )}
-        />
-        <button
-          type="button"
-          onClick={onClick}
-          className={cn(
-            "h-1.5 w-24 cursor-pointer outline-none",
-            active ? "bg-highlight" : "bg-foreground",
-            selected && "ring-2 ring-highlight ring-offset-1",
-          )}
-          title={`Transition ${transition.from} → ${transition.to}`}
-        />
-        <div
-          className={cn(
-            "h-3 w-px",
-            active ? "bg-highlight" : "bg-foreground",
-          )}
-        />
-      </div>
-      <div className="flex-1 self-center pl-3 font-mono text-[13px]">
-        <span className="text-foreground">{transition.condition}</span>
-        <span className="ml-2 text-muted-foreground">→ {transition.to}</span>
       </div>
     </div>
   )
@@ -1066,19 +808,6 @@ function describeLocation(loc: SfcLocation | null | undefined): string {
 // =================================================================
 //   Helpers
 // =================================================================
-
-function qualifierTooltip(q: string): string {
-  switch (q) {
-    case "N":
-      return "N (Non-stored): fires every scan while the step is active"
-    case "S":
-      return "S (Set): fires once on entry — typically asserts an output"
-    case "R":
-      return "R (Reset): fires once on entry — typically deasserts an output"
-    default:
-      return q
-  }
-}
 
 function safeParse(source: string): ParseResult<SfcProgram> {
   try {

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { memo, useEffect, useMemo, useRef, useState } from "react"
 import { sampleSegments } from "@/lib/var-history"
 
 /** One plotted sample. `t` (seconds, snapshot time base) places the
@@ -24,32 +24,32 @@ type Props = {
   windowS?: number
 }
 
-// viewBox width; SVG stretches to the plot rectangle (preserveAspectRatio
-// = none). Gutters are real px around it so axis text stays crisp.
 const W = 1000
-const PAD_L = 52 // Y-axis label gutter
+const PAD_L = 52
 const PAD_TOP = 8
-const PAD_BOTTOM = 22 // X-axis label strip
+const PAD_BOTTOM = 22
 const Y_INSET = 2
 
 /**
- * Hand-rolled multi-line trend for pinned / bound variables. A real
- * chart, not a sparkline: labelled Y axis, relative-time X ticks, a
- * min/max band from history buckets under the last-value line, and a
- * hover cursor that reads time + each series' value into the legend.
+ * Hand-rolled multi-line trend for pinned / bound variables.
  *
- * Two Y-scale modes (toggle top-right): "per-series" normalises each
- * line to its own range so wildly different magnitudes coexist (the Y
- * axis then labels the single series, or defers to the legend when many
- * share the plot); "shared" puts everything on one labelled scale for
- * direct comparison.
+ * Plot geometry is memoized independently from the hover scrubber so pointer
+ * movement across the chart never rebuilds SVG polylines, and hover lookup
+ * uses O(log N) binary search over monotonic timestamps.
  */
-export function TrendChart({ series, height = 130, fit = false, windowS }: Props) {
+export const TrendChart = memo(function TrendChart({
+  series,
+  height = 130,
+  fit = false,
+  windowS,
+}: Props) {
   const [shared, setShared] = useState(false)
   const [hoverFrac, setHoverFrac] = useState<number | null>(null)
   const containerRef = useRef<HTMLDivElement | null>(null)
   const legendRef = useRef<HTMLDivElement | null>(null)
   const [fittedHeight, setFittedHeight] = useState(height)
+  const rafRef = useRef<number | null>(null)
+
   useEffect(() => {
     if (!fit || !containerRef.current || !legendRef.current) return
     const container = containerRef.current
@@ -61,7 +61,63 @@ export function TrendChart({ series, height = 130, fit = false, windowS }: Props
     observer.observe(legend)
     return () => observer.disconnect()
   }, [fit, series.length])
+
+  useEffect(() => () => {
+    if (rafRef.current !== null) cancelAnimationFrame(rafRef.current)
+  }, [])
+
   const chartHeight = fit ? fittedHeight : height
+  const plotH = Math.max(10, chartHeight - PAD_TOP - PAD_BOTTOM)
+
+  const model = useMemo(() => {
+    let anyTimed = false
+    let tEnd = -Infinity
+    let tMinData = Infinity
+    for (const s of series) {
+      for (const p of s.points) {
+        if (p.t !== undefined) {
+          anyTimed = true
+          if (p.t > tEnd) tEnd = p.t
+          if (p.t < tMinData) tMinData = p.t
+        }
+      }
+    }
+    const timed = anyTimed && Number.isFinite(tEnd)
+    const observedSpan = timed ? Math.max(0, tEnd - tMinData) : 0
+    // When a brand-new run has only a few seconds of samples inside a 300s
+    // window, adaptively expand the visible span from 15s up to `windowS` so
+    // fresh data fills the chart legibly instead of bunching on the far right.
+    const span =
+      windowS != null && windowS > 0
+        ? timed && observedSpan > 0.5 && observedSpan < windowS
+          ? Math.min(windowS, Math.max(15, observedSpan * 1.12))
+          : windowS
+        : timed
+          ? Math.max(1, observedSpan)
+          : null
+    const tStart = timed ? (span != null ? tEnd - span : tMinData) : null
+    const tRange = timed && tStart != null ? Math.max(1e-9, tEnd - tStart) : 1
+
+    const ranges = series.map(seriesRange)
+    const sharedRange = ranges.reduce<[number, number]>(
+      (acc, r) => [Math.min(acc[0], r[0]), Math.max(acc[1], r[1])],
+      [Infinity, -Infinity],
+    )
+    if (!Number.isFinite(sharedRange[0])) {
+      sharedRange[0] = 0
+      sharedRange[1] = 1
+    }
+    if (sharedRange[0] === sharedRange[1]) sharedRange[1] = sharedRange[0] + 1
+
+    const labeledRange: [number, number] | null = shared
+      ? sharedRange
+      : series.length === 1
+        ? ranges[0]
+        : null
+    const yTicks = labeledRange ? axisTicks(labeledRange) : []
+
+    return { timed, tEnd, tStart, tRange, ranges, sharedRange, labeledRange, yTicks }
+  }, [series, windowS, shared])
 
   if (series.length === 0) {
     return (
@@ -74,30 +130,10 @@ export function TrendChart({ series, height = 130, fit = false, windowS }: Props
     )
   }
 
-  const plotH = Math.max(10, chartHeight - PAD_TOP - PAD_BOTTOM)
+  const { timed, tEnd, tStart, tRange, ranges, sharedRange, labeledRange, yTicks } = model
 
-  // ---- X domain (shared time axis across all series) ----------------
-  let anyTimed = false
-  let tEnd = -Infinity
-  let tMinData = Infinity
-  for (const s of series) {
-    for (const p of s.points) {
-      if (p.t !== undefined) {
-        anyTimed = true
-        if (p.t > tEnd) tEnd = p.t
-        if (p.t < tMinData) tMinData = p.t
-      }
-    }
-  }
-  const timed = anyTimed && Number.isFinite(tEnd)
-  const span =
-    windowS != null && windowS > 0
-      ? windowS
-      : timed
-        ? Math.max(1, tEnd - tMinData)
-        : null
-  const tStart = timed ? (span != null ? tEnd - span : tMinData) : null
-  const tRange = timed && tStart != null ? Math.max(1e-9, tEnd - tStart) : 1
+  const toY = ([mn, mx]: [number, number], v: number): number =>
+    Y_INSET + (1 - (v - mn) / (mx - mn)) * (plotH - 2 * Y_INSET)
 
   const xFracOf = (s: TrendSeries, i: number): number => {
     const p = s.points[i]
@@ -107,47 +143,26 @@ export function TrendChart({ series, height = 130, fit = false, windowS }: Props
     return s.points.length > 1 ? i / (s.points.length - 1) : 1
   }
 
-  // ---- Y scale ------------------------------------------------------
-  const ranges = series.map(seriesRange)
-  const sharedRange = ranges.reduce<[number, number]>(
-    (acc, r) => [Math.min(acc[0], r[0]), Math.max(acc[1], r[1])],
-    [Infinity, -Infinity],
-  )
-  if (!Number.isFinite(sharedRange[0])) {
-    sharedRange[0] = 0
-    sharedRange[1] = 1
-  }
-  if (sharedRange[0] === sharedRange[1]) sharedRange[1] = sharedRange[0] + 1
-  const scaleOf = (idx: number): [number, number] =>
-    shared ? sharedRange : ranges[idx]
-  const toY = ([mn, mx]: [number, number], v: number): number =>
-    Y_INSET + (1 - (v - mn) / (mx - mn)) * (plotH - 2 * Y_INSET)
-
-  // Which scale (if any) gets numeric Y labels: shared always does; in
-  // per-series mode a lone series labels its own axis, but a crowd of
-  // them can't share one — the legend carries their ranges instead.
-  const labeledRange: [number, number] | null = shared
-    ? sharedRange
-    : series.length === 1
-      ? ranges[0]
-      : null
-
+  // O(log N) binary search over monotonically ordered x-coordinates.
   const nearestIndex = (s: TrendSeries, frac: number): number => {
     const n = s.points.length
     if (n <= 1) return n - 1
-    let best = 0
-    let bestD = Infinity
-    for (let i = 0; i < n; i++) {
-      const d = Math.abs(xFracOf(s, i) - frac)
-      if (d < bestD) {
-        bestD = d
-        best = i
-      }
+    let lo = 0
+    let hi = n - 1
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1
+      if (xFracOf(s, mid) < frac) lo = mid + 1
+      else hi = mid
     }
-    return best
+    if (lo > 0) {
+      const dPrev = Math.abs(xFracOf(s, lo - 1) - frac)
+      const dCur = Math.abs(xFracOf(s, lo) - frac)
+      if (dPrev < dCur) return lo - 1
+    }
+    return lo
   }
 
-  const readings = series.map(s => {
+  const readings = series.map((s) => {
     const index = hoverFrac === null ? s.points.length - 1 : nearestIndex(s, hoverFrac)
     return s.points[index]?.v
   })
@@ -158,11 +173,22 @@ export function TrendChart({ series, height = 130, fit = false, windowS }: Props
 
   function inspect(event: React.PointerEvent<HTMLDivElement>) {
     const rect = event.currentTarget.getBoundingClientRect()
-    if (rect.width > 0) setHoverFrac(clamp((event.clientX - rect.left) / rect.width, 0, 1))
+    if (rect.width <= 0) return
+    const next = clamp((event.clientX - rect.left) / rect.width, 0, 1)
+    if (event.type === "pointerup") {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current)
+        rafRef.current = null
+      }
+      setHoverFrac(next)
+      return
+    }
+    if (rafRef.current !== null) cancelAnimationFrame(rafRef.current)
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null
+      setHoverFrac(next)
+    })
   }
-
-  // ---- render -------------------------------------------------------
-  const yTicks = labeledRange ? axisTicks(labeledRange) : []
 
   return (
     <div ref={containerRef} className={fit ? "h-full min-h-0 min-w-0 select-none overflow-hidden" : "min-w-0 select-none"}>
@@ -203,14 +229,14 @@ export function TrendChart({ series, height = 130, fit = false, windowS }: Props
                 ? "Shared Y scale — click for per-series auto-scaling"
                 : "Per-series Y scale — click to share one scale"
             }
-            className="rounded border border-border bg-card px-1 font-mono text-xs text-muted-foreground hover:text-foreground"
+            className="rounded border border-border bg-card px-1.5 py-0.5 font-mono text-xs text-muted-foreground hover:text-foreground"
           >
             {shared ? "shared" : "per-series"}
           </button>
         </div>
       </div>
 
-      {/* Chart area: Y gutter + plot; X labels live in the bottom strip. */}
+      {/* Chart area: Y gutter + memoized plot + independent hover cursor overlay */}
       <div className="flex" style={{ height: chartHeight }}>
         <div className="relative shrink-0" style={{ width: PAD_L }}>
           {yTicks.map((tick) => (
@@ -243,79 +269,60 @@ export function TrendChart({ series, height = 130, fit = false, windowS }: Props
             ...series.map((s, i) => `${s.name} ${readings[i] == null ? "unavailable" : fmtVal(readings[i])}`),
           ].filter(Boolean).join(", ")}
           className="relative min-w-0 flex-1 focus-visible:outline-2 focus-visible:outline-ring"
-          onPointerMove={event => {
+          onPointerMove={(event) => {
             if (event.pointerType === "mouse") inspect(event)
           }}
           onPointerUp={inspect}
-          onPointerLeave={event => { if (event.pointerType === "mouse") setHoverFrac(null) }}
-          onKeyDown={event => {
+          onPointerLeave={(event) => {
+            if (event.pointerType === "mouse") {
+              if (rafRef.current !== null) {
+                cancelAnimationFrame(rafRef.current)
+                rafRef.current = null
+              }
+              setHoverFrac(null)
+            }
+          }}
+          onKeyDown={(event) => {
             const position = hoverFrac ?? 1
-            const next = { ArrowLeft: position - 0.01, ArrowRight: position + 0.01,
-              ArrowDown: position - 0.01, ArrowUp: position + 0.01, Home: 0, End: 1 }[event.key]
+            const next = {
+              ArrowLeft: position - 0.01,
+              ArrowRight: position + 0.01,
+              ArrowDown: position - 0.01,
+              ArrowUp: position + 0.01,
+              Home: 0,
+              End: 1,
+            }[event.key]
             if (next === undefined) return
             event.preventDefault()
             setHoverFrac(clamp(next, 0, 1))
           }}
         >
-          <svg
-            viewBox={`0 0 ${W} ${plotH}`}
-            preserveAspectRatio="none"
-            className="absolute inset-x-0 block w-full"
-            style={{ top: PAD_TOP, height: plotH }}
-          >
-            {/* Baseline + Y gridlines */}
-            {(yTicks.length > 0 ? yTicks : [0.5]).map((tick, gi) => {
-              const y = labeledRange
-                ? toY(labeledRange, tick)
-                : plotH * (1 - (tick as number))
-              return (
-                <line
-                  key={gi}
-                  x1={0}
-                  y1={y}
-                  x2={W}
-                  y2={y}
-                  stroke="currentColor"
-                  strokeOpacity={0.08}
-                  strokeDasharray="2 4"
-                />
-              )
-            })}
+          <TrendPlotSvg
+            series={series}
+            plotH={plotH}
+            shared={shared}
+            ranges={ranges}
+            sharedRange={sharedRange}
+            labeledRange={labeledRange}
+            yTicks={yTicks}
+            timed={timed}
+            tStart={tStart}
+            tRange={tRange}
+          />
 
-            {/* Min/max bands first, so lines sit on top of them. */}
-            {series.map((s, i) => {
-              if (!s.binary && hasBand(s)) {
-                return (
-                  <path
-                    key={`band-${s.name}`}
-                    d={bandPath(s, i, scaleOf(i), toY, xFracOf)}
-                    fill={s.color}
-                    fillOpacity={0.12}
-                    stroke="none"
-                  />
-                )
-              }
-              return null
-            })}
+          {/* Lightweight hover cursor line isolated from plot SVG geometry */}
+          {hoverFrac != null && (
+            <div
+              className="pointer-events-none absolute w-px bg-foreground/35"
+              style={{
+                left: `${hoverFrac * 100}%`,
+                top: PAD_TOP,
+                height: plotH,
+              }}
+            />
+          )}
 
-            {/* Last-value lines. */}
-            {series.map((s, i) => renderLine(s, i, scaleOf(i), toY, xFracOf))}
-
-            {/* Hover cursor. */}
-            {hoverFrac != null && (
-              <line
-                x1={hoverFrac * W}
-                y1={0}
-                x2={hoverFrac * W}
-                y2={plotH}
-                stroke="currentColor"
-                strokeOpacity={0.35}
-                vectorEffect="non-scaling-stroke"
-              />
-            )}
-          </svg>
-
-          {/* X-axis relative-time ticks. */}
+          {/* X-axis relative-time ticks */}
           {timed && (
             <div
               className="absolute inset-x-0 flex justify-between font-mono text-xs tabular-nums text-muted-foreground/60"
@@ -332,7 +339,97 @@ export function TrendChart({ series, height = 130, fit = false, windowS }: Props
       </div>
     </div>
   )
-}
+})
+
+const TrendPlotSvg = memo(function TrendPlotSvg({
+  series,
+  plotH,
+  shared,
+  ranges,
+  sharedRange,
+  labeledRange,
+  yTicks,
+  timed,
+  tStart,
+  tRange,
+}: {
+  series: TrendSeries[]
+  plotH: number
+  shared: boolean
+  ranges: [number, number][]
+  sharedRange: [number, number]
+  labeledRange: [number, number] | null
+  yTicks: number[]
+  timed: boolean
+  tStart: number | null
+  tRange: number
+}) {
+  const scaleOf = (idx: number): [number, number] => (shared ? sharedRange : ranges[idx])
+  const toY = ([mn, mx]: [number, number], v: number): number =>
+    Y_INSET + (1 - (v - mn) / (mx - mn)) * (plotH - 2 * Y_INSET)
+  const xFracOf = (s: TrendSeries, i: number): number => {
+    const p = s.points[i]
+    if (timed && tStart != null && p.t !== undefined) {
+      return clamp((p.t - tStart) / tRange, 0, 1)
+    }
+    return s.points.length > 1 ? i / (s.points.length - 1) : 1
+  }
+
+  return (
+    <svg
+      viewBox={`0 0 ${W} ${plotH}`}
+      preserveAspectRatio="none"
+      className="absolute inset-x-0 block w-full"
+      style={{ top: PAD_TOP, height: plotH }}
+    >
+      {/* Baseline + Y gridlines */}
+      {(yTicks.length > 0 ? yTicks : [0.5]).map((tick, gi) => {
+        const y = labeledRange ? toY(labeledRange, tick) : plotH * (1 - (tick as number))
+        return (
+          <line
+            key={gi}
+            x1={0}
+            y1={y}
+            x2={W}
+            y2={y}
+            stroke="currentColor"
+            strokeOpacity={0.08}
+            strokeDasharray="2 4"
+          />
+        )
+      })}
+
+      {/* Subtle area wash under primary series when not binary and without min/max band */}
+      {series.length > 0 && !series[0].binary && !hasBand(series[0]) && series[0].points.length >= 2 && (
+        <path
+          d={areaWashPath(series[0], scaleOf(0), toY, xFracOf, plotH)}
+          fill={series[0].color}
+          fillOpacity={0.07}
+          stroke="none"
+        />
+      )}
+
+      {/* Min/max bands first, so lines sit on top of them. */}
+      {series.map((s, i) => {
+        if (!s.binary && hasBand(s)) {
+          return (
+            <path
+              key={`band-${s.name}`}
+              d={bandPath(s, scaleOf(i), toY, xFracOf)}
+              fill={s.color}
+              fillOpacity={0.14}
+              stroke="none"
+            />
+          )
+        }
+        return null
+      })}
+
+      {/* Last-value lines. */}
+      {series.map((s, i) => renderLine(s, i, scaleOf(i), toY, xFracOf))}
+    </svg>
+  )
+})
 
 // ---- pure drawing helpers -----------------------------------------
 
@@ -348,7 +445,13 @@ function seriesRange(s: TrendSeries): [number, number] {
     if (hi > mx) mx = hi
   }
   if (!Number.isFinite(mn) || !Number.isFinite(mx)) return [0, 1]
-  if (mn === mx) return [mn, mn + 1]
+  // Prevent sub-0.01 steady-state floating-point jitter from magnifying into a
+  // full-height step with three identical rounded Y-axis labels (e.g. 67.50 ×3).
+  const mid = (mn + mx) / 2
+  const minSpan = Math.max(0.1, Math.abs(mid) * 0.01)
+  if (mx - mn < minSpan) {
+    return [mid - minSpan / 2, mid + minSpan / 2]
+  }
   return [mn, mx]
 }
 
@@ -358,24 +461,46 @@ function hasBand(s: TrendSeries): boolean {
   )
 }
 
+function areaWashPath(
+  s: TrendSeries,
+  scale: [number, number],
+  toY: (scale: [number, number], v: number) => number,
+  xFracOf: (s: TrendSeries, i: number) => number,
+  plotH: number,
+): string {
+  return sampleSegments(s.points.map((p) => p.v))
+    .filter((run) => run.length >= 2)
+    .map((run) => {
+      const pts = run.map(
+        ({ index, value }, j) =>
+          `${j === 0 ? "M" : "L"}${(xFracOf(s, index) * W).toFixed(1)} ${toY(scale, value).toFixed(1)}`,
+      )
+      const firstX = (xFracOf(s, run[0].index) * W).toFixed(1)
+      const lastX = (xFracOf(s, run[run.length - 1].index) * W).toFixed(1)
+      return `${pts.join(" ")} L${lastX} ${plotH.toFixed(1)} L${firstX} ${plotH.toFixed(1)} Z`
+    })
+    .join(" ")
+}
+
 function bandPath(
   s: TrendSeries,
-  _i: number,
   scale: [number, number],
   toY: (scale: [number, number], v: number) => number,
   xFracOf: (s: TrendSeries, i: number) => number,
 ): string {
-  return sampleSegments(s.points.map(p => p.v)).map(run => {
-    const upper: string[] = []
-    const lower: string[] = []
-    for (const { index, value } of run) {
-      const p = s.points[index]
-      const x = (xFracOf(s, index) * W).toFixed(1)
-      upper.push(`${x},${toY(scale, p.hi ?? value).toFixed(1)}`)
-      lower.push(`${x},${toY(scale, p.lo ?? value).toFixed(1)}`)
-    }
-    return `M${upper.join(" L")} L${lower.reverse().join(" L")} Z`
-  }).join(" ")
+  return sampleSegments(s.points.map((p) => p.v))
+    .map((run) => {
+      const upper: string[] = []
+      const lower: string[] = []
+      for (const { index, value } of run) {
+        const p = s.points[index]
+        const x = (xFracOf(s, index) * W).toFixed(1)
+        upper.push(`${x},${toY(scale, p.hi ?? value).toFixed(1)}`)
+        lower.push(`${x},${toY(scale, p.lo ?? value).toFixed(1)}`)
+      }
+      return `M${upper.join(" L")} L${lower.reverse().join(" L")} Z`
+    })
+    .join(" ")
 }
 
 function renderLine(
@@ -386,7 +511,7 @@ function renderLine(
   xFracOf: (s: TrendSeries, i: number) => number,
 ) {
   if (s.points.length < 2) return null
-  return sampleSegments(s.points.map(p => p.v)).map((run, segment) => {
+  return sampleSegments(s.points.map((p) => p.v)).map((run, segment) => {
     const pts: string[] = []
     run.forEach(({ index, value }, j) => {
       const x = xFracOf(s, index) * W
@@ -394,17 +519,17 @@ function renderLine(
       pts.push(`${x.toFixed(1)},${toY(scale, value).toFixed(1)}`)
     })
     return (
-    <polyline
-      key={`line-${s.name}-${i}-${segment}`}
-      points={pts.join(" ")}
-      fill="none"
-      stroke={s.color}
-      strokeWidth={1}
-      vectorEffect="non-scaling-stroke"
-      strokeLinejoin={s.binary ? "miter" : "round"}
-      strokeLinecap="round"
-      opacity={0.95}
-    />
+      <polyline
+        key={`line-${s.name}-${i}-${segment}`}
+        points={pts.join(" ")}
+        fill="none"
+        stroke={s.color}
+        strokeWidth={1.75}
+        vectorEffect="non-scaling-stroke"
+        strokeLinejoin={s.binary ? "miter" : "round"}
+        strokeLinecap="round"
+        opacity={0.95}
+      />
     )
   })
 }
@@ -413,13 +538,10 @@ function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v
 }
 
-/** Three axis ticks (min, mid, max) for a labelled scale. */
 function axisTicks([mn, mx]: [number, number]): number[] {
   return [mx, (mn + mx) / 2, mn]
 }
 
-/** Compact numeric label — integers verbatim, small floats to 2–3 dp,
- *  extremes to exponential, so a 40-px gutter never overflows. */
 function fmtVal(n: number): string {
   if (!Number.isFinite(n)) return "—"
   const a = Math.abs(n)
@@ -428,7 +550,6 @@ function fmtVal(n: number): string {
   return n.toFixed(a < 1 ? 3 : a < 100 ? 2 : 1)
 }
 
-/** Relative-time X label from a (negative) seconds offset behind now. */
 function relTime(dtS: number): string {
   const r = Math.round(dtS)
   if (r === 0) return "0s"

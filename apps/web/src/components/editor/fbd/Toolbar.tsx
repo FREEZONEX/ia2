@@ -1,4 +1,5 @@
-import { Plus } from "@/components/ui/icons"
+import { Plus, RotateCw } from "@/components/ui/icons"
+import { Button } from "@/components/ui/button"
 import { fbPinHint, groupedFbs } from "@/lib/ld-fbs"
 import {
   Select,
@@ -11,10 +12,14 @@ import {
 
 export function Toolbar({
   readOnly,
+  canAutoLayout,
   onAdd,
+  onAutoLayout,
 }: {
   readOnly: boolean
+  canAutoLayout: boolean
   onAdd: (fbType: string) => void
+  onAutoLayout: () => void
 }) {
   if (readOnly) return null
   return (
@@ -49,8 +54,19 @@ export function Toolbar({
           ))}
         </SelectContent>
       </Select>
+      <Button
+        type="button"
+        variant="secondary"
+        size="sm"
+        disabled={!canAutoLayout}
+        onClick={onAutoLayout}
+        title="Arrange blocks into clean left-to-right signal layers"
+      >
+        <RotateCw className="size-3" />
+        Auto-layout
+      </Button>
       <span className="text-xs text-muted-foreground">
-        drag a block's header to reposition · click a block to edit
+        drag block to move (Shift to snap) · drag output dot to wire · click wire to disconnect
       </span>
     </div>
   )

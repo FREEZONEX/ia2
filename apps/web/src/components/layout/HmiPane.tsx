@@ -9,7 +9,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { Hand, MousePointerClick, ShieldAlert } from "@/components/ui/icons"
+import { ExternalLink, Hand, MousePointerClick, RefreshCw, ShieldAlert } from "@/components/ui/icons"
 
 import { HmiCanvas, type CanvasMode } from "@/components/hmi/HmiCanvas"
 import { HmiInspector, HmiPalette } from "@/components/hmi/HmiEditorPanel"
@@ -24,6 +24,7 @@ import {
   fetchRuntimeAlarms,
   fetchRuntimeHistory,
   fetchRuntimeStatus,
+  generateHmi,
   writeVariable,
 } from "@/lib/api"
 import { findNode } from "@/lib/hmi-document"
@@ -69,6 +70,8 @@ function HmiScreenPane({ draftKey, project, path, mode, onModeChange }: {
     draft.fields.values().next().value?.nodeId ?? null)
   const [doc, setDoc] = useState<HmiDoc | null>(null)
   const [issues, setIssues] = useState<HmiIssue[]>([])
+  const [issuesOpen, setIssuesOpen] = useState(false)
+  const [generating, setGenerating] = useState(false)
   const [variables, setVariables] = useState<string[]>([])
   const [checkError, setCheckError] = useState<string | null>(null)
   const mutation = useHmiMutation(project)
@@ -138,6 +141,41 @@ function HmiScreenPane({ draftKey, project, path, mode, onModeChange }: {
       },
     })
   }
+  const beginResize = (base: HmiDoc, node: HmiNode) => (w: number, h: number) => {
+    const op = { op: "update_node", id: node.id, patch: { w, h } } as const
+    edits.enqueue(base, {
+      op,
+      against: (latest) => {
+        if (findNode(latest.root, node.id)?.type !== node.type) {
+          throw new Error(`Element "${node.id}" changed. Review the retained resize.`)
+        }
+        return op
+      },
+    })
+  }
+
+  const regenerateScreen = async () => {
+    if (generating) return
+    if (
+      !confirm(
+        `Regenerate "${path}" from the project's POUs, iomap, and alarms? Current layout edits on this screen will be replaced.`,
+      )
+    ) {
+      return
+    }
+    setGenerating(true)
+    setCheckError(null)
+    try {
+      await generateHmi(path, { force: true, title: doc?.title, project })
+      edits.discard()
+      setSelected(null)
+      setReloads((v) => v + 1)
+    } catch (error) {
+      setCheckError(`Regenerate failed: ${String(error)}`)
+    } finally {
+      setGenerating(false)
+    }
+  }
 
   useEffect(() => {
     let active = true
@@ -173,11 +211,74 @@ function HmiScreenPane({ draftKey, project, path, mode, onModeChange }: {
       <PaneHeader title={doc?.title || path} meta={<>
         <span className="font-mono">{path}</span>
         {doc && <span>Level {doc.level}</span>}
-        {issues.length > 0 && <span title={issues.map(issue => issue.message).join("\n")} className={cn("flex items-center gap-1", errors > 0 ? "text-destructive" : "text-warn")}><ShieldAlert className="size-4" />{errors > 0 ? `${errors} errors` : `${warnings} warnings`}</span>}
-      </>} actions={<ModeSwitch mode={mode} onChange={(next) => {
-        onModeChange(next)
-        setSelected(next === "arrange" ? draft.fields.values().next().value?.nodeId ?? null : null)
-      }} />} />
+        {issues.length > 0 && (
+          <button
+            type="button"
+            onClick={() => setIssuesOpen((v) => !v)}
+            title="Show screen validation issues"
+            className={cn(
+              "flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-accent",
+              errors > 0 ? "text-destructive" : "text-warn",
+            )}
+          >
+            <ShieldAlert className="size-4" />
+            {errors > 0 ? `${errors} errors` : `${warnings} warnings`}
+          </button>
+        )}
+      </>} actions={<div className="flex flex-wrap items-center gap-2">
+        {mode === "arrange" && (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={generating || draft.saving}
+            onClick={() => void regenerateScreen()}
+            title="Synthesize an ISA-101 process flow overview from project POUs, iomap, and alarms"
+          >
+            <RefreshCw className={cn("size-3.5", generating && "animate-spin")} />
+            Generate
+          </Button>
+        )}
+        <a
+          href={`/hmi/${encodeURIComponent(path)}`}
+          target="_blank"
+          rel="noopener noreferrer"
+          title="Open standalone operator panel in a new tab"
+          className="inline-flex h-8 items-center gap-1.5 rounded border border-border px-2.5 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
+        >
+          <ExternalLink className="size-3.5" />
+          Panel
+        </a>
+        <ModeSwitch mode={mode} onChange={(next) => {
+          onModeChange(next)
+          setSelected(next === "arrange" ? draft.fields.values().next().value?.nodeId ?? null : null)
+        }} />
+      </div>} />
+      {issuesOpen && issues.length > 0 && (
+        <div className="max-h-36 overflow-auto border-b border-border bg-secondary/40 px-4 py-2 text-xs">
+          <ul className="space-y-1">
+            {issues.map((issue, idx) => (
+              <li key={idx} className="flex items-center gap-2">
+                <span className={issue.severity === "error" ? "font-medium text-destructive" : "font-medium text-warn"}>
+                  {issue.severity}
+                </span>
+                {issue.node_id && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (mode !== "arrange") onModeChange("arrange")
+                      setSelected(issue.node_id)
+                    }}
+                    className="rounded bg-card px-1.5 py-0.5 font-mono text-[11px] text-foreground underline-offset-2 hover:underline"
+                  >
+                    {issue.node_id}
+                  </button>
+                )}
+                <span className="text-muted-foreground">{issue.message}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {checkError && <div role="alert" className="border-b border-border px-4 py-2 text-xs text-destructive">{checkError}</div>}
 
       {draft.saving && <div role="status" className="px-4 py-2 text-xs">Saving layout…</div>}
@@ -229,6 +330,7 @@ function HmiScreenPane({ draftKey, project, path, mode, onModeChange }: {
                 onDocLoaded={onDocLoaded}
                 refreshToken={reloads + draft.saves}
                 beginMove={beginMove}
+                beginResize={beginResize}
               />
             </HmiHostProvider>
           </div>

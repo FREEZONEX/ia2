@@ -415,12 +415,43 @@ input, textarea { font: inherit; }
 .hmi-ease-transform {
   transition: transform 0.3s ease;
 }
+
+/* Graphical PLC & HMI diagram flow motion — active wires, energized
+   ladder rungs, active SFC transitions, and animated HMI polyline pipes. */
+@keyframes ia2-flow-dash {
+  to {
+    stroke-dashoffset: -16;
+  }
+}
+.ia2-flow-dash {
+  stroke-dasharray: 5 11;
+  animation: ia2-flow-dash 0.75s linear infinite;
+}
+.ia2-flow-dash-slow {
+  stroke-dasharray: 6 12;
+  animation: ia2-flow-dash 1.2s linear infinite;
+}
+@keyframes ia2-step-pulse {
+  0%, 100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.9;
+  }
+}
+.ia2-step-pulse {
+  animation: ia2-step-pulse 1.8s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .hmi-spin,
   .hmi-flow,
   .hmi-flow-rev,
   .hmi-flow-v,
-  .hmi-flow-v-rev {
+  .hmi-flow-v-rev,
+  .ia2-flow-dash,
+  .ia2-flow-dash-slow,
+  .ia2-step-pulse {
     animation: none;
   }
   .hmi-ease-geom,
@@ -477,6 +508,22 @@ input, textarea { font: inherit; }
 .ia2-readings tr { height: 40px; }
 .ia2-table tbody th { text-align: left; }
 .ia2-table tbody tr:hover { background: var(--secondary); }
+.ia2-diagram-grid {
+  background-color: var(--background);
+  background-image: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--muted-foreground) 20%, transparent) 1px,
+    transparent 1px
+  );
+  background-size: 16px 16px;
+}
+.dark .ia2-diagram-grid {
+  background-image: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--muted-foreground) 16%, transparent) 1px,
+    transparent 1px
+  );
+}
 
 }
 

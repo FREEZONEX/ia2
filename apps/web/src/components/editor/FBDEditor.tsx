@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useState } from "react"
+import { Trash2, X } from "@/components/ui/icons"
 import { DiagnosticsBanner } from "@/components/editor/DiagnosticsBanner"
+import { DiagramViewport } from "@/components/editor/shared/DiagramViewport"
 import { indexDiagnostics, type DiagnosticKey } from "@/components/editor/shared/diagnostics"
 import { EditorHeader } from "@/components/editor/shared/EditorHeader"
 import { ReadonlyVariablePanel } from "@/components/editor/shared/ReadonlyVariablePanel"
@@ -11,6 +13,7 @@ import {
 import {
   addBlock,
   connectWire,
+  disconnectWire,
   parseProgram,
   removeBlock,
   serializeProgram,
@@ -22,8 +25,12 @@ import type { CheckDiagnostic } from "@/types/generated/CheckDiagnostic"
 import type { FbdBlock } from "@/types/generated/FbdBlock"
 import type { FbdLocation } from "@/types/generated/FbdLocation"
 import type { FbdProgram } from "@/types/generated/FbdProgram"
-import { type LivePins, type WireDrag } from "./fbd/types"
-import { BLOCK_W, layoutBlocks } from "./fbd/layout"
+import { type LivePins, type SelectedWire, type WireDrag } from "./fbd/types"
+import {
+  autoLayoutProgram,
+  layoutBlocks,
+  suggestNewBlockPosition,
+} from "./fbd/layout"
 import { Toolbar } from "./fbd/Toolbar"
 import { FbdCanvas } from "./fbd/FbdCanvas"
 import { BlockDetail } from "./fbd/BlockDetail"
@@ -60,43 +67,42 @@ export function FBDEditor({
       serialize: serializeProgram,
     })
 
-  // Live values for online-mode wire coloring, scoped to this program.
-  // Every FBD wire leaves a block output pin, and the runtime publishes FB
-  // instances, not their pins — so reading `instance.pin` left every wire
-  // looking dead. A pin bound to an output variable IS readable: the
-  // binding copies it at the end of the scan, and the snapshot is taken
-  // after that. Anything else is unknown (`null`), drawn without live state.
+  // Live values for online-mode wire coloring & value pills, scoped to this program.
   const liveValues = useMemo<LivePins | null>(() => {
     if (!online || parsed.kind !== "ok") return null
     const outputs = parsed.program.outputs
+    const lookupText = (name: string): string | null => {
+      const v = online(name)
+      return v ? v.value : null
+    }
     return {
       pin: (block, pin) => {
         const bound = outputs.find((o) => o.from_block === block.id && o.from_pin === pin)
         return onlineBool(online, bound ? bound.variable : `${block.instance}.${pin}`)
       },
+      pinText: (block, pin) => {
+        const bound = outputs.find((o) => o.from_block === block.id && o.from_pin === pin)
+        return lookupText(bound ? bound.variable : `${block.instance}.${pin}`)
+      },
+      varText: lookupText,
     }
   }, [online, parsed])
 
   // ---- Selection ----
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null)
+  const [selectedWire, setSelectedWire] = useState<SelectedWire | null>(null)
 
   // ---- Wire-drag (port-to-port) state ----
-  // Set when the user pointer-downs on a block's output dot. While
-  // active, the canvas paints a preview line from the source pin
-  // following the cursor; on pointerup we look for a target input
-  // pin near the release point and either connect or cancel.
   const [wireDrag, setWireDrag] = useState<WireDrag | null>(null)
 
   // Reset selection if the source changed externally.
   useEffect(() => {
     setSelectedBlockId(null)
+    setSelectedWire(null)
     setWireDrag(null)
   }, [value])
 
-  // Every hook runs before the parse-error return below. Hooks after an
-  // early return change the hook count whenever the source flips between
-  // parseable and not — a fatal React error, and nothing above this pane
-  // catches it, so the whole IDE unmounted.
+  // Every hook runs before the parse-error return below.
   const layout = useMemo(
     () => layoutBlocks(parsed.kind === "ok" ? parsed.program : EMPTY_FBD),
     [parsed],
@@ -140,16 +146,16 @@ export function FBDEditor({
       />
       <Toolbar
         readOnly={readOnly}
+        canAutoLayout={prog.blocks.length > 0}
         onAdd={(fbType) => {
-          // Drop new blocks somewhere visible — middle of the canvas.
-          const cx = layout.width / 2
-          const cy = layout.height / 2
-          const { prog: next, blockId } = addBlock(prog, fbType, {
-            x: Math.round(cx - BLOCK_W / 2),
-            y: Math.round(cy - 30),
-          })
+          const pos = suggestNewBlockPosition(prog, layout)
+          const { prog: next, blockId } = addBlock(prog, fbType, pos)
           commit(next)
+          setSelectedWire(null)
           setSelectedBlockId(blockId)
+        }}
+        onAutoLayout={() => {
+          commit(autoLayoutProgram(prog))
         }}
       />
       {diagnostics.length > 0 && (
@@ -158,21 +164,26 @@ export function FBDEditor({
           formatLocation={(d) => describeLocation(d.fbd_location, prog.blocks)}
         />
       )}
-      <div className="flex-1 overflow-auto bg-background">
+      <div className="flex min-h-0 flex-1 flex-col bg-background">
         <ReadonlyVariablePanel
           variables={prog.variables}
           byVariable={diagIndex.byVariable}
         />
-        <div className="p-4">
+        <DiagramViewport
+          contentWidth={layout.width}
+          contentHeight={layout.height}
+        >
           <FbdCanvas
             prog={prog}
             layout={layout}
             liveValues={liveValues}
             diagIndex={diagIndex}
             selectedBlockId={selectedBlockId}
+            selectedWire={selectedWire}
             readOnly={readOnly}
             wireDrag={wireDrag}
             onSelectBlock={setSelectedBlockId}
+            onSelectWire={setSelectedWire}
             onMoveBlock={(id, pos) => commit(setBlockPosition(prog, id, pos))}
             onStartWireDrag={setWireDrag}
             onUpdateWireDrag={(pos) =>
@@ -193,9 +204,52 @@ export function FBDEditor({
               setWireDrag(null)
             }}
           />
-        </div>
+        </DiagramViewport>
       </div>
-      {selectedBlock && !readOnly && (
+      {selectedWire && !readOnly && (
+        <div className="flex flex-wrap items-center gap-2 border-t border-highlight/30 bg-highlight/5 px-3 py-1.5 text-xs">
+          <span className="font-mono text-[11px] uppercase tracking-wider text-muted-foreground">
+            wire
+          </span>
+          <span className="font-mono text-foreground">
+            {prog.blocks.find((b) => b.id === selectedWire.fromBlockId)?.instance ??
+              selectedWire.fromBlockId}
+            .{selectedWire.fromPin} →{" "}
+            {prog.blocks.find((b) => b.id === selectedWire.targetBlockId)?.instance ??
+              selectedWire.targetBlockId}
+            .{selectedWire.targetPin}
+          </span>
+          <span className="ml-auto inline-flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => {
+                commit(
+                  disconnectWire(
+                    prog,
+                    selectedWire.targetBlockId,
+                    selectedWire.targetPin,
+                  ),
+                )
+                setSelectedWire(null)
+              }}
+              className="flex h-7 items-center gap-1 rounded border border-destructive/40 bg-destructive/5 px-2 text-[13px] text-destructive hover:bg-destructive/15"
+              title="Disconnect this wire"
+            >
+              <Trash2 className="size-3" />
+              disconnect
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedWire(null)}
+              title="Close"
+              className="rounded p-0.5 text-muted-foreground hover:bg-accent/40 hover:text-foreground"
+            >
+              <X className="size-3" />
+            </button>
+          </span>
+        </div>
+      )}
+      {selectedBlock && !selectedWire && !readOnly && (
         <BlockDetail
           prog={prog}
           block={selectedBlock}
@@ -207,7 +261,7 @@ export function FBDEditor({
           }}
         />
       )}
-      {!selectedBlock && prog.outputs.length > 0 && !readOnly && (
+      {!selectedBlock && !selectedWire && prog.outputs.length > 0 && !readOnly && (
         <OutputsBar
           prog={prog}
           onCommit={commit}
@@ -218,9 +272,6 @@ export function FBDEditor({
   )
 }
 
-/** Classify an FBD diagnostic for the shared `indexDiagnostics`: block
- *  errors bucket under the block id, variable errors under the variable
- *  name. `output` locations aren't surfaced inline, so they're dropped. */
 function fbdDiagnosticKey(d: CheckDiagnostic): DiagnosticKey {
   const loc = d.fbd_location
   if (!loc) return null
@@ -238,8 +289,6 @@ function describeLocation(
     case "variable":
       return `var ${loc.name}`
     case "block": {
-      // Show the instance name the user actually reads on the canvas
-      // (e.g. `flt`), not the internal block_id (`b_lag`).
       const b = blocks.find((bb) => bb.id === loc.block_id)
       return b ? `block ${b.instance} (${b.fb_type})` : `block ${loc.block_id}`
     }
@@ -254,11 +303,6 @@ function safeParse(source: string): ParseResult<FbdProgram> {
     if (!obj || typeof obj !== "object" || !Array.isArray(obj.blocks)) {
       return { kind: "error", message: "missing `blocks` array" }
     }
-    // Normalise optional-but-required-on-frontend fields so the rest
-    // of this file can dereference `prog.outputs.length`, `block.inputs`,
-    // etc. without `undefined.length` crashes. Older project files on
-    // disk pre-date the "always serialize empty arrays" backend fix
-    // and may omit these fields entirely.
     if (!Array.isArray(obj.outputs)) obj.outputs = []
     if (Array.isArray(obj.blocks)) {
       for (const b of obj.blocks) {

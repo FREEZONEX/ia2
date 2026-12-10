@@ -236,7 +236,12 @@ function glyphBox(w: number, h: number, props: Record<string, unknown>) {
 function Tank({ w, h, live, props, liveColor }: SymProps) {
   const clipId = useId()
   const raw = live["value"]
-  const pct = Math.max(0, Math.min(100, raw ?? 0))
+  const min = num(props, "min", 0)
+  const max = num(props, "max", 100)
+  const span = max - min || 1
+  const lo = num(props, "lo", NaN)
+  const hi = num(props, "hi", NaN)
+  const pct = raw == null ? 0 : Math.max(0, Math.min(100, ((raw - min) / span) * 100))
   const alarm = alarmActive(live["alarm"])
   const unit = typeof props["unit"] === "string" ? (props["unit"] as string) : "%"
   const product = liveColor ?? str(props, "color")
@@ -249,6 +254,8 @@ function Tank({ w, h, live, props, liveColor }: SymProps) {
   const inner0 = y0 + head * 0.35, inner1 = y1 - head * 0.35
   const surfaceY = inner1 - (inner1 - inner0) * (pct / 100)
   const tickX = x1 - 6
+  const yForVal = (v: number) =>
+    inner1 - (inner1 - inner0) * Math.max(0, Math.min(1, (v - min) / span))
   return (
     <div className="flex h-full w-full flex-col items-center">
       <svg width={gw} height={gh} viewBox={`0 0 ${gw} ${gh}`} className="overflow-visible">
@@ -257,6 +264,9 @@ function Tank({ w, h, live, props, liveColor }: SymProps) {
             <path d={shell} />
           </clipPath>
         </defs>
+        {/* Subtle side inlet/outlet vessel nozzle flanges */}
+        <line x1={x0 - 4} y1={y0 + head + 12} x2={x0} y2={y0 + head + 12} className="stroke-hmi-line-strong" strokeWidth={2.5} strokeLinecap="round" />
+        <line x1={x1} y1={y1 - head - 12} x2={x1 + 4} y2={y1 - head - 12} className="stroke-hmi-line-strong" strokeWidth={2.5} strokeLinecap="round" />
         <path d={shell} className="fill-hmi-surface" />
         {raw != null && (
           <g clipPath={`url(#${clipId})`}>
@@ -270,13 +280,24 @@ function Tank({ w, h, live, props, liveColor }: SymProps) {
             />
             <rect
               x={0}
-              y={surfaceY - 0.75}
+              y={surfaceY - 1}
               width={gw}
-              height={1.5}
+              height={2}
               className={cn("hmi-ease-geom", !product && "fill-hmi-process-line")}
               style={product ? { fill: cssColor(product) } : undefined}
             />
           </g>
+        )}
+        {Number.isFinite(lo) && Number.isFinite(hi) && (
+          <line
+            x1={x0 + 3}
+            y1={yForVal(hi)}
+            x2={x0 + 3}
+            y2={yForVal(lo)}
+            className="stroke-hmi-band"
+            strokeWidth={3}
+            strokeLinecap="round"
+          />
         )}
         {[25, 50, 75].map((q) => {
           const y = inner1 - (inner1 - inner0) * (q / 100)
@@ -295,7 +316,7 @@ function Tank({ w, h, live, props, liveColor }: SymProps) {
           className="fill-foreground stroke-hmi-surface font-mono text-[13px] font-medium tabular-nums"
           style={{ paintOrder: "stroke", strokeWidth: 3, strokeLinejoin: "round" }}
         >
-          {raw == null ? "—" : Math.round(pct)}
+          {raw == null ? "—" : unit === "%" && min === 0 && max === 100 ? Math.round(pct) : fmt(raw)}
           {raw != null && <tspan className="fill-hmi-text-muted text-[10px] font-normal" dx={1.5}>{unit}</tspan>}
         </text>
         {alarm && <AlarmBadge x={x1 - 6.5} y={Math.max(0, y0 - 2)} />}
@@ -342,6 +363,7 @@ function Valve({ w, h, live, props, feedback }: FeedbackSymProps) {
 /** ISA-5.1 centrifugal pump: a casing circle with a tangential discharge
  *  nozzle and a foot. Running = ink casing, stopped = hollow. */
 function Pump({ w, h, live, props, feedback }: FeedbackSymProps) {
+  const running = feedback === "on"
   const fault = alarmActive(live["fault"])
   const { gw, gh, s } = glyphBox(w, h, props)
   const cx = gw / 2, cy = gh / 2 - s * 0.03
@@ -350,12 +372,39 @@ function Pump({ w, h, live, props, feedback }: FeedbackSymProps) {
   const nozzleH = r * 0.5
   const casing = `M${cx} ${cy - r} L${cx + r * 1.32} ${cy - r} L${cx + r * 1.32} ${cy - r + nozzleH} L${cx + r * 0.86} ${cy - r + nozzleH} A${r} ${r} 0 1 1 ${cx} ${cy - r} Z`
   const foot = `M${cx - r * 0.5} ${cy + r * 0.86} L${cx - r * 0.86} ${cy + r * 1.32} L${cx + r * 0.86} ${cy + r * 1.32} L${cx + r * 0.5} ${cy + r * 0.86}`
+  const vane = `M${cx} ${cy} Q${cx + r * 0.25} ${cy - r * 0.35} ${cx} ${cy - r * 0.62}`
   return (
     <div className="flex h-full w-full flex-col items-center">
       <svg width={gw} height={gh} viewBox={`0 0 ${gw} ${gh}`} className="overflow-visible">
         <path d={foot} className="fill-none stroke-hmi-line-strong" strokeWidth={STROKE} strokeLinejoin="round" />
         <path d={casing} className={cn(paint.body, paint.outline)} strokeWidth={paint.width} strokeDasharray={paint.dash} strokeLinejoin="round" />
-        <circle cx={cx} cy={cy} r={Math.max(1.6, r * 0.2)} className={paint.detail} />
+        {/* Discharge flange cap */}
+        <line
+          x1={cx + r * 1.32}
+          y1={cy - r - 1.5}
+          x2={cx + r * 1.32}
+          y2={cy - r + nozzleH + 1.5}
+          className={paint.outline}
+          strokeWidth={2}
+          strokeLinecap="round"
+        />
+        {/* 3-vane impeller turns steadily while running */}
+        <g
+          className={cn(running && "hmi-spin")}
+          style={running ? { transformBox: "view-box", transformOrigin: `${cx}px ${cy}px` } : undefined}
+        >
+          {[0, 120, 240].map((a) => (
+            <path
+              key={a}
+              d={vane}
+              transform={`rotate(${a} ${cx} ${cy})`}
+              className={cn("fill-none", paint.detailStroke)}
+              strokeWidth={1.4}
+              strokeLinecap="round"
+            />
+          ))}
+        </g>
+        <circle cx={cx} cy={cy} r={Math.max(1.8, r * 0.2)} className={paint.detail} />
         {fault && <AlarmBadge x={cx + r * 0.7} y={Math.max(0, cy + r * 0.45)} />}
       </svg>
       <Tag text={label(props)} />
@@ -488,75 +537,113 @@ function Pipe({ w, h, live, props, liveColor }: SymProps) {
   const vertical = str(props, "orientation") === "v"
   const flow = live["flow"] ?? 0
   const tinted = liveColor != null || str(props, "color") != null
-  const color = tinted ? accent(liveColor, props, "muted") : "var(--hmi-line)"
-  const thickness = Math.max(3, Math.min(10, vertical ? w : h))
   const moving = flow !== 0
-  // Travel is a thin streak along the pipe's centre, not a dashed pipe —
-  // in ISA-5.1 a dashed line means a signal, not a process line.
-  const streak = Math.max(1.5, Math.round(thickness * 0.3))
-  const streaks = `repeating-linear-gradient(${vertical ? 180 : 90}deg, color-mix(in oklab, var(--hmi-surface) 80%, transparent) 0 7px, transparent 7px 18px)`
+  const color = tinted
+    ? accent(liveColor, props, "muted")
+    : moving
+      ? "var(--hmi-process-line)"
+      : "var(--hmi-line)"
+  const thickness = Math.max(4, Math.min(10, vertical ? w : h))
+  const len = Math.max(8, vertical ? h : w)
+  const cx = w / 2
+  const cy = h / 2
+  const path = vertical ? `M${cx} 0 L${cx} ${len}` : `M0 ${cy} L${len} ${cy}`
   return (
-    <div className="flex h-full w-full items-center justify-center">
-      <div
-        className="relative overflow-hidden rounded-full"
-        style={{
-          background: color,
-          width: vertical ? thickness : "100%",
-          height: vertical ? "100%" : thickness,
-        }}
-      >
-        {moving && (
-          <div
-            className={cn(
-              "absolute rounded-full",
-              vertical ? "inset-y-0 left-1/2 -translate-x-1/2" : "inset-x-0 top-1/2 -translate-y-1/2",
-              vertical ? (flow < 0 ? "hmi-flow-v-rev" : "hmi-flow-v") : flow < 0 ? "hmi-flow-rev" : "hmi-flow",
-            )}
-            style={{
-              background: streaks,
-              backgroundSize: vertical ? "100% 18px" : "18px 100%",
-              width: vertical ? streak : undefined,
-              height: vertical ? undefined : streak,
-            }}
-          />
-        )}
-      </div>
-    </div>
+    <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} className="block overflow-visible">
+      {/* Subtle outer pipe casing wall */}
+      <path
+        d={path}
+        className="fill-none stroke-hmi-line-strong/40"
+        strokeWidth={thickness + 2}
+        strokeLinecap="round"
+      />
+      {/* Main process line */}
+      <path
+        d={path}
+        fill="none"
+        style={{ stroke: color }}
+        strokeWidth={thickness}
+        strokeLinecap="round"
+      />
+      {/* Animated travel streaks when flowing */}
+      {moving && (
+        <path
+          d={path}
+          className="fill-none stroke-hmi-surface/85 ia2-flow-dash"
+          style={flow < 0 ? { animationDirection: "reverse" } : undefined}
+          strokeWidth={Math.max(1.5, thickness * 0.38)}
+          strokeLinecap="round"
+        />
+      )}
+    </svg>
   )
 }
 
 // ---- analog displays ------------------------------------------------
 
-/** Radial 0-100 gauge — ISA-101 prefers linear displays, so the gauge is
- *  kept quiet: a gray track, an ink value arc, a centred reading. */
+/** Radial gauge — supports `min`/`max`, optional `lo`/`hi` normal band arc,
+ *  and optional `bind.sp` setpoint tick. */
 function Gauge({ w, h, live, props }: SymProps) {
   const raw = live["value"]
-  const pct = Math.max(0, Math.min(100, raw ?? 0))
+  const sp = live["sp"]
+  const min = num(props, "min", 0)
+  const max = num(props, "max", 100)
+  const span = max - min || 1
+  const lo = num(props, "lo", NaN)
+  const hi = num(props, "hi", NaN)
+  const frac = raw == null ? 0 : Math.max(0, Math.min(1, (raw - min) / span))
   const { gw, gh, s } = glyphBox(w, h, props)
   const cx = gw / 2, cy = gh / 2 + s * 0.04
   const r = s / 2 - 6
   const start = Math.PI * (5 / 6), sweep = Math.PI * (4 / 3)
   const pt = (a: number, rr = r) => ({ x: cx + rr * Math.cos(a), y: cy + rr * Math.sin(a) })
-  const arc = (a0: number, a1: number) => {
-    const p0 = pt(a0), p1 = pt(a1)
-    return `M${p0.x} ${p0.y} A${r} ${r} 0 ${a1 - a0 > Math.PI ? 1 : 0} 1 ${p1.x} ${p1.y}`
+  const arc = (a0: number, a1: number, rr = r) => {
+    const p0 = pt(a0, rr), p1 = pt(a1, rr)
+    return `M${p0.x} ${p0.y} A${rr} ${rr} 0 ${a1 - a0 > Math.PI ? 1 : 0} 1 ${p1.x} ${p1.y}`
   }
-  const end = start + sweep * (pct / 100)
+  const end = start + sweep * frac
+  const banded = Number.isFinite(lo) && Number.isFinite(hi) && hi > lo
+  const inBand = raw == null || !banded ? true : raw >= lo && raw <= hi
   const unit = str(props, "unit")
   return (
     <div className="flex h-full w-full flex-col items-center">
       <svg width={gw} height={gh} viewBox={`0 0 ${gw} ${gh}`}>
         <path d={arc(start, start + sweep)} className="fill-none stroke-hmi-faint" strokeWidth={5} strokeLinecap="round" />
+        {banded && (
+          <path
+            d={arc(
+              start + sweep * Math.max(0, Math.min(1, (lo - min) / span)),
+              start + sweep * Math.max(0, Math.min(1, (hi - min) / span)),
+            )}
+            className="fill-none stroke-hmi-band"
+            strokeWidth={5}
+          />
+        )}
         {[0, 0.5, 1].map((f) => {
           const a = start + sweep * f
           const p0 = pt(a, r + 4.5), p1 = pt(a, r + 7.5)
           return <line key={f} x1={p0.x} y1={p0.y} x2={p1.x} y2={p1.y} className="stroke-hmi-line" strokeWidth={1} />
         })}
-        {raw != null && pct > 0 && (
-          <path d={arc(start, end)} className="fill-none stroke-hmi-ink" strokeWidth={5} strokeLinecap="round" />
+        {raw != null && frac > 0 && (
+          <path
+            d={arc(start, end)}
+            className={cn("fill-none", inBand ? "stroke-hmi-ink" : "stroke-hmi-alarm")}
+            strokeWidth={5}
+            strokeLinecap="round"
+          />
         )}
-        <text x={cx} y={cy + 5} textAnchor="middle" className="fill-foreground font-mono text-[15px] font-medium tabular-nums">
-          {raw == null ? "—" : Math.round(pct)}
+        {sp != null && (() => {
+          const a = start + sweep * Math.max(0, Math.min(1, (sp - min) / span))
+          const p0 = pt(a, r - 4), p1 = pt(a, r + 5)
+          return <line x1={p0.x} y1={p0.y} x2={p1.x} y2={p1.y} className="stroke-hmi-setpoint" strokeWidth={2} strokeLinecap="round" />
+        })()}
+        <text
+          x={cx}
+          y={cy + 5}
+          textAnchor="middle"
+          className={cn("font-mono text-[15px] font-medium tabular-nums", inBand ? "fill-foreground" : "fill-hmi-alarm")}
+        >
+          {raw == null ? "—" : min === 0 && max === 100 && (!unit || unit === "%") ? Math.round(raw) : fmt(raw)}
         </text>
         {unit && (
           <text x={cx} y={cy + 18} textAnchor="middle" className="fill-hmi-text-muted font-mono text-[10px]">
@@ -741,9 +828,18 @@ function Sparkline({
   const lbl = label(props)
   const svgH = Math.max(12, h - (lbl ? 16 : 0))
   const segments = sampleSegments(history)
-  const readings = segments.flatMap(run => run.map(p => p.value))
-  let lo = readings.length ? Math.min(...readings) : 0
-  let hi = readings.length ? Math.max(...readings) : 1
+  let lo = Infinity
+  let hi = -Infinity
+  for (const run of segments) {
+    for (const p of run) {
+      if (p.value < lo) lo = p.value
+      if (p.value > hi) hi = p.value
+    }
+  }
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) {
+    lo = 0
+    hi = 1
+  }
   if (hi - lo < 1e-9) {
     lo -= 1
     hi += 1
@@ -753,6 +849,17 @@ function Sparkline({
   const d = segments.map(run => run
     .map(({ index, value }, i) => `${i === 0 ? "M" : "L"}${(index * step).toFixed(1)} ${y(value).toFixed(1)}`)
     .join(" ")).join(" ")
+  const area = segments
+    .filter((run) => run.length >= 2)
+    .map((run) => {
+      const firstX = (run[0].index * step).toFixed(1)
+      const lastX = (run[run.length - 1].index * step).toFixed(1)
+      const line = run
+        .map(({ index, value }, i) => `${i === 0 ? "M" : "L"}${(index * step).toFixed(1)} ${y(value).toFixed(1)}`)
+        .join(" ")
+      return `${line} L${lastX} ${(svgH - 1).toFixed(1)} L${firstX} ${(svgH - 1).toFixed(1)} Z`
+    })
+    .join(" ")
   const lastRun = segments[segments.length - 1]
   const last = lastRun?.[lastRun.length - 1]
   const v = live["value"]
@@ -760,7 +867,8 @@ function Sparkline({
     <div className="flex h-full w-full flex-col">
       <svg width={w} height={svgH} viewBox={`0 0 ${w} ${svgH}`} className="overflow-visible">
         <line x1={0} y1={svgH - 0.5} x2={w} y2={svgH - 0.5} className="stroke-hmi-faint" strokeWidth={1} />
-        <path d={d} className="fill-none stroke-hmi-line-strong" strokeWidth={1.5} strokeLinejoin="round" strokeLinecap="round" />
+        {area && <path d={area} className="fill-hmi-process/35" stroke="none" />}
+        <path d={d} className="fill-none stroke-hmi-line-strong" strokeWidth={1.6} strokeLinejoin="round" strokeLinecap="round" />
         {last && <circle cx={last.index * step} cy={y(last.value)} r={2.5} className="fill-hmi-ink" />}
       </svg>
       {lbl && (

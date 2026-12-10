@@ -236,9 +236,16 @@ deliberate escape hatch. `%s` as a format shows the raw snapshot text,
 which is how STRING variables reach a screen.
 
 **Style props.** `text` accepts `color`, `size`, `align`, `weight`;
-`shape` accepts `fill`, `stroke`, `stroke_width`, `rx`, `dash` and adds an
-`ellipse` kind — enough free-form P&ID drawing to compose what the symbol
-library doesn't ship, without opening an arbitrary-SVG door.
+`shape` accepts `fill`, `stroke`, `stroke_width`, `rx`, `dash`, `radius`
+(rounded bends on `polyline`), `casing` (double-wall process pipe rendering),
+`arrow` (end arrowhead on `line`/`polyline`), and `bind.flow` (animated
+directional flow streaks on process pipes), alongside the `ellipse` kind —
+enough free-form P&ID drawing to compose what the symbol library doesn't ship,
+without opening an arbitrary-SVG door. `POST /api/hmi/{path}/generate` uses
+these primitives directly to synthesize a 4-zone ISA-101 Process Overview
+(top alarm bar, auto-synthesized Process Flow mimic card with connected pipes
+and paired `analog` indicators, 3-column framed POU cards, and bottom
+Trend/Alarmlist/Operation dock with dynamic canvas height).
 
 **The symbol library, round two.** Seven additions, each earning its place
 against a named competitor feature rather than padding the count: `analog`

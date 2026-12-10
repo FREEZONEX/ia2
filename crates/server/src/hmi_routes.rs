@@ -242,8 +242,17 @@ fn hmi_warn(node_id: String, message: String) -> HmiIssue {
 /// by /check and /api/project/validate so both surface the same findings
 /// (the docs/hmi-design.md diagnostics contract).
 pub(crate) fn check_hmi_doc(store: &ProjectStore, doc: &HmiDoc) -> Result<Vec<HmiIssue>, ApiError> {
-    let mut issues = validate_hmi(doc);
     let known = project_variable_directions(store)?;
+    let screens: std::collections::HashSet<String> = store.list_hmis()?.into_iter().collect();
+    Ok(check_hmi_doc_with_index(doc, &known, &screens))
+}
+
+pub(crate) fn check_hmi_doc_with_index(
+    doc: &HmiDoc,
+    known: &std::collections::HashMap<String, Vec<String>>,
+    screens: &std::collections::HashSet<String>,
+) -> Vec<HmiIssue> {
+    let mut issues = validate_hmi(doc);
     // Multi-PROGRAM `instance.variable` names resolve at runtime; check
     // the bare tail so both spellings pass.
     let tail_of = |var: &str| var.rsplit('.').next().unwrap_or(var).to_string();
@@ -281,7 +290,6 @@ pub(crate) fn check_hmi_doc(store: &ProjectStore, doc: &HmiDoc) -> Result<Vec<Hm
             }
         }
     }
-    let screens: std::collections::HashSet<String> = store.list_hmis()?.into_iter().collect();
     for (node_id, target) in hmi_nav_targets(doc) {
         // Empty targets are validate_hmi's finding already.
         if !target.trim().is_empty() && !screens.contains(&target) {
@@ -291,12 +299,12 @@ pub(crate) fn check_hmi_doc(store: &ProjectStore, doc: &HmiDoc) -> Result<Vec<Hm
             ));
         }
     }
-    Ok(issues)
+    issues
 }
 
 /// Bare variable name → every declaration direction it appears with
 /// across the project's POUs (a name can repeat between programs).
-fn project_variable_directions(
+pub(crate) fn project_variable_directions(
     store: &ProjectStore,
 ) -> Result<std::collections::HashMap<String, Vec<String>>, ApiError> {
     // Language-aware on purpose: graphical POUs carry their variables in
@@ -694,13 +702,201 @@ fn pou_applications(store: &ProjectStore, pou_path: &str, tasks: &project::Tasks
     apps
 }
 
+fn is_commandish_bool(name: &str, direction: &str) -> bool {
+    if direction == "input" || is_alarmish(name) {
+        return false;
+    }
+    let n = name.to_ascii_lowercase();
+    n.ends_with("_cmd")
+        || n.ends_with("_en")
+        || n.ends_with("_enable")
+        || n.starts_with("cmd_")
+        || n.starts_with("start")
+        || n.starts_with("stop")
+        || n.starts_with("auto")
+        || n.starts_with("manual")
+        || n.starts_with("reset")
+}
+
+#[derive(Clone)]
+struct EquipCandidate {
+    /// Bound variable name (qualified `app.var` when shared across POUs, bare otherwise).
+    bind_var: String,
+    raw_name: String,
+    label: String,
+    unit: Option<String>,
+    symbol: &'static str,
+    /// 0 = supply/inlet, 1 = vessel/core process, 2 = discharge/outlet
+    stage: usize,
+    bind_key: &'static str,
+    alarm_var: Option<String>,
+    /// True if this node drives flow (pump/valve/motor) so downstream pipes can bind to it.
+    drives_flow: bool,
+}
+
+#[derive(Clone)]
+struct AnalogKpiCandidate {
+    bind_var: String,
+    sp_var: Option<String>,
+    label: String,
+    unit: Option<String>,
+    min: f64,
+    max: f64,
+}
+
+fn classify_equipment(
+    raw_name: &str,
+    type_name: &str,
+    direction: &str,
+) -> Option<(&'static str, usize, &'static str, bool)> {
+    let n = raw_name.to_ascii_lowercase();
+    let upper = type_name.to_ascii_uppercase();
+    let is_bool = upper.starts_with("BOOL");
+    let is_num = numericish(type_name);
+
+    if is_alarmish(raw_name) || is_setpointish(raw_name) || direction == "fb_instance" {
+        return None;
+    }
+    // Skip PID tuning constants & internal timers.
+    if n.ends_with("_kp")
+        || n.ends_with("_ki")
+        || n.ends_with("_kd")
+        || n.ends_with("_min")
+        || n.ends_with("_max")
+        || n.starts_with("__")
+    {
+        return None;
+    }
+
+    let is_inlet = n.contains("inlet")
+        || n.contains("feed")
+        || n.contains("supply")
+        || n.contains("fill")
+        || n.contains("intake")
+        || n.contains("charge")
+        || n.contains("raw")
+        || n.contains("in_");
+    let is_outlet = n.contains("outlet")
+        || n.contains("drain")
+        || n.contains("discharge")
+        || n.contains("exhaust")
+        || n.contains("return")
+        || n.contains("out_")
+        || n.ends_with("_out");
+
+    // Numeric vessel / tank level -> center stage tank symbol
+    if is_num
+        && (n.contains("level")
+            || n.contains("tank")
+            || n.contains("vessel")
+            || n.contains("sump")
+            || n.contains("drum")
+            || n.contains("silo"))
+        && !n.contains("valve")
+        && !n.contains("pump")
+        && !n.contains("cmd")
+        && !n.contains("mv")
+    {
+        return Some(("tank", 1, "value", false));
+    }
+
+    if is_bool {
+        if n.contains("pump") || n.starts_with("p_") || n.starts_with("pmp") {
+            let stage = if is_outlet { 2 } else { 0 };
+            return Some(("pump", stage, "running", true));
+        }
+        if n.contains("valve")
+            || n.starts_with("yv")
+            || n.starts_with("xv")
+            || n.contains("solenoid")
+        {
+            let stage = if is_outlet && !is_inlet {
+                2
+            } else if is_inlet {
+                0
+            } else {
+                2
+            };
+            return Some(("valve", stage, "open", true));
+        }
+        if n.contains("fan") || n.contains("blower") {
+            let stage = if is_inlet { 0 } else { 2 };
+            return Some(("fan", stage, "running", true));
+        }
+        if n.contains("conveyor") || n.contains("belt") {
+            return Some(("conveyor", 2, "running", true));
+        }
+        if n.contains("motor")
+            || n.contains("mixer")
+            || n.contains("agitator")
+            || n.contains("drive")
+        {
+            let stage = if n.contains("mixer") || n.contains("agitator") {
+                1
+            } else if is_inlet {
+                0
+            } else {
+                2
+            };
+            return Some(("motor", stage, "running", true));
+        }
+    }
+    None
+}
+
+fn find_paired_setpoint(raw_name: &str, all_vars: &[(String, String)]) -> Option<String> {
+    let lower = raw_name.to_ascii_lowercase();
+    let direct = format!("{lower}_sp");
+    if let Some((bind, _)) = all_vars
+        .iter()
+        .find(|(_, raw)| raw.to_ascii_lowercase() == direct)
+    {
+        return Some(bind.clone());
+    }
+    // Strip common PV and engineering-unit suffixes (e.g. `temp_c` -> `temp_sp`, `level_pct` -> `level_sp`).
+    for suffix in [
+        "_pv", "_fb", "_act", "_meas", "_val", "_pct", "_c", "_f", "_k", "_bar", "_psi", "_rpm",
+        "_hz", "_mm", "_lpm", "_m3h", "_deg",
+    ] {
+        if let Some(stem) = lower.strip_suffix(suffix) {
+            let candidate = format!("{stem}_sp");
+            if let Some((bind, _)) = all_vars
+                .iter()
+                .find(|(_, raw)| raw.to_ascii_lowercase() == candidate)
+            {
+                return Some(bind.clone());
+            }
+        }
+    }
+    None
+}
+
+fn equipment_stem(raw_name: &str) -> String {
+    let lower = raw_name.to_ascii_lowercase();
+    for suffix in [
+        "_running", "_closed", "_enable", "_cmd", "_fb", "_run", "_open", "_on", "_en", "_out",
+    ] {
+        if let Some(stem) = lower.strip_suffix(suffix) {
+            if !stem.is_empty() {
+                return stem.to_string();
+            }
+        }
+    }
+    lower
+}
+
 fn build_generated(store: &ProjectStore, title: &str) -> Result<HmiDoc, ApiError> {
-    const COL_W: i32 = 300;
-    const ROW_H: i32 = 34;
+    const GRID_W: i32 = 1280;
     const PAD: i32 = 24;
-    const SECTION_HEAD: i32 = 34;
-    const TOP: i32 = 64; // below the alarmbar
-    const COLS: usize = 4; // masonry: fills the 1280 grid, then stacks
+    const INNER_W: i32 = GRID_W - 2 * PAD; // 1232
+    const COLS: usize = 3;
+    const COL_GAP: i32 = 22;
+    // 24 + 3*396 + 2*22 + 24 = 1280 exact — zero right-edge overflow.
+    const COL_W: i32 = (INNER_W - (COLS as i32 - 1) * COL_GAP) / COLS as i32; // 396
+    const CARD_PAD: i32 = 16;
+    const ROW_W: i32 = COL_W - 2 * CARD_PAD; // 364
+    const ROW_H: i32 = 34;
+    const SECTION_HEAD: i32 = 30;
 
     let mut doc = project::hmi::empty_hmi(title);
     let mut children: Vec<HmiNode> = Vec::new();
@@ -716,10 +912,21 @@ fn build_generated(store: &ProjectStore, title: &str) -> Result<HmiDoc, ApiError
         action: BTreeMap::new(),
     };
 
-    // POU paths flatten '/' to '_' for ids, so distinct paths can collide
-    // (pous/a/b vs pous/a_b — and their variables too). A numeric suffix
-    // keeps every id unique, and stays deterministic because
-    // list_pou_paths is sorted.
+    let card_props = || {
+        BTreeMap::from([
+            (
+                "fill".to_string(),
+                serde_json::Value::String("var(--hmi-surface)".into()),
+            ),
+            (
+                "stroke".to_string(),
+                serde_json::Value::String("var(--hmi-faint)".into()),
+            ),
+            ("stroke_width".to_string(), serde_json::json!(1)),
+            ("rx".to_string(), serde_json::json!(10)),
+        ])
+    };
+
     let mut used_ids = std::collections::HashSet::new();
     let mut unique_id = move |base: String| -> String {
         if used_ids.insert(base.clone()) {
@@ -735,30 +942,17 @@ fn build_generated(store: &ProjectStore, title: &str) -> Result<HmiDoc, ApiError
         }
     };
 
+    // ---- Zone 1: Top Alarm Bar ---------------------------------------
     children.push(mk(
         unique_id("alarms".into()),
         HmiNodeKind::Alarmbar {},
         PAD,
         16,
-        1280 - 2 * PAD,
+        INNER_W,
         32,
     ));
 
-    // Per-column running bottoms — each new section lands in the
-    // currently-shortest column, so many-POU projects stack instead of
-    // running off the right edge of the grid.
-    let mut col_bottom = [TOP; COLS];
-    let mut trend_candidates: Vec<String> = Vec::new();
-    // Variable → declared type, project-wide: the equipment sections
-    // below pick indicator-vs-value per mapped variable from this.
-    let mut var_types: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    // Optional per-variable metadata from the iomap (unit / range / NL
-    // description) — the generated screen inherits it so the operator
-    // sees engineering context instead of bare tag names. Keyed by
-    // (application, variable), NOT bare variable name: two POUs sharing
-    // a setpoint name must never inherit each other's engineering range.
-    // First mapping for a key wins; mappings are in file order, so this
-    // stays deterministic.
+    // Read iomap + schedule once up front.
     let iomap = store.read_iomap().unwrap_or_default();
     let mut var_meta: std::collections::HashMap<(String, String), &project::Mapping> =
         std::collections::HashMap::new();
@@ -767,21 +961,25 @@ fn build_generated(store: &ProjectStore, title: &str) -> Result<HmiDoc, ApiError
             .entry((m.application.to_ascii_lowercase(), m.variable.clone()))
             .or_insert(m);
     }
-    // Applications resolve through tasks.toml (see `pou_applications`),
-    // so read the schedule once up front.
     let gen_tasks = store.read_tasks().ok().flatten().unwrap_or_default();
-    // Metadata for a variable as seen from one POU file: try each
-    // application the file answers to, then fall back to a mapping
-    // whose application is empty (the runtime routes those to the sole
-    // unit). Variable names match exactly, like the old behaviour.
     let lookup_meta = |apps: &[String], name: &str| -> Option<&project::Mapping> {
         apps.iter()
             .find_map(|app| var_meta.get(&(app.clone(), name.to_string())).copied())
             .or_else(|| var_meta.get(&(String::new(), name.to_string())).copied())
     };
 
+    // Collect non-lib POUs first so we can synthesize a true Process Flow Mimic
+    // before laying out the POU/device operator cards below it.
+    struct PouSnapshot {
+        pou_path: String,
+        apps: Vec<String>,
+        vars: Vec<GenVar>,
+    }
+    let mut pous = Vec::new();
+    let mut var_types: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut var_pou_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     for pou_path in store.list_pou_paths()? {
-        // Library blocks are implementation detail, not operator surface.
         if pou_path.starts_with("lib/") {
             continue;
         }
@@ -792,51 +990,504 @@ fn build_generated(store: &ProjectStore, title: &str) -> Result<HmiDoc, ApiError
         let apps = pou_applications(store, &pou_path, &gen_tasks);
         for v in &vars {
             var_types.insert(v.name.clone(), v.type_name.clone());
+            *var_pou_counts.entry(v.name.clone()).or_insert(0) += 1;
         }
-        let col = (0..COLS).min_by_key(|&c| col_bottom[c]).unwrap_or(0);
-        let sec_x = PAD + (col as i32) * (COL_W + PAD);
-        let mut y = col_bottom[col];
-        let slug = pou_path.replace('/', "_");
+        pous.push(PouSnapshot {
+            pou_path,
+            apps,
+            vars,
+        });
+    }
 
-        children.push(mk(
-            unique_id(format!("sec_{slug}")),
-            HmiNodeKind::Text {
-                text: pou_path.clone(),
-                style: project::HmiTextStyle::Section,
-                props: BTreeMap::new(),
-            },
-            sec_x,
-            y,
-            COL_W,
-            24,
-        ));
-        y += SECTION_HEAD;
+    // Helper: pick a bind spelling that never trips ambiguous bare-name warnings.
+    let bind_spelling = |apps: &[String], var_name: &str| -> String {
+        let shared = var_pou_counts.get(var_name).copied().unwrap_or(0) > 1;
+        if shared {
+            if let Some(app) = apps.first() {
+                return format!("{app}.{var_name}");
+            }
+        }
+        var_name.to_string()
+    };
 
-        for v in vars.iter().take(14) {
+    // ---- Zone 2: Process Flow Mimic Card -----------------------------
+    let mut equip_candidates: Vec<EquipCandidate> = Vec::new();
+    let mut analog_kpis: Vec<AnalogKpiCandidate> = Vec::new();
+    let mut all_bool_alarms: Vec<(String, String)> = Vec::new();
+    let mut all_var_pairs: Vec<(String, String)> = Vec::new();
+
+    for p in &pous {
+        for v in &p.vars {
             if v.direction == "fb_instance" {
                 continue;
             }
-            let meta = lookup_meta(&apps, &v.name);
-            let id = unique_id(format!("{}_{}", slug, v.name.to_ascii_lowercase()));
-            let upper = v.type_name.to_ascii_uppercase();
-            let mut node = if upper.starts_with("BOOL") {
-                let mut n = mk(
-                    id,
-                    HmiNodeKind::Symbol {
-                        symbol: "indicator".into(),
-                        props: BTreeMap::from([(
-                            "label".to_string(),
-                            serde_json::Value::String(v.name.clone()),
-                        )]),
-                    },
-                    sec_x,
-                    y,
-                    COL_W,
-                    24,
+            let b = bind_spelling(&p.apps, &v.name);
+            all_var_pairs.push((b.clone(), v.name.clone()));
+            if v.type_name.to_ascii_uppercase().starts_with("BOOL") && is_alarmish(&v.name) {
+                all_bool_alarms.push((b, v.name.clone()));
+            }
+        }
+    }
+
+    let mut seen_equip: std::collections::HashMap<(usize, &'static str, String), usize> =
+        std::collections::HashMap::new();
+    let mut seen_kpi = std::collections::HashSet::new();
+    for p in &pous {
+        for v in &p.vars {
+            if v.direction == "fb_instance" {
+                continue;
+            }
+            let bind_var = bind_spelling(&p.apps, &v.name);
+            let meta = lookup_meta(&p.apps, &v.name);
+            let label = meta
+                .and_then(|m| m.description.clone())
+                .unwrap_or_else(|| v.name.clone());
+            let unit = meta.and_then(|m| m.unit.clone());
+
+            if let Some((symbol, stage, bind_key, drives_flow)) =
+                classify_equipment(&v.name, &v.type_name, &v.direction)
+            {
+                let stem = equipment_stem(&v.name);
+                let dedup_key = (stage, symbol, stem.clone());
+                let is_feedback = v.name.to_ascii_lowercase().ends_with("_fb")
+                    || v.name.to_ascii_lowercase().ends_with("_run")
+                    || v.name.to_ascii_lowercase().ends_with("_running")
+                    || v.name.to_ascii_lowercase().ends_with("_open");
+                if let Some(&existing_idx) = seen_equip.get(&dedup_key) {
+                    // Collapse paired `*_cmd` + `*_fb` variables onto a single physical
+                    // equipment icon, preferring feedback for displayed state while keeping
+                    // any richer iomap description.
+                    if is_feedback {
+                        equip_candidates[existing_idx].bind_var = bind_var.clone();
+                        equip_candidates[existing_idx].raw_name = v.name.clone();
+                    }
+                    if meta.and_then(|m| m.description.as_ref()).is_some() {
+                        equip_candidates[existing_idx].label = label.clone();
+                    }
+                } else {
+                    // Pair a vessel/equipment with a matching alarm boolean if present.
+                    let alarm_stem = v
+                        .name
+                        .to_ascii_lowercase()
+                        .replace("_level", "")
+                        .replace("_pct", "")
+                        .replace("_cmd", "")
+                        .replace("_run", "");
+                    let alarm_var = all_bool_alarms
+                        .iter()
+                        .find(|(_, raw)| {
+                            let r = raw.to_ascii_lowercase();
+                            (!alarm_stem.is_empty() && r.contains(&alarm_stem))
+                                || (symbol == "tank" && (r.contains("level") || r.ends_with("_hh")))
+                        })
+                        .map(|(b, _)| b.clone());
+                    let idx = equip_candidates.len();
+                    seen_equip.insert(dedup_key, idx);
+                    equip_candidates.push(EquipCandidate {
+                        bind_var: bind_var.clone(),
+                        raw_name: v.name.clone(),
+                        label: label.clone(),
+                        unit: unit.clone(),
+                        symbol,
+                        stage,
+                        bind_key,
+                        alarm_var,
+                        drives_flow,
+                    });
+                }
+            }
+
+            // Detect closed-loop / bounded analog KPI variables for ISA-101 moving indicators.
+            if numericish(&v.type_name) && !is_setpointish(&v.name) && !is_alarmish(&v.name) {
+                let sp_var = find_paired_setpoint(&v.name, &all_var_pairs);
+                let has_bounds =
+                    meta.and_then(|m| m.min).is_some() && meta.and_then(|m| m.max).is_some();
+                if (sp_var.is_some() || has_bounds) && seen_kpi.insert(bind_var.clone()) {
+                    let min = meta.and_then(|m| m.min).unwrap_or(0.0);
+                    let max = meta
+                        .and_then(|m| m.max)
+                        .filter(|&mx| mx > min)
+                        .unwrap_or(min + 100.0);
+                    analog_kpis.push(AnalogKpiCandidate {
+                        bind_var,
+                        sp_var,
+                        label,
+                        unit,
+                        min,
+                        max,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut content_top = 64;
+    if !equip_candidates.is_empty() || !analog_kpis.is_empty() {
+        let flow_y = content_top;
+        // Partition equipment into up to 3 left-to-right flow stages (cap 2 per stage).
+        let mut stages: [Vec<&EquipCandidate>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for eq in &equip_candidates {
+            if stages[eq.stage].len() < 2 {
+                stages[eq.stage].push(eq);
+            }
+        }
+        let active_stages: Vec<(usize, &Vec<&EquipCandidate>)> = stages
+            .iter()
+            .enumerate()
+            .filter(|(_, list)| !list.is_empty())
+            .collect();
+
+        let equip_dims = |symbol: &str, stacked: bool| -> (i32, i32) {
+            match symbol {
+                "tank" => (124, if stacked { 142 } else { 168 }),
+                "conveyor" => (160, 48),
+                "valve" => (92, 66),
+                _ => (96, 72),
+            }
+        };
+        const STAGE_V_GAP: i32 = 16;
+        let max_stage_h = active_stages
+            .iter()
+            .map(|(_, items)| {
+                let stacked = items.len() > 1;
+                let sum_h: i32 = items
+                    .iter()
+                    .map(|eq| equip_dims(eq.symbol, stacked).1)
+                    .sum();
+                sum_h + STAGE_V_GAP * (items.len().saturating_sub(1) as i32)
+            })
+            .max()
+            .unwrap_or(0);
+        // Header (44px) + vertical padding (20px top/bottom) around the tallest stage or KPI row.
+        let flow_h: i32 = (max_stage_h.max(196) + 64).max(256);
+
+        // Card frame behind the Process Flow mimic
+        children.push(mk(
+            unique_id("card_process_flow".into()),
+            HmiNodeKind::Shape {
+                shape: project::HmiShapeKind::Rect,
+                points: vec![],
+                props: card_props(),
+            },
+            PAD,
+            flow_y,
+            INNER_W,
+            flow_h,
+        ));
+        children.push(mk(
+            unique_id("hdr_process_flow".into()),
+            HmiNodeKind::Text {
+                text: if equip_candidates.is_empty() {
+                    "PROCESS OVERVIEW".into()
+                } else {
+                    "PROCESS FLOW".into()
+                },
+                style: project::HmiTextStyle::Section,
+                props: BTreeMap::new(),
+            },
+            PAD + CARD_PAD,
+            flow_y + 14,
+            320,
+            20,
+        ));
+
+        let kpis_to_show: Vec<&AnalogKpiCandidate> = analog_kpis.iter().take(3).collect();
+        let has_kpis = !kpis_to_show.is_empty();
+        let kpi_zone_w = if has_kpis {
+            (kpis_to_show.len() as i32) * 116 + 24
+        } else {
+            0
+        };
+        let mimic_left = PAD + 28;
+        let mimic_right = PAD + INNER_W - kpi_zone_w - 28;
+        let mimic_w = (mimic_right - mimic_left).max(200);
+        let body_top = flow_y + 44;
+        let body_h = flow_h - 60;
+        let mimic_cy = body_top + body_h / 2;
+
+        // Track rendered anchors (cy, left_x, right_x, flow_var) per stage so orthogonal
+        // animated pipes connect equipment cleanly left-to-right!
+        struct PlacedEquip {
+            cy: i32,
+            left_x: i32,
+            right_x: i32,
+            flow_var: Option<String>,
+        }
+        let mut placed_stages: Vec<Vec<PlacedEquip>> = Vec::new();
+        let mut pipe_nodes: Vec<HmiNode> = Vec::new();
+        let mut equip_nodes: Vec<HmiNode> = Vec::new();
+
+        let stage_count = active_stages.len().max(1) as i32;
+        for (s_idx, (_, items)) in active_stages.iter().enumerate() {
+            let stage_cx = if stage_count == 1 {
+                mimic_left + mimic_w / 2
+            } else {
+                mimic_left + 76 + (s_idx as i32) * (mimic_w - 152) / (stage_count - 1)
+            };
+            let stacked = items.len() > 1;
+            let dims: Vec<(i32, i32)> = items
+                .iter()
+                .map(|eq| equip_dims(eq.symbol, stacked))
+                .collect();
+            let total_h: i32 = dims.iter().map(|(_, h)| *h).sum::<i32>()
+                + STAGE_V_GAP * (items.len().saturating_sub(1) as i32);
+            let mut cursor_y = mimic_cy - total_h / 2;
+            let mut placed_in_stage = Vec::new();
+            for (i_idx, eq) in items.iter().enumerate() {
+                let (ew, eh) = dims[i_idx];
+                let ey = cursor_y;
+                let cy = ey + eh / 2;
+                cursor_y += eh + STAGE_V_GAP;
+                let ex = stage_cx - ew / 2;
+
+                let mut props = BTreeMap::new();
+                props.insert(
+                    "label".to_string(),
+                    serde_json::Value::String(eq.label.clone()),
                 );
-                let key = if is_alarmish(&v.name) { "alarm" } else { "on" };
-                n.bind.insert(key.into(), HmiBinding::Var(v.name.clone()));
-                n
+                if let Some(u) = &eq.unit {
+                    props.insert("unit".to_string(), serde_json::Value::String(u.clone()));
+                }
+                let mut node = mk(
+                    unique_id(format!(
+                        "flow_{}_{}",
+                        eq.symbol,
+                        eq.raw_name.to_ascii_lowercase()
+                    )),
+                    HmiNodeKind::Symbol {
+                        symbol: eq.symbol.into(),
+                        props,
+                    },
+                    ex,
+                    ey,
+                    ew,
+                    eh,
+                );
+                node.bind
+                    .insert(eq.bind_key.into(), HmiBinding::Var(eq.bind_var.clone()));
+                if let Some(alm) = &eq.alarm_var {
+                    let alm_key = if eq.symbol == "tank" {
+                        "alarm"
+                    } else {
+                        "fault"
+                    };
+                    node.bind
+                        .insert(alm_key.into(), HmiBinding::Var(alm.clone()));
+                }
+                equip_nodes.push(node);
+                placed_in_stage.push(PlacedEquip {
+                    cy,
+                    left_x: ex,
+                    right_x: ex + ew,
+                    flow_var: eq.drives_flow.then(|| eq.bind_var.clone()),
+                });
+            }
+            placed_stages.push(placed_in_stage);
+        }
+
+        // Connect adjacent stages with crisp rounded orthogonal animated pipes!
+        for pair in placed_stages.windows(2) {
+            let left_stage = &pair[0];
+            let right_stage = &pair[1];
+            for (li, src) in left_stage.iter().enumerate() {
+                for (ri, dst) in right_stage.iter().enumerate() {
+                    // Connect 1:1 when counts match, or fan-in/fan-out cleanly.
+                    if left_stage.len() == right_stage.len() && li != ri {
+                        continue;
+                    }
+                    let x0 = src.right_x + 4;
+                    let y0 = src.cy;
+                    let x1 = dst.left_x - 4;
+                    let y1 = dst.cy;
+                    if x1 <= x0 + 8 {
+                        continue;
+                    }
+                    const PIPE_PAD_Y: i32 = 8;
+                    let bx = x0.min(x1);
+                    let by = y0.min(y1) - PIPE_PAD_Y;
+                    let bw = (x1 - x0).abs().max(8);
+                    let bh = (y1 - y0).abs() + 2 * PIPE_PAD_Y;
+                    let mid = (x1 - x0) / 2;
+                    let pts = if (y1 - y0).abs() <= 2 {
+                        vec![[0, bh / 2], [bw, bh / 2]]
+                    } else {
+                        vec![[0, y0 - by], [mid, y0 - by], [mid, y1 - by], [bw, y1 - by]]
+                    };
+                    let mut p_props = BTreeMap::new();
+                    p_props.insert(
+                        "stroke".to_string(),
+                        serde_json::Value::String("var(--hmi-line)".into()),
+                    );
+                    p_props.insert("stroke_width".to_string(), serde_json::json!(4));
+                    p_props.insert("radius".to_string(), serde_json::json!(8));
+                    p_props.insert("arrow".to_string(), serde_json::json!(true));
+                    p_props.insert("casing".to_string(), serde_json::json!(true));
+
+                    let mut pipe = mk(
+                        unique_id(format!("pipe_{li}_{ri}")),
+                        HmiNodeKind::Shape {
+                            shape: project::HmiShapeKind::Polyline,
+                            points: pts,
+                            props: p_props,
+                        },
+                        bx,
+                        by,
+                        bw,
+                        bh,
+                    );
+                    if let Some(fv) = src.flow_var.as_ref().or(dst.flow_var.as_ref()) {
+                        pipe.bind.insert("flow".into(), HmiBinding::Var(fv.clone()));
+                    }
+                    pipe_nodes.push(pipe);
+                }
+            }
+        }
+
+        // Draw pipes before equipment symbols so equipment cleanly caps pipe endpoints.
+        children.extend(pipe_nodes);
+        children.extend(equip_nodes);
+
+        // Right-hand ISA-101 moving analog indicators (PV + SP) inside the overview card.
+        if has_kpis {
+            let kpi_start_x = if equip_candidates.is_empty() {
+                PAD + 36
+            } else {
+                mimic_right + 12
+            };
+            if !equip_candidates.is_empty() {
+                // Quiet vertical divider between flow mimic and KPI meters.
+                children.push(mk(
+                    unique_id("div_flow_kpi".into()),
+                    HmiNodeKind::Shape {
+                        shape: project::HmiShapeKind::Line,
+                        points: vec![[0, 0], [0, flow_h - 44]],
+                        props: BTreeMap::from([
+                            (
+                                "stroke".to_string(),
+                                serde_json::Value::String("var(--hmi-faint)".into()),
+                            ),
+                            ("stroke_width".to_string(), serde_json::json!(1)),
+                        ]),
+                    },
+                    mimic_right,
+                    flow_y + 24,
+                    4,
+                    flow_h - 44,
+                ));
+            }
+            let kpi_y = mimic_cy - 98;
+            for (ki, kpi) in kpis_to_show.iter().enumerate() {
+                let kx = kpi_start_x + (ki as i32) * 114;
+                let span = kpi.max - kpi.min;
+                let mut props = BTreeMap::new();
+                props.insert("label".into(), serde_json::Value::String(kpi.label.clone()));
+                if let Some(u) = &kpi.unit {
+                    props.insert("unit".into(), serde_json::Value::String(u.clone()));
+                }
+                props.insert("min".into(), serde_json::json!(kpi.min));
+                props.insert("max".into(), serde_json::json!(kpi.max));
+                props.insert("lo".into(), serde_json::json!(kpi.min + span * 0.15));
+                props.insert("hi".into(), serde_json::json!(kpi.min + span * 0.85));
+                let mut node = mk(
+                    unique_id(format!(
+                        "kpi_{}",
+                        kpi.bind_var.replace('.', "_").to_ascii_lowercase()
+                    )),
+                    HmiNodeKind::Symbol {
+                        symbol: "analog".into(),
+                        props,
+                    },
+                    kx,
+                    kpi_y,
+                    104,
+                    196,
+                );
+                node.bind
+                    .insert("value".into(), HmiBinding::Var(kpi.bind_var.clone()));
+                if let Some(sp) = &kpi.sp_var {
+                    node.bind.insert("sp".into(), HmiBinding::Var(sp.clone()));
+                }
+                children.push(node);
+            }
+        }
+
+        content_top = flow_y + flow_h + 20;
+    }
+
+    // ---- Zone 3: Framed 3-Column POU & Device Control Cards ----------
+    let mut col_bottom = [content_top; COLS];
+    let mut trend_candidates: Vec<(String, Option<String>)> = Vec::new();
+    let mut seen_trend = std::collections::HashSet::new();
+
+    for p in &pous {
+        let col = (0..COLS).min_by_key(|&c| col_bottom[c]).unwrap_or(0);
+        let card_x = PAD + (col as i32) * (COL_W + COL_GAP);
+        let card_y = col_bottom[col];
+        let row_x = card_x + CARD_PAD;
+        let slug = p.pou_path.replace('/', "_");
+
+        let mut card_rows: Vec<HmiNode> = Vec::new();
+        let mut y = card_y + CARD_PAD + SECTION_HEAD;
+
+        for v in p.vars.iter().take(14) {
+            if v.direction == "fb_instance" {
+                continue;
+            }
+            let meta = lookup_meta(&p.apps, &v.name);
+            let id = unique_id(format!("{}_{}", slug, v.name.to_ascii_lowercase()));
+            let bind_var = bind_spelling(&p.apps, &v.name);
+            let upper = v.type_name.to_ascii_uppercase();
+            let node = if upper.starts_with("BOOL") {
+                if is_commandish_bool(&v.name, &v.direction) {
+                    let mut n = mk(
+                        id,
+                        HmiNodeKind::Symbol {
+                            symbol: "switch".into(),
+                            props: BTreeMap::from([(
+                                "label".to_string(),
+                                serde_json::Value::String(
+                                    meta.and_then(|m| m.description.clone())
+                                        .unwrap_or_else(|| v.name.clone()),
+                                ),
+                            )]),
+                        },
+                        row_x,
+                        y,
+                        ROW_W,
+                        28,
+                    );
+                    n.bind
+                        .insert("on".into(), HmiBinding::Var(bind_var.clone()));
+                    n.action.insert(
+                        "tap".into(),
+                        HmiAction::Toggle {
+                            variable: bind_var,
+                            confirm: true,
+                        },
+                    );
+                    n
+                } else {
+                    let mut n = mk(
+                        id,
+                        HmiNodeKind::Symbol {
+                            symbol: "indicator".into(),
+                            props: BTreeMap::from([(
+                                "label".to_string(),
+                                serde_json::Value::String(
+                                    meta.and_then(|m| m.description.clone())
+                                        .unwrap_or_else(|| v.name.clone()),
+                                ),
+                            )]),
+                        },
+                        row_x,
+                        y,
+                        ROW_W,
+                        24,
+                    );
+                    let key = if is_alarmish(&v.name) { "alarm" } else { "on" };
+                    n.bind.insert(key.into(), HmiBinding::Var(bind_var));
+                    n
+                }
             } else if numericish(&v.type_name) && is_setpointish(&v.name) {
                 let mut n = mk(
                     id,
@@ -847,17 +1498,17 @@ fn build_generated(store: &ProjectStore, title: &str) -> Result<HmiDoc, ApiError
                         ),
                         unit: meta.and_then(|m| m.unit.clone()),
                     },
-                    sec_x,
+                    row_x,
                     y,
-                    COL_W,
+                    ROW_W,
                     28,
                 );
                 n.bind
-                    .insert("value".into(), HmiBinding::Var(v.name.clone()));
+                    .insert("value".into(), HmiBinding::Var(bind_var.clone()));
                 n.action.insert(
                     "commit".into(),
                     HmiAction::SetValue {
-                        variable: v.name.clone(),
+                        variable: bind_var,
                         min: meta.and_then(|m| m.min),
                         max: meta.and_then(|m| m.max),
                         confirm: true,
@@ -865,41 +1516,66 @@ fn build_generated(store: &ProjectStore, title: &str) -> Result<HmiDoc, ApiError
                 );
                 n
             } else if numericish(&v.type_name) {
-                trend_candidates.push(v.name.clone());
+                if seen_trend.insert(bind_var.clone()) {
+                    trend_candidates
+                        .push((bind_var.clone(), meta.and_then(|m| m.description.clone())));
+                }
                 let mut n = mk(
                     id,
                     HmiNodeKind::Value {
-                        // Description promotes to the label, same as the
-                        // Input branch above and the equipment section.
                         label: Some(
                             meta.and_then(|m| m.description.clone())
                                 .unwrap_or_else(|| v.name.clone()),
                         ),
                         unit: meta.and_then(|m| m.unit.clone()),
                     },
-                    sec_x,
+                    row_x,
                     y,
-                    COL_W,
+                    ROW_W,
                     24,
                 );
-                n.bind
-                    .insert("value".into(), HmiBinding::Var(v.name.clone()));
+                n.bind.insert("value".into(), HmiBinding::Var(bind_var));
                 n
             } else {
                 continue;
             };
-            node.y = y;
-            children.push(node);
+            card_rows.push(node);
             y += ROW_H;
         }
-        col_bottom[col] = y + PAD;
+
+        if card_rows.is_empty() {
+            continue;
+        }
+        let card_h = (y - card_y) + 8;
+        children.push(mk(
+            unique_id(format!("card_{slug}")),
+            HmiNodeKind::Shape {
+                shape: project::HmiShapeKind::Rect,
+                points: vec![],
+                props: card_props(),
+            },
+            card_x,
+            card_y,
+            COL_W,
+            card_h,
+        ));
+        children.push(mk(
+            unique_id(format!("sec_{slug}")),
+            HmiNodeKind::Text {
+                text: p.pou_path.clone(),
+                style: project::HmiTextStyle::Section,
+                props: BTreeMap::new(),
+            },
+            row_x,
+            card_y + CARD_PAD,
+            ROW_W,
+            20,
+        ));
+        children.extend(card_rows);
+        col_bottom[col] = card_y + card_h + 20;
     }
 
-    // Equipment sections (device-aware generation, RFC #33-A-L1): one
-    // section per device the iomap wires, listing its mapped variables —
-    // inputs read as process values, outputs echo the commanded state.
-    // Deterministic like the POU sections; masonry continues in the same
-    // columns.
+    // Device I/O cards (iomap-backed) in the same 3-column framed grid.
     if !iomap.mappings.is_empty() {
         for dev in store.list_devices()? {
             let mapped: Vec<&project::Mapping> = iomap
@@ -911,48 +1587,39 @@ fn build_generated(store: &ProjectStore, title: &str) -> Result<HmiDoc, ApiError
                 continue;
             }
             let col = (0..COLS).min_by_key(|&c| col_bottom[c]).unwrap_or(0);
-            let sec_x = PAD + (col as i32) * (COL_W + PAD);
-            let mut y = col_bottom[col];
+            let card_x = PAD + (col as i32) * (COL_W + COL_GAP);
+            let card_y = col_bottom[col];
+            let row_x = card_x + CARD_PAD;
             let proto = format!("{:?}", dev.config.protocol()).to_lowercase();
-            children.push(mk(
-                unique_id(format!("sec_dev_{}", dev.name)),
-                HmiNodeKind::Text {
-                    text: format!("{} · {proto}", dev.name),
-                    style: project::HmiTextStyle::Section,
-                    props: BTreeMap::new(),
-                },
-                sec_x,
-                y,
-                COL_W,
-                24,
-            ));
-            y += SECTION_HEAD;
+
+            let mut dev_rows: Vec<HmiNode> = Vec::new();
+            let mut y = card_y + CARD_PAD + SECTION_HEAD;
             for m in mapped.iter().take(14) {
                 let id = unique_id(format!(
                     "dev_{}_{}",
                     dev.name,
                     m.variable.to_ascii_lowercase()
                 ));
-                // Qualified name: resolves exactly on multi-PROGRAM runs,
-                // and the tail rule still matches on single-PROGRAM ones.
                 let bind_name = format!("{}.{}", m.application, m.variable);
                 let is_bool = var_types
                     .get(&m.variable)
                     .map(|t| t.to_ascii_uppercase().starts_with("BOOL"))
                     .unwrap_or(false);
-                let mut node = if is_bool {
+                let node = if is_bool {
                     let mut n = mk(
                         id,
                         HmiNodeKind::Symbol {
                             symbol: "indicator".into(),
                             props: BTreeMap::from([(
                                 "label".to_string(),
-                                serde_json::Value::String(m.variable.clone()),
+                                serde_json::Value::String(
+                                    m.description.clone().unwrap_or_else(|| m.variable.clone()),
+                                ),
                             )]),
                         },
-                        sec_x,
+                        row_x,
                         y,
-                        COL_W,
+                        ROW_W,
                         24,
                     );
                     let key = if is_alarmish(&m.variable) {
@@ -971,29 +1638,64 @@ fn build_generated(store: &ProjectStore, title: &str) -> Result<HmiDoc, ApiError
                             ),
                             unit: m.unit.clone(),
                         },
-                        sec_x,
+                        row_x,
                         y,
-                        COL_W,
+                        ROW_W,
                         24,
                     );
                     n.bind.insert("value".into(), HmiBinding::Var(bind_name));
                     n
                 };
-                node.y = y;
-                children.push(node);
+                dev_rows.push(node);
                 y += ROW_H;
             }
-            col_bottom[col] = y + PAD;
+            let card_h = (y - card_y) + 8;
+            children.push(mk(
+                unique_id(format!("card_dev_{}", dev.name)),
+                HmiNodeKind::Shape {
+                    shape: project::HmiShapeKind::Rect,
+                    points: vec![],
+                    props: card_props(),
+                },
+                card_x,
+                card_y,
+                COL_W,
+                card_h,
+            ));
+            children.push(mk(
+                unique_id(format!("sec_dev_{}", dev.name)),
+                HmiNodeKind::Text {
+                    text: format!("{} · {proto}", dev.name),
+                    style: project::HmiTextStyle::Section,
+                    props: BTreeMap::new(),
+                },
+                row_x,
+                card_y + CARD_PAD,
+                ROW_W,
+                20,
+            ));
+            children.extend(dev_rows);
+            col_bottom[col] = card_y + card_h + 20;
         }
     }
 
-    if !trend_candidates.is_empty() {
+    // ---- Zone 4: Bottom Telemetry & Alarm Dock (guaranteed non-overlapping) ---
+    let mut dock_y = col_bottom.into_iter().max().unwrap_or(content_top);
+    let has_alarms = store
+        .read_alarms()
+        .map(|cfg| !cfg.alarms.is_empty())
+        .unwrap_or(false);
+    let has_trend = !trend_candidates.is_empty();
+
+    if has_trend && has_alarms {
+        let trend_w = 760;
+        let alm_w = INNER_W - trend_w - COL_GAP; // 450
         let series: Vec<HmiSeries> = trend_candidates
             .iter()
-            .take(2)
-            .map(|v| HmiSeries {
+            .take(3)
+            .map(|(v, lbl)| HmiSeries {
                 variable: v.clone(),
-                label: None,
+                label: lbl.clone(),
             })
             .collect();
         children.push(mk(
@@ -1003,12 +1705,66 @@ fn build_generated(store: &ProjectStore, title: &str) -> Result<HmiDoc, ApiError
                 window_s: 300,
             },
             PAD,
-            560,
-            1280 - 2 * PAD,
+            dock_y,
+            trend_w,
+            220,
+        ));
+        children.push(mk(
+            unique_id("alarm_list".into()),
+            HmiNodeKind::Alarmlist { max_rows: 8 },
+            PAD + trend_w + COL_GAP,
+            dock_y,
+            alm_w,
+            220,
+        ));
+        dock_y += 220 + 20;
+    } else if has_trend {
+        let series: Vec<HmiSeries> = trend_candidates
+            .iter()
+            .take(3)
+            .map(|(v, lbl)| HmiSeries {
+                variable: v.clone(),
+                label: lbl.clone(),
+            })
+            .collect();
+        children.push(mk(
+            unique_id("trend_main".into()),
+            HmiNodeKind::Trend {
+                series,
+                window_s: 300,
+            },
+            PAD,
+            dock_y,
+            INNER_W,
+            220,
+        ));
+        dock_y += 220 + 20;
+    } else if has_alarms {
+        children.push(mk(
+            unique_id("alarm_list".into()),
+            HmiNodeKind::Alarmlist { max_rows: 8 },
+            PAD,
+            dock_y,
+            INNER_W,
             200,
         ));
+        dock_y += 200 + 20;
     }
 
+    if let Ok((Some(op), _)) = store.read_operation_policy() {
+        children.push(mk(
+            unique_id(format!("op_{}", op.id)),
+            HmiNodeKind::Operation { group: op.id },
+            PAD,
+            dock_y,
+            INNER_W,
+            260,
+        ));
+        dock_y += 260 + 20;
+    }
+
+    // Dynamically expand canvas height so nothing ever clips or overlaps.
+    doc.grid.h = (dock_y + 4).max(800) as u32;
     if let HmiNodeKind::Group {
         children: root_children,
         ..
@@ -1302,5 +2058,136 @@ mod tests {
         assert_eq!(hits("declared as an input"), vec!["w_input"]);
         assert_eq!(hits("is not a screen"), vec!["n_dangling"]);
         assert!(issues.iter().all(|i| i.severity == "warning"), "{issues:?}");
+    }
+
+    #[test]
+    fn generate_synthesizes_process_flow_with_pipes_and_dynamic_height() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        std::fs::write(
+            dir.path().join("p/pous/tank_ctrl.st"),
+            "PROGRAM tank_ctrl\nVAR\n  inlet_pump_cmd : BOOL;\n  inlet_pump_fb : BOOL;\n  agitator_on : BOOL;\n  tank_level : REAL;\n  tank_level_sp : REAL;\n  temp_c : REAL;\n  temp_sp : REAL;\n  outlet_valve : BOOL;\n  level_hh : BOOL;\n  auto_cmd : BOOL;\nEND_VAR\ntank_level := tank_level_sp;\nEND_PROGRAM\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("p/alarms.toml"),
+            "[[alarms]]\nid = \"level_high\"\nvariable = \"tank_level\"\ncondition = \"gt\"\nlimit = 90.0\nseverity = \"critical\"\nmessage = \"Tank level high\"\n",
+        )
+        .unwrap();
+
+        let doc = build_generated(&store, "Tank Overview").unwrap();
+        assert_eq!(structural_errors(&validate_hmi(&doc)), None);
+        let HmiNodeKind::Group { children, .. } = &doc.root.kind else {
+            panic!("root must be group");
+        };
+
+        // Process flow mimic synthesized: pump -> tank -> valve connected by polyline pipes!
+        assert!(
+            children
+                .iter()
+                .any(|n| matches!(&n.kind, HmiNodeKind::Symbol { symbol, .. } if symbol == "pump")),
+            "expected pump symbol in process flow"
+        );
+        assert!(
+            children
+                .iter()
+                .any(|n| matches!(&n.kind, HmiNodeKind::Symbol { symbol, .. } if symbol == "tank")),
+            "expected tank symbol in process flow"
+        );
+        assert!(
+            children.iter().any(
+                |n| matches!(&n.kind, HmiNodeKind::Symbol { symbol, .. } if symbol == "valve")
+            ),
+            "expected valve symbol in process flow"
+        );
+        assert!(
+            children.iter().any(|n| matches!(
+                &n.kind,
+                HmiNodeKind::Shape {
+                    shape: project::HmiShapeKind::Polyline,
+                    ..
+                }
+            ) && n.bind.contains_key("flow")),
+            "expected animated flow-bound polyline pipe connecting stages"
+        );
+        assert!(
+            children.iter().any(
+                |n| matches!(&n.kind, HmiNodeKind::Symbol { symbol, .. } if symbol == "analog")
+                    && n.bind.contains_key("sp")
+            ),
+            "expected ISA-101 moving analog indicator with paired setpoint"
+        );
+        assert!(
+            children
+                .iter()
+                .any(|n| matches!(&n.kind, HmiNodeKind::Alarmlist { .. })),
+            "expected alarmlist when alarms.toml has definitions"
+        );
+
+        // Paired `inlet_pump_cmd` + `inlet_pump_fb` collapse to ONE pump symbol.
+        let pump_count = children
+            .iter()
+            .filter(|n| matches!(&n.kind, HmiNodeKind::Symbol { symbol, .. } if symbol == "pump"))
+            .count();
+        assert_eq!(
+            pump_count, 1,
+            "expected cmd+fb pair to deduplicate to 1 pump"
+        );
+
+        // All flow equipment stays inside `card_process_flow` and never overlaps siblings.
+        let card = children
+            .iter()
+            .find(|n| n.id == "card_process_flow")
+            .expect("card_process_flow");
+        let flow_items: Vec<&HmiNode> = children
+            .iter()
+            .filter(|n| n.id.starts_with("flow_"))
+            .collect();
+        for a in &flow_items {
+            assert!(
+                a.x >= card.x
+                    && a.y >= card.y
+                    && a.x + a.w <= card.x + card.w
+                    && a.y + a.h <= card.y + card.h,
+                "flow node {} ({},{},{}x{}) escapes card ({},{},{}x{})",
+                a.id,
+                a.x,
+                a.y,
+                a.w,
+                a.h,
+                card.x,
+                card.y,
+                card.w,
+                card.h
+            );
+        }
+        for i in 0..flow_items.len() {
+            for j in (i + 1)..flow_items.len() {
+                let (a, b) = (flow_items[i], flow_items[j]);
+                let overlaps =
+                    a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+                assert!(!overlaps, "flow nodes {} and {} overlap!", a.id, b.id);
+            }
+        }
+
+        // Every node stays strictly within the declared grid bounds (zero overflow!).
+        for n in children {
+            assert!(
+                n.x >= 0 && n.x + n.w <= doc.grid.w as i32,
+                "node {} overflows width: x={}, w={}, grid.w={}",
+                n.id,
+                n.x,
+                n.w,
+                doc.grid.w
+            );
+            assert!(
+                n.y >= 0 && n.y + n.h <= doc.grid.h as i32,
+                "node {} overflows height: y={}, h={}, grid.h={}",
+                n.id,
+                n.y,
+                n.h,
+                doc.grid.h
+            );
+        }
     }
 }

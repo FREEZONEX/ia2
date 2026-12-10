@@ -38,6 +38,17 @@ const BASE_KINDS: {
   { label: "nav", make: () => ({ type: "nav", label: "Detail", target: "" }), w: 120, h: 32 },
   { label: "rect", make: () => ({ type: "shape", shape: "rect", points: [] }), w: 160, h: 100 },
   { label: "ellipse", make: () => ({ type: "shape", shape: "ellipse", points: [] }), w: 100, h: 100 },
+  {
+    label: "polyline (pipe)",
+    make: () => ({
+      type: "shape",
+      shape: "polyline",
+      points: [[0, 16], [80, 16], [80, 48], [160, 48]],
+      props: { stroke: "var(--hmi-line)", stroke_width: 4, radius: 8, arrow: true, casing: true },
+    }),
+    w: 160,
+    h: 64,
+  },
 ]
 
 export function HmiPalette({
@@ -317,7 +328,7 @@ function TextField({
   const commit = () => edits.commitField(key)
   return (
     <label className={compact ? "flex items-center gap-1" : "flex items-center gap-1.5"}>
-      <span className={compact ? "w-3 font-mono text-xs text-muted-foreground" : "w-10 shrink-0 font-mono text-xs text-muted-foreground"}>
+      <span className={compact ? "w-3 font-mono text-xs text-muted-foreground" : "w-14 shrink-0 truncate font-mono text-xs text-muted-foreground"} title={label}>
         {label}
       </span>
       <input
@@ -386,15 +397,26 @@ function TypeFields({
       const stroke = typeof node.props["stroke"] === "string" ? (node.props["stroke"] as string) : ""
       const sw =
         typeof node.props["stroke_width"] === "number" ? String(node.props["stroke_width"]) : ""
+      const rx =
+        typeof node.props["radius"] === "number"
+          ? String(node.props["radius"])
+          : typeof node.props["rx"] === "number"
+            ? String(node.props["rx"])
+            : ""
+      const isLine = node.shape === "line" || node.shape === "polyline"
+      const arrow = node.props["arrow"] === true
+      const casing = node.props["casing"] === true
       return (
         <Section label="Shape">
           <div className="space-y-1.5">
-            <TextField
-              label="fill"
-              value={fill}
-              placeholder="ok | warn | #hex | empty"
-              toPatch={(v) => ({ props: { fill: v || null } })}
-            />
+            {!isLine && (
+              <TextField
+                label="fill"
+                value={fill}
+                placeholder="ok | warn | #hex | empty"
+                toPatch={(v) => ({ props: { fill: v || null } })}
+              />
+            )}
             <TextField
               label="stroke"
               value={stroke}
@@ -410,6 +432,17 @@ function TypeFields({
                 return { props: { stroke_width: v === "" || !Number.isFinite(n) ? null : n } }
               }}
             />
+            <TextField
+              label="radius"
+              value={rx}
+              placeholder="px"
+              toPatch={(v) => {
+                const n = Number(v)
+                const key = isLine ? "radius" : "rx"
+                return { props: { [key]: v === "" || !Number.isFinite(n) ? null : n } }
+              }}
+            />
+            {isLine && <ShapeFlagCheckboxes arrow={arrow} casing={casing} />}
           </div>
         </Section>
       )
@@ -455,6 +488,15 @@ function TypeFields({
     case "symbol": {
       const label = typeof node.props["label"] === "string" ? (node.props["label"] as string) : ""
       const unit = typeof node.props["unit"] === "string" ? (node.props["unit"] as string) : ""
+      const color = typeof node.props["color"] === "string" ? (node.props["color"] as string) : ""
+      const orientation = typeof node.props["orientation"] === "string" ? (node.props["orientation"] as string) : ""
+      const numStr = (k: string) => (typeof node.props[k] === "number" ? String(node.props[k]) : "")
+      const hasRange = ["analog", "bar", "gauge", "tank"].includes(node.symbol)
+      const hasOrient = ["valve", "pipe", "bar"].includes(node.symbol)
+      const toOptNum = (key: string) => (v: string) => {
+        const n = Number(v)
+        return { props: { [key]: v.trim() === "" || !Number.isFinite(n) ? null : n } }
+      }
       return (
         <Section label="Symbol props">
           <div className="space-y-1.5">
@@ -467,6 +509,28 @@ function TypeFields({
               label="unit"
               value={unit}
               toPatch={(v) => ({ props: { unit: v || null } })}
+            />
+            {hasRange && (
+              <div className="grid grid-cols-2 gap-1.5">
+                <TextField compact label="min" value={numStr("min")} placeholder="0" toPatch={toOptNum("min")} />
+                <TextField compact label="max" value={numStr("max")} placeholder="100" toPatch={toOptNum("max")} />
+                <TextField compact label="lo" value={numStr("lo")} placeholder="band" toPatch={toOptNum("lo")} />
+                <TextField compact label="hi" value={numStr("hi")} placeholder="band" toPatch={toOptNum("hi")} />
+              </div>
+            )}
+            {hasOrient && (
+              <TextField
+                label="orient"
+                value={orientation}
+                placeholder="h | v"
+                toPatch={(v) => ({ props: { orientation: v.trim() || null } })}
+              />
+            )}
+            <TextField
+              label="color"
+              value={color}
+              placeholder="token | #hex"
+              toPatch={(v) => ({ props: { color: v.trim() || null } })}
             />
           </div>
         </Section>
@@ -519,7 +583,9 @@ function BindingsEditor({ node }: { node: HmiNode }) {
       button: ["on", "enable"],
       symbol: symbolBindKeys(node),
       text: ["text", "color"],
-      shape: ["fill", "stroke"],
+      shape: node.type === "shape" && (node.shape === "line" || node.shape === "polyline")
+        ? ["flow", "stroke"]
+        : ["fill", "stroke"],
       trend: [],
       alarmbar: [],
       alarmlist: [],
@@ -709,3 +775,37 @@ function ActionsEditor({
   )
 }
 export type { HmiBinding }
+
+function ShapeFlagCheckboxes({
+  arrow,
+  casing,
+}: {
+  arrow: boolean
+  casing: boolean
+}) {
+  const { base, node, edits } = useInspectorEdit()
+  const toggle = (key: "arrow" | "casing", next: boolean) => {
+    const intent = nodeIntent(node, () => ({ props: { [key]: next } }))
+    if (intent) edits.enqueue(base, intent)
+  }
+  return (
+    <div className="flex items-center gap-3 pt-0.5 text-xs text-muted-foreground">
+      <label className="flex items-center gap-1">
+        <input
+          type="checkbox"
+          checked={arrow}
+          onChange={(e) => toggle("arrow", e.target.checked)}
+        />
+        arrow
+      </label>
+      <label className="flex items-center gap-1">
+        <input
+          type="checkbox"
+          checked={casing}
+          onChange={(e) => toggle("casing", e.target.checked)}
+        />
+        pipe casing
+      </label>
+    </div>
+  )
+}

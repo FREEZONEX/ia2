@@ -7,6 +7,7 @@ import {
   type NodePath,
 } from "@/lib/ld-edit"
 import type { LdNode } from "@/types/generated/LdNode"
+import type { LdOperand } from "@/types/generated/LdOperand"
 import type { LdProgram } from "@/types/generated/LdProgram"
 import type { Selection } from "./selection"
 import { CELL_W, CELL_H, measure } from "./layout"
@@ -23,24 +24,47 @@ interface NodeRenderProps {
   selection: Selection
   readOnly: boolean
   liveValues: LiveReadings | null
+  /** Upstream rail power entering this subtree from the left.
+   *  Defaults to `liveValues ? true : null` at the left power bus. */
+  powerIn?: boolean | null
   onSelect: (s: Selection) => void
   onCommit: (transform: (prog: LdProgram) => LdProgram) => void
 }
 
+/** Combine incoming rail power with a local node's conduction state:
+ *   - If upstream is dead (`false`), downstream power is always `false`.
+ *   - If local is dead (`false`), output is `false`.
+ *   - Only `true && true` energizes downstream (`true`).
+ *   - Otherwise `null` (unknown, e.g. unpublished timer pin — never falsely dead). */
+function combinePower(
+  incoming: boolean | null,
+  local: boolean | null,
+): boolean | null {
+  if (incoming === false || local === false) return false
+  if (incoming === true && local === true) return true
+  return null
+}
+
+function liveOperandBadge(
+  op: LdOperand,
+  liveValues: LiveReadings | null,
+): string | null {
+  if (!liveValues || op.kind !== "var") return null
+  const num = liveValues.number(op.name)
+  if (num === null) return null
+  return Number.isInteger(num) ? String(num) : num.toFixed(1)
+}
+
 export function RenderNode(props: NodeRenderProps) {
   const { node, path, x, y, cols, rows, rungIdx, selection, liveValues, onSelect } = props
+  const powerIn = props.powerIn !== undefined ? props.powerIn : liveValues ? true : null
   const midY = y + ((rows - 1) * CELL_H) / 2 + CELL_H / 2
   const selected =
     selection?.kind === "node" &&
     selection.rungIdx === rungIdx &&
     pathsEqual(selection.path, path)
-  // Power state of this whole sub-tree. Drives glyph colouring; child
-  // recursions compute their own. Null means no live reading for it —
-  // nothing running here, or a value the runtime does not publish — and
-  // renders static.
-  const powered = liveValues
-    ? evaluateNode(node, liveValues)
-    : null
+  const localPowered = liveValues ? evaluateNode(node, liveValues) : null
+  const powered = combinePower(powerIn, localPowered)
 
   const click = () => onSelect(selected ? null : { kind: "node", rungIdx, path })
 
@@ -55,6 +79,7 @@ export function RenderNode(props: NodeRenderProps) {
           negated={node.negated}
           selected={selected}
           powered={powered}
+          closedOnly={localPowered === true && powerIn === false}
           onClick={click}
         />
       )
@@ -70,7 +95,13 @@ export function RenderNode(props: NodeRenderProps) {
           onClick={click}
         />
       )
-    case "compare":
+    case "compare": {
+      const leftLive = liveOperandBadge(node.left, liveValues)
+      const rightLive = liveOperandBadge(node.right, liveValues)
+      const liveHint =
+        leftLive && rightLive
+          ? `${leftLive} ${comparatorSymbol(node.cmp)} ${rightLive}`
+          : leftLive ?? rightLive
       return (
         <CompareGlyph
           x={x}
@@ -79,11 +110,13 @@ export function RenderNode(props: NodeRenderProps) {
           left={operandText(node.left)}
           cmp={comparatorSymbol(node.cmp)}
           right={operandText(node.right)}
+          liveHint={liveHint}
           selected={selected}
           powered={powered}
           onClick={click}
         />
       )
+    }
     case "fb_call":
       return (
         <FbCallGlyph
@@ -109,6 +142,7 @@ export function RenderNode(props: NodeRenderProps) {
             negated={!node.arg.negated}
             selected={selected}
             powered={powered}
+            closedOnly={localPowered === true && powerIn === false}
             onClick={click}
           />
         )
@@ -122,12 +156,14 @@ export function RenderNode(props: NodeRenderProps) {
             path={[...path, 0]}
             cols={m.cols}
             rows={m.rows}
+            powerIn={powerIn}
           />
           <rect
             x={x + 2}
             y={y + 2}
             width={m.cols * CELL_W - 4}
             height={m.rows * CELL_H - 4}
+            rx={3}
             fill="none"
             className="stroke-muted-foreground"
             strokeWidth={1}
@@ -135,7 +171,7 @@ export function RenderNode(props: NodeRenderProps) {
             vectorEffect="non-scaling-stroke"
           />
           <text
-            x={x + 4}
+            x={x + 5}
             y={y + 12}
             className="fill-muted-foreground"
             fontSize="9"
@@ -161,14 +197,11 @@ export function RenderNode(props: NodeRenderProps) {
         )
       }
       let cursor = x
+      let curPower: boolean | null = powerIn
       const elems: React.ReactNode[] = []
-      // For an AND series, the wire BETWEEN args[k-1] and args[k] is
-      // powered only if every arg up to and including k-1 conducts.
-      // Children render their own glyphs with their own power state;
-      // adjacent contact glyphs already cover the wire pixels via
-      // their internal stroke. So we don't need to inject extra wires
-      // here — the contact's own "lead-in" and "lead-out" sub-lines
-      // already pick up that arg's power state.
+      // True left-to-right power-flow propagation: once an upstream contact
+      // breaks the circuit (`curPower === false`), downstream contacts cannot
+      // falsely light up green.
       node.args.forEach((child, i) => {
         const m = measure(child)
         elems.push(
@@ -180,8 +213,11 @@ export function RenderNode(props: NodeRenderProps) {
             x={cursor}
             cols={m.cols}
             rows={rows}
+            powerIn={curPower}
           />,
         )
+        const childLocal = liveValues ? evaluateNode(child, liveValues) : null
+        curPower = combinePower(curPower, childLocal)
         cursor += m.cols * CELL_W
       })
       return <g>{elems}</g>
@@ -208,12 +244,8 @@ export function RenderNode(props: NodeRenderProps) {
         const m = measure(child)
         const laneY = y + rowCursor * CELL_H
         const laneMidY = laneY + ((m.rows - 1) * CELL_H) / 2 + CELL_H / 2
-        // The per-branch padding wire is powered iff that branch
-        // itself conducts — it's the branch's "tail" extending out
-        // to align with longer siblings.
-        const branchPowered = liveValues
-          ? evaluateNode(child, liveValues)
-          : null
+        const branchLocal = liveValues ? evaluateNode(child, liveValues) : null
+        const branchPowered = combinePower(powerIn, branchLocal)
         elems.push(
           <RenderNode
             key={i}
@@ -224,20 +256,32 @@ export function RenderNode(props: NodeRenderProps) {
             y={laneY}
             cols={cols}
             rows={m.rows}
+            powerIn={powerIn}
           />,
         )
         if (m.cols < cols) {
           elems.push(
-            <line
-              key={`pad-${i}`}
-              x1={inX + m.cols * CELL_W}
-              y1={laneMidY}
-              x2={outX}
-              y2={laneMidY}
-              className={powerClass(branchPowered)}
-              strokeWidth={1}
-              vectorEffect="non-scaling-stroke"
-            />,
+            <g key={`pad-${i}`}>
+              <line
+                x1={inX + m.cols * CELL_W}
+                y1={laneMidY}
+                x2={outX}
+                y2={laneMidY}
+                className={powerClass(branchPowered)}
+                strokeWidth={branchPowered === true ? 2 : 1.5}
+                vectorEffect="non-scaling-stroke"
+              />
+              {branchPowered === true && (
+                <line
+                  x1={inX + m.cols * CELL_W}
+                  y1={laneMidY}
+                  x2={outX}
+                  y2={laneMidY}
+                  className="stroke-background/75 ia2-flow-dash pointer-events-none"
+                  strokeWidth={1.5}
+                />
+              )}
+            </g>,
           )
         }
         rowCursor += m.rows
@@ -246,8 +290,6 @@ export function RenderNode(props: NodeRenderProps) {
       const lastChildRows = measure(node.args[node.args.length - 1]).rows
       const lastY =
         y + (rowCursor - lastChildRows) * CELL_H + lastChildRows * CELL_H - CELL_H / 2
-      // Merge bars: powered if ANY branch is conducting, since the
-      // OR's output is the disjunction.
       elems.push(
         <line
           key="merge-in"
@@ -256,7 +298,7 @@ export function RenderNode(props: NodeRenderProps) {
           x2={inX}
           y2={lastY}
           className={powerClass(powered)}
-          strokeWidth={1}
+          strokeWidth={powered === true ? 2 : 1.5}
           vectorEffect="non-scaling-stroke"
         />,
         <line
@@ -266,7 +308,7 @@ export function RenderNode(props: NodeRenderProps) {
           x2={outX}
           y2={lastY}
           className={powerClass(powered)}
-          strokeWidth={1}
+          strokeWidth={powered === true ? 2 : 1.5}
           vectorEffect="non-scaling-stroke"
         />,
       )

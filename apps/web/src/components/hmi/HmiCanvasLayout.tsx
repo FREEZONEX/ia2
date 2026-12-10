@@ -11,9 +11,10 @@ import { fitCanvasScale, type CanvasMode } from "./canvas-viewport"
 import { SPAWN_STAGGER_MS, type SpawnAnimations } from "./use-hmi-document"
 
 export type BeginHmiMove = (doc: HmiDoc, node: HmiNode) => (x: number, y: number) => void
+export type BeginHmiResize = (doc: HmiDoc, node: HmiNode) => (w: number, h: number) => void
 
 export function HmiCanvasLayout({
-  doc, path, mode, selected, onSelect, beginMove, snapshot, snapshotFresh,
+  doc, path, mode, selected, onSelect, beginMove, beginResize, snapshot, snapshotFresh,
   connected, spawn, history, requestAction, fallback,
 }: {
   doc: HmiDoc | null
@@ -22,6 +23,7 @@ export function HmiCanvasLayout({
   selected: string | null
   onSelect: (id: string | null) => void
   beginMove?: BeginHmiMove
+  beginResize?: BeginHmiResize
   snapshot: VarSnapshot | null
   snapshotFresh: boolean
   connected: boolean
@@ -33,7 +35,7 @@ export function HmiCanvasLayout({
   // The scaled footprint owns scrolling; the transformed document is
   // positioned inside it so its unscaled box cannot create phantom overflow.
   const wrapRef = useRef<HTMLDivElement | null>(null)
-  const [zoom, setZoom] = useState<"fit" | "controls" | number>("fit")
+  const [zoom, setZoom] = useState<"fit" | "fit-width" | "controls" | number>("fit")
   const [viewport, setViewport] = useState({ width: 0, height: 0 })
   const hasScreen = doc !== null && fallback === null
   useEffect(() => {
@@ -50,9 +52,15 @@ export function HmiCanvasLayout({
   }, [hasScreen])
   useEffect(() => { setZoom("fit") }, [path])
   const controlsView = mode === "operate" && zoom === "controls"
-  const fitSelected = !controlsView && typeof zoom !== "number"
+  const fitSelected = !controlsView && zoom === "fit"
+  const fitWidthSelected = !controlsView && zoom === "fit-width"
   const fit = doc ? fitCanvasScale(viewport.width, viewport.height, doc.grid.w, doc.grid.h) : 1
-  const scale = typeof zoom === "number" ? zoom : fit
+  const fitWidth =
+    doc && viewport.width > 0 && doc.grid.w > 0
+      ? Math.min(1, viewport.width / doc.grid.w)
+      : 1
+  const scale =
+    typeof zoom === "number" ? zoom : zoom === "fit-width" ? fitWidth : fit
 
   // ---- drag-to-move (Arrange mode) --------------------------------
   // Gesture data lives in the ref (single source of truth — pointerup may
@@ -71,12 +79,22 @@ export function HmiCanvasLayout({
     commit: (x: number, y: number) => void
   } | null>(null)
   const [dragPos, setDragPos] = useState<{ id: string; x: number; y: number } | null>(null)
+  const resizeRef = useRef<{
+    id: string
+    edge: "e" | "s" | "se"
+    startX: number
+    startY: number
+    origW: number
+    origH: number
+    curW: number
+    curH: number
+    scale: number
+    snap: number
+    commit: (w: number, h: number) => void
+  } | null>(null)
+  const [resizeSize, setResizeSize] = useState<{ id: string; w: number; h: number } | null>(null)
 
   const onNodePointerDown = (n: HmiNode, e: PointerEvent) => {
-    // Selection is an Arrange-mode concept. In Operate a tap is an
-    // ACTION — selecting here used to pop the inspector, reflow the
-    // canvas mid-click, and swallow the click's tap under the moved
-    // layout (real mice lost actions to it, not just automation).
     if (mode !== "arrange") return
     onSelect(n.id)
     if (!doc || !beginMove) return
@@ -84,8 +102,7 @@ export function HmiCanvasLayout({
     try {
       e.currentTarget.setPointerCapture?.(e.pointerId)
     } catch {
-      /* synthetic events (tests) have no active pointer — capture is
-       * an optimisation, not a requirement */
+      /* synthetic events (tests) have no active pointer */
     }
     dragRef.current = {
       id: n.id,
@@ -100,7 +117,43 @@ export function HmiCanvasLayout({
       commit: beginMove(doc, n),
     }
   }
+  const onResizeHandleDown = (n: HmiNode, edge: "e" | "s" | "se", e: PointerEvent) => {
+    if (mode !== "arrange" || !doc || !beginResize) return
+    e.stopPropagation()
+    e.preventDefault()
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId)
+    } catch {
+      /* synthetic events */
+    }
+    const origW = Math.max(24, n.w || 120)
+    const origH = Math.max(16, n.h || 32)
+    resizeRef.current = {
+      id: n.id,
+      edge,
+      startX: e.clientX,
+      startY: e.clientY,
+      origW,
+      origH,
+      curW: origW,
+      curH: origH,
+      scale,
+      snap: Math.max(1, doc.grid.snap),
+      commit: beginResize(doc, n),
+    }
+  }
   const onPointerMove = (e: PointerEvent) => {
+    const r = resizeRef.current
+    if (mode === "arrange" && r) {
+      const dw = r.edge === "s" ? 0 : (e.clientX - r.startX) / r.scale
+      const dh = r.edge === "e" ? 0 : (e.clientY - r.startY) / r.scale
+      const nw = Math.max(24, Math.round((r.origW + dw) / r.snap) * r.snap)
+      const nh = Math.max(16, Math.round((r.origH + dh) / r.snap) * r.snap)
+      r.curW = nw
+      r.curH = nh
+      setResizeSize({ id: r.id, w: nw, h: nh })
+      return
+    }
     const d = dragRef.current
     if (mode !== "arrange" || !d) return
     const nx =
@@ -113,11 +166,18 @@ export function HmiCanvasLayout({
   }
   const cancelDrag = useCallback(() => {
     dragRef.current = null
+    resizeRef.current = null
     setDragPos(null)
+    setResizeSize(null)
   }, [])
   const onPointerUp = () => {
+    const r = resizeRef.current
     const d = dragRef.current
     cancelDrag()
+    if (mode === "arrange" && r && (r.curW !== r.origW || r.curH !== r.origH)) {
+      r.commit(r.curW, r.curH)
+      return
+    }
     if (mode === "arrange" && d && (d.curX !== d.origX || d.curY !== d.origY)) d.commit(d.curX, d.curY)
   }
 
@@ -146,6 +206,8 @@ export function HmiCanvasLayout({
           )}
           <Button size="sm" variant="ghost" aria-pressed={fitSelected} onClick={() => setZoom("fit")}
             title="Fit the whole screen">Fit</Button>
+          <Button size="sm" variant="ghost" aria-pressed={fitWidthSelected} onClick={() => setZoom("fit-width")}
+            title="Fit screen width · scroll vertically">Width</Button>
           <Button size="sm" variant="ghost" aria-pressed={zoom === 1} onClick={() => setZoom(1)}
             title="Actual size · scroll to pan">100%</Button>
           {!controlsView && (
@@ -163,26 +225,67 @@ export function HmiCanvasLayout({
         onPointerCancel={cancelDrag}
         onClick={event => { if (event.target === event.currentTarget) onSelect(null) }}>
         <div data-testid="hmi-footprint" className="relative mx-auto" style={controlsView ? undefined : { width: doc.grid.w * scale, height: doc.grid.h * scale, overflow: "hidden" }}>
-          <div data-testid="hmi-screen" className={cn(controlsView ? "hmi-controls-view" : "absolute left-0 top-0 origin-top-left bg-hmi-canvas", stale && "opacity-60")}
+          <div data-testid="hmi-screen" className={cn(controlsView ? "hmi-controls-view" : "absolute left-0 top-0 origin-top-left bg-hmi-canvas", !controlsView && mode === "arrange" && "ia2-diagram-grid", stale && "opacity-60")}
             style={controlsView ? undefined : { width: doc.grid.w, height: doc.grid.h, transform: `scale(${scale})` }}
             onClick={event => { if (event.target === event.currentTarget) onSelect(null) }}>
             {controlsView && <p className="hmi-controls-empty text-sm text-muted-foreground">This screen has no controls or readings. Choose Fit to see the diagram.</p>}
-            {rootChildren.map((n) => (
-              <HmiCanvasNode
-                key={n.id}
-                node={n}
-                snapshot={snapshot}
-                snapshotFresh={snapshotFresh}
-                spawn={spawn}
-                selected={selected}
-                mode={mode}
-                controlsView={controlsView}
-                dragPos={dragPos}
-                history={history}
-                onPointerDown={onNodePointerDown}
-                onAction={requestAction}
-              />
-            ))}
+            {rootChildren.map((n) => {
+              const effNode =
+                resizeSize && resizeSize.id === n.id
+                  ? { ...n, w: resizeSize.w, h: resizeSize.h }
+                  : n
+              return (
+                <HmiCanvasNode
+                  key={n.id}
+                  node={effNode}
+                  snapshot={snapshot}
+                  snapshotFresh={snapshotFresh}
+                  spawn={spawn}
+                  selected={selected}
+                  mode={mode}
+                  controlsView={controlsView}
+                  dragPos={dragPos}
+                  history={history}
+                  onPointerDown={onNodePointerDown}
+                  onAction={requestAction}
+                />
+              )
+            })}
+            {/* Direct resize grips on the selected node in Arrange mode */}
+            {!controlsView && mode === "arrange" && selected && beginResize && (() => {
+              const hit = findNodeAbs(doc.root, selected, 0, 0)
+              if (!hit) return null
+              const { node: selNode, x: ax, y: ay } = hit
+              const bx = dragPos?.id === selNode.id ? dragPos.x : ax
+              const by = dragPos?.id === selNode.id ? dragPos.y : ay
+              const bw = resizeSize?.id === selNode.id ? resizeSize.w : (selNode.w || 120)
+              const bh = resizeSize?.id === selNode.id ? resizeSize.h : (selNode.h || 32)
+              return (
+                <>
+                  <div
+                    role="presentation"
+                    title="Resize width"
+                    onPointerDown={(e) => onResizeHandleDown(selNode, "e", e)}
+                    className="absolute z-20 size-2.5 cursor-ew-resize rounded-[2px] border border-ring bg-background"
+                    style={{ left: bx + bw - 5, top: by + bh / 2 - 5 }}
+                  />
+                  <div
+                    role="presentation"
+                    title="Resize height"
+                    onPointerDown={(e) => onResizeHandleDown(selNode, "s", e)}
+                    className="absolute z-20 size-2.5 cursor-ns-resize rounded-[2px] border border-ring bg-background"
+                    style={{ left: bx + bw / 2 - 5, top: by + bh - 5 }}
+                  />
+                  <div
+                    role="presentation"
+                    title="Resize element"
+                    onPointerDown={(e) => onResizeHandleDown(selNode, "se", e)}
+                    className="absolute z-20 size-3 cursor-nwse-resize rounded-[2px] border-2 border-ring bg-background"
+                    style={{ left: bx + bw - 6, top: by + bh - 6 }}
+                  />
+                </>
+              )
+            })()}
             {/* Spawn overlays — the dashed sketch frame + glow live outside
                 the element so they're visible while it is still fading in.
                 Coordinates are accumulated to canvas space: a node inside a
