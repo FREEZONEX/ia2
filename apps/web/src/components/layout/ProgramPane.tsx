@@ -1,6 +1,8 @@
 import { FileCode2, Network, Table2, Play, Plus, RotateCcw, Save, Square } from "@/components/ui/icons"
 import { useCallback, useEffect, useRef, useState } from "react"
 
+import { DiagnosticsBanner } from "@/components/editor/DiagnosticsBanner"
+import { NewPouDialog } from "@/components/dialogs/NewPouDialog"
 import { FBDEditor } from "@/components/editor/FBDEditor"
 import { LDEditor } from "@/components/editor/LDEditor"
 import { SFCEditor } from "@/components/editor/SFCEditor"
@@ -35,6 +37,8 @@ export function ProgramPane({ active = true }: { active?: boolean }) {
   const [pending, setPending] = useState<"save" | "run" | "stop" | "schedule" | null>(null)
   const pendingRef = useRef(false)
   const [actionError, setActionError] = useState<string | null>(null)
+  const [problemsOpen, setProblemsOpen] = useState(false)
+  const [revealPos, setRevealPos] = useState<{ line: number; column: number; nonce: number } | null>(null)
   const perform = useCallback(async (action: NonNullable<typeof pending>, operation: () => Promise<void>) => {
     if (pendingRef.current) return
     pendingRef.current = true
@@ -74,6 +78,7 @@ export function ProgramPane({ active = true }: { active?: boolean }) {
       if (!currentPou || !(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "s") return
       event.preventDefault()
       if (!active || document.querySelector('[role="dialog"], [role="alertdialog"]')) return
+      if ((event.target as Element | null)?.closest?.('[aria-label="Monitor"]')) return
       if (isDirty && !isLibrary) void perform("save", saveCurrentPou)
     }
     window.addEventListener("keydown", save, true)
@@ -87,7 +92,17 @@ export function ProgramPane({ active = true }: { active?: boolean }) {
         <EmptyState
           icon={<FileCode2 />}
           title="Open a program"
-          description="Select a POU in the project tree, or use Add POU to create one."
+          description="Select a POU in the project tree, or create a new ST, LD, FBD, or SFC program."
+          actions={
+            <NewPouDialog
+              trigger={
+                <Button size="sm">
+                  <Plus />
+                  New POU
+                </Button>
+              }
+            />
+          }
         />
       </main>
     )
@@ -110,9 +125,14 @@ export function ProgramPane({ active = true }: { active?: boolean }) {
           {isLibrary && <span>Library · Read only</span>}
           {isDirty && <span className="text-warn">Modified</span>}
           {diagnostics.length > 0 && (
-            <span className="text-destructive">
+            <button
+              type="button"
+              onClick={() => setProblemsOpen((v) => !v)}
+              title="Toggle ST compiler problems drawer"
+              className="rounded px-1.5 py-0.5 text-destructive hover:bg-destructive/10"
+            >
               {diagnostics.length} {diagnostics.length === 1 ? "issue" : "issues"}
-            </span>
+            </button>
           )}
           <ScheduleHint
             currentPou={currentPou}
@@ -194,6 +214,19 @@ export function ProgramPane({ active = true }: { active?: boolean }) {
             <TabsTrigger value="variables"><Table2 />Variables</TabsTrigger>
           </TabsList>
           <TabsContent value="source" forceMount className="flex flex-col">
+            {!diagram && problemsOpen && diagnostics.length > 0 && (
+              <DiagnosticsBanner
+                diagnostics={diagnostics}
+                formatLocation={(d) => `line ${d.start_line}:${d.start_column}`}
+                onJump={(d) =>
+                  setRevealPos({
+                    line: d.start_line,
+                    column: d.start_column,
+                    nonce: Date.now(),
+                  })
+                }
+              />
+            )}
             <div className={cn("relative min-h-0 min-w-0 flex-1", sweeping && "pou-sweep")}>
               {declaration?.language === "ld" ? (
                 <LDEditor value={source} onChange={setSource} path={currentPou.path} />
@@ -202,7 +235,13 @@ export function ProgramPane({ active = true }: { active?: boolean }) {
               ) : declaration?.language === "sfc" ? (
                 <SFCEditor value={source} onChange={setSource} path={currentPou.path} />
               ) : (
-                <STEditor value={source} onChange={setSource} diagnostics={diagnostics} spawnTick={spawnTick} />
+                <STEditor
+                  value={source}
+                  onChange={setSource}
+                  diagnostics={diagnostics}
+                  spawnTick={spawnTick}
+                  reveal={revealPos}
+                />
               )}
             </div>
           </TabsContent>

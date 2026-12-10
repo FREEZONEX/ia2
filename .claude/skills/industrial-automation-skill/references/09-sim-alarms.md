@@ -83,7 +83,8 @@ that is exactly why a health gate must read `watchdog_tripped`, not
 liveness.
 Exit 0 = all held · 1 = a step failed, and the report names the step,
 the deadline, and the LAST OBSERVED value ("expected level > 20 within
-6000ms — last observed 3.5") — fix the logic, re-run. Execution stops
+6000ms — last observed 3.5", or hints the available snapshot variable names
+when the requested variable is absent) — fix the logic, re-run. Execution stops
 at the first failed step (later steps depend on earlier state).
 
 The [axis capture fixture](../../../../examples/axis_capture_sim/) uses the

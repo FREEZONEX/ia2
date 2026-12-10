@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react"
-import { Cpu, FileCode2, MonitorDot, Radio, Search } from "@/components/ui/icons"
+import { Cable, Clock, Cpu, FileCode2, MonitorDot, Radio, Search } from "@/components/ui/icons"
 
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { fetchHmis } from "@/lib/api"
@@ -77,8 +77,12 @@ export function QuickOpen({ open, onClose, onChooseResource }: { open: boolean; 
   }, [project, screens, selectPou, selectDevice, selectEdge, selectHmi, openIoMap, openTasks])
 
   const matches = useMemo(() => {
-    const q = query.trim().toLowerCase()
-    return q ? entries.filter((e) => `${e.label} ${e.hint} ${e.kind}`.toLowerCase().includes(q)) : entries
+    const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean)
+    if (tokens.length === 0) return entries
+    return entries.filter((e) => {
+      const hay = `${e.label} ${e.hint} ${e.kind}`.toLowerCase()
+      return tokens.every((tok) => hay.includes(tok))
+    })
   }, [entries, query])
   const results = matches.slice(0, 50)
   const activeIndex = Math.min(active, Math.max(0, results.length - 1))
@@ -154,7 +158,7 @@ export function QuickOpen({ open, onClose, onChooseResource }: { open: boolean; 
               onClick={() => choose(entry)}
               className={cn("flex min-h-10 cursor-pointer items-center gap-3 px-4 py-2", i === activeIndex ? "bg-accent text-foreground" : "hover:bg-muted/50")}
             >
-              <EntryIcon kind={entry.kind} />
+              <EntryIcon kind={entry.kind} id={entry.id} />
               <span className="min-w-0 flex-1 truncate text-[13px]" title={entry.label}>{entry.label}</span>
               <span className="max-w-[45%] truncate text-xs text-muted-foreground" title={entry.hint}>{entry.kind === "hmi" ? "HMI · " : ""}{entry.hint}</span>
             </li>
@@ -172,10 +176,14 @@ export function QuickOpen({ open, onClose, onChooseResource }: { open: boolean; 
   )
 }
 
-function EntryIcon({ kind }: { kind: Entry["kind"] }) {
+function EntryIcon({ kind, id }: { kind: Entry["kind"]; id: string }) {
   const cls = "size-4 shrink-0 text-muted-foreground"
   if (kind === "device") return <Cpu className={cls} aria-hidden />
   if (kind === "edge") return <Radio className={cls} aria-hidden />
   if (kind === "hmi") return <MonitorDot className={cls} aria-hidden />
+  if (kind === "config") {
+    if (id === "tasks") return <Clock className={cls} aria-hidden />
+    if (id === "iomap") return <Cable className={cls} aria-hidden />
+  }
   return <FileCode2 className={cls} aria-hidden />
 }

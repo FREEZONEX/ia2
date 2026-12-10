@@ -64,31 +64,7 @@ pub(crate) fn cmd_runtime(client: &Client, cmd: RuntimeCmd, json: bool) -> Resul
             if json {
                 return print_json(&status);
             }
-            let mode = status
-                .get("mode")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null);
-            let forces = status
-                .get("forces")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            // Edge /status has no `running` bool — derive from mode.
-            let running = status
-                .get("running")
-                .and_then(|v| v.as_bool())
-                .unwrap_or_else(|| mode.get("kind").and_then(|k| k.as_str()) == Some("running"));
-            println!(
-                "running: {running}  mode: {}  forces: {}",
-                serde_json::to_string(&mode)?,
-                forces.len(),
-            );
-            for f in &forces {
-                if let (Some(n), Some(v)) = (f.get("name").and_then(|v| v.as_str()), f.get("value"))
-                {
-                    println!("  {n} := {v}");
-                }
-            }
+            print_runtime_status(&status);
             Ok(0)
         }
         RuntimeCmd::Snapshot { vars, edge } => {
@@ -143,11 +119,21 @@ pub(crate) fn cmd_runtime(client: &Client, cmd: RuntimeCmd, json: bool) -> Resul
             };
             print_json(&resp)
         }
-        RuntimeCmd::Ack { id } => {
-            let resp = client.post(
-                &format!("/api/runtime/alarms/{}/ack", url_encode(&id)),
-                &serde_json::json!({}),
-            )?;
+        RuntimeCmd::Ack { id, edge } => {
+            let resp = match &edge {
+                Some(e) => client.post(
+                    &format!(
+                        "/api/edges/{}/runtime/alarms/{}/ack",
+                        url_encode(e),
+                        url_encode(&id)
+                    ),
+                    &serde_json::json!({}),
+                )?,
+                None => client.post(
+                    &format!("/api/runtime/alarms/{}/ack", url_encode(&id)),
+                    &serde_json::json!({}),
+                )?,
+            };
             print_json(&resp)
         }
         RuntimeCmd::Write { name, value, edge } => {
@@ -170,6 +156,136 @@ pub(crate) fn cmd_runtime(client: &Client, cmd: RuntimeCmd, json: bool) -> Resul
                 }
             };
             print_json(&resp)
+        }
+    }
+}
+
+/// Render a human-readable summary of `/api/runtime/status` (or `/api/edges/{n}/status`),
+/// including scan timing, watchdog latch, device/Modbus telemetry, active forces, and errors.
+fn print_runtime_status(status: &serde_json::Value) {
+    let mode = status.get("mode");
+    let mode_str = match mode.and_then(|m| m.get("kind")).and_then(|k| k.as_str()) {
+        Some("step") => {
+            let n = mode
+                .and_then(|m| m.get("remaining"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            format!("step({n})")
+        }
+        Some(k) => k.to_string(),
+        None => "stopped".to_string(),
+    };
+    let running = status
+        .get("running")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| mode_str == "running");
+    let forces = status
+        .get("forces")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut header = format!("running: {running}  mode: {mode_str}");
+    if let Some(info) = status.get("running_info") {
+        match info.get("kind").and_then(|k| k.as_str()) {
+            Some("project") => header.push_str("  target: project"),
+            Some("isolated") => {
+                let prog = info.get("program").and_then(|p| p.as_str()).unwrap_or("?");
+                header.push_str(&format!("  target: {prog}"));
+            }
+            _ => {}
+        }
+    }
+    header.push_str(&format!("  forces: {}", forces.len()));
+    println!("{header}");
+
+    // Scan telemetry line (when present)
+    let mut scan_parts: Vec<String> = Vec::new();
+    if let Some(scans) = status.get("scan_count").and_then(|v| v.as_u64()) {
+        if running || scans > 0 {
+            scan_parts.push(format!("scans={scans}"));
+        }
+    }
+    if let Some(period) = status.get("scan_period_ms").and_then(|v| v.as_u64()) {
+        scan_parts.push(format!("period={period}ms"));
+    }
+    if let Some(last_us) = status.get("last_scan_us").and_then(|v| v.as_u64()) {
+        let max_us = status
+            .get("max_scan_us")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(last_us);
+        scan_parts.push(format!("scan={last_us}µs (max {max_us}µs)"));
+    }
+    if let Some(overruns) = status.get("scan_overruns").and_then(|v| v.as_u64()) {
+        if overruns > 0 {
+            let streak = status
+                .get("consecutive_scan_overruns")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            scan_parts.push(format!("overruns={overruns} (streak={streak})"));
+        }
+    }
+    if !scan_parts.is_empty() {
+        println!("  {}", scan_parts.join("  "));
+    }
+
+    if status
+        .get("watchdog_tripped")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        let reason = status
+            .get("latch_reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("latched");
+        println!("  watchdog: TRIPPED ({reason})");
+    }
+
+    if let Some(err) = status.get("last_error").and_then(|v| v.as_str()) {
+        println!("  last_error: {err}");
+    }
+
+    if let Some(devs) = status.get("device_health").and_then(|v| v.as_array()) {
+        if !devs.is_empty() {
+            println!("devices ({}):", devs.len());
+            for d in devs {
+                let name = d.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                let healthy = d.get("healthy").and_then(|v| v.as_bool()).unwrap_or(false);
+                let mark = if healthy { "✓" } else { "✗" };
+                let mut line = format!("  {mark} {name}");
+                if let Some(mb) = d.get("modbus").filter(|m| !m.is_null()) {
+                    let avg = mb.get("avg_rtt_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let max = mb.get("max_rtt_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let polls = mb.get("poll_count").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let writes = mb.get("write_count").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let errs = mb
+                        .get("transport_errors")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0)
+                        + mb.get("protocol_errors")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                    line.push_str(&format!(
+                        "  rtt={avg:.1}ms(max {max:.1}ms)  polls={polls}  writes={writes}"
+                    ));
+                    if errs > 0 {
+                        line.push_str(&format!("  errors={errs}"));
+                    }
+                    if let Some(le) = mb.get("last_error").and_then(|v| v.as_str()) {
+                        line.push_str(&format!("  err=\"{le}\""));
+                    }
+                }
+                println!("{line}");
+            }
+        }
+    }
+
+    if !forces.is_empty() {
+        println!("forces ({}):", forces.len());
+        for f in &forces {
+            if let (Some(n), Some(v)) = (f.get("name").and_then(|v| v.as_str()), f.get("value")) {
+                println!("  {n} := {v}");
+            }
         }
     }
 }

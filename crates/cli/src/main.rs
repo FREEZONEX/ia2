@@ -90,15 +90,16 @@ takeover banner.
 )]
 struct Cli {
     /// Target a specific open project on a multi-project server (adds
-    /// the X-IA2-Project header to every request). When absent, the
-    /// server routes to its active project.
+    /// the X-IA2-Project header to every request). Falls back to
+    /// `IA2_PROJECT`; when absent, the server routes to its active project.
     #[arg(long, global = true)]
     project: Option<String>,
 
-    /// Base URL of the IA2 server. Point it at an edge box (via an
+    /// Base URL of the IA2 server (falls back to `IA2_SERVER`, then
+    /// `http://127.0.0.1:3001`). Point it at an edge box (via an
     /// SSH-forwarded port) to reach a remote runtime monitor.
-    #[arg(long, global = true, default_value = "http://127.0.0.1:3001")]
-    server: String,
+    #[arg(long, global = true)]
+    server: Option<String>,
 
     /// Machine output: pass the server's JSON through untouched.
     /// Human-oriented rendering is the default.
@@ -161,6 +162,9 @@ pub(crate) enum Command {
         /// Deliberately replace an existing document without checking its version.
         #[arg(long)]
         force: bool,
+        /// On success, write the saved document's new ETag to FILE for chained edits.
+        #[arg(long, value_name = "FILE")]
+        etag_file: Option<PathBuf>,
         /// Content file, or `-` for stdin. POU paths take raw source;
         /// everything else takes the JSON shape `cs get` returns.
         #[arg(long)]
@@ -400,7 +404,12 @@ pub(crate) enum RuntimeCmd {
     /// Acknowledge an alarm by id (see `cs get runtime/alarms`). A
     /// cleared-but-unacked alarm goes quiet; an active one stays
     /// active-acked until its condition clears.
-    Ack { id: String },
+    Ack {
+        id: String,
+        /// Target this edge runtime instead of the local server.
+        #[arg(long)]
+        edge: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -599,7 +608,21 @@ fn cmd_check_dispatch(
 
 fn main() {
     let args = Cli::parse();
-    let client = Client::new(args.server.clone(), args.project.clone());
+    let server = args
+        .server
+        .clone()
+        .or_else(|| {
+            std::env::var("IA2_SERVER")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| "http://127.0.0.1:3001".to_string());
+    let project = args.project.clone().or_else(|| {
+        std::env::var("IA2_PROJECT")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
+    let client = Client::new(server, project);
     let json = args.json;
 
     // Heartbeat: mutating commands announce to the IDE *before*
@@ -623,6 +646,7 @@ fn main() {
             path,
             if_match,
             force,
+            etag_file,
             from,
             protocol,
             host,
@@ -634,6 +658,7 @@ fn main() {
             &SetArgs {
                 if_match: if_match.as_deref(),
                 force,
+                etag_file: etag_file.as_deref(),
                 from: from.as_deref(),
                 protocol: protocol.as_deref(),
                 host: host.as_deref(),

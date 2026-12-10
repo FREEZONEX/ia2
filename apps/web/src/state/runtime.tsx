@@ -495,24 +495,29 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
 
   // ---------------- Bootstrap ----------------
 
+  const refreshProjectInFlight = useRef<Promise<void> | null>(null)
   const refreshProject = useCallback(async () => {
-    try {
-      const tree = await fetchProject()
-      setProject(tree)
-      setProjectEpoch((e) => e + 1)
-      // Drop currentPou if the project lost it (e.g. deleted). Read
-      // through the ref (kept in sync above) so this callback keeps ONE
-      // identity for the provider's lifetime — fifteen-odd CRUD actions
-      // depend on it, and a per-POU-switch identity change used to
-      // cascade new identities through all of them.
-      const cur = currentPouRef.current
-      if (tree && cur && !tree.pous.some((p) => p.path === cur.path)) {
-        setCurrentPou(null)
-        setSource("")
-      }
-    } catch (e) {
-      setError(String(e))
+    if (refreshProjectInFlight.current) {
+      return refreshProjectInFlight.current
     }
+    const p = (async () => {
+      try {
+        const tree = await fetchProject()
+        setProject(tree)
+        setProjectEpoch((e) => e + 1)
+        const cur = currentPouRef.current
+        if (tree && cur && !tree.pous.some((p) => p.path === cur.path)) {
+          setCurrentPou(null)
+          setSource("")
+        }
+      } catch (e) {
+        setError(String(e))
+      } finally {
+        refreshProjectInFlight.current = null
+      }
+    })()
+    refreshProjectInFlight.current = p
+    return p
   }, [])
 
   const refreshProjects = useCallback(async () => {
@@ -665,11 +670,14 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
                 },
               )
               break
-            // NOTE: `agent_activity` is intentionally NOT handled here.
-            // It's an app-global concern handled by a dedicated, always-on
-            // /api/events subscription (see the effect below) so the
-            // takeover overlay keeps working even while this stream is
-            // repointed at an edge runtime during Debug/attach.
+            case "agent_activity":
+              agentActivityStore.ingest({
+                active: ev.data.active,
+                command: ev.data.command,
+                session: ev.data.session,
+                session_label: ev.data.session_label,
+              })
+              break
           }
         }
       } catch {
@@ -679,28 +687,17 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     return () => {
       es.close()
       esRef.current = null
-      // `es.close()` fires no `onerror`, so without this the store keeps
-      // `connected: true` across an attach/detach repoint — the next
-      // stream's `onopen` then early-returns and never bumps the
-      // generation. The previous runtime's snapshot would stay "fresh"
-      // for the whole action budget, and a confirmation resolved against
-      // THAT runtime would still pass the canvas's dispatch checks after
-      // the switch. Counter regression cannot cover this: two runtimes
-      // are two time bases, and an edge's uptime may exceed the local
-      // one's.
       liveFeedStore.setConnected(false)
       liveFeedStore.setSnapshot(null)
     }
   }, [attached, clearProjectState, refreshProjects])
 
-  // Dedicated, always-on /api/events subscription for agent-takeover
-  // activity. The main stream above gets repointed at an edge runtime
-  // while attached (Edge → Debug), which would otherwise starve the
-  // takeover overlay of `agent_activity`. This one never switches, so
-  // the overlay reflects reality regardless of edge attach. (The server
-  // replays the current agent_activity on connect, so it self-heals on
-  // reconnect too.)
+  // Secondary local /api/events subscription ONLY while attached to a remote
+  // edge (when the primary stream above is repointed at the edge runtime).
+  // In local mode the primary stream already carries `agent_activity`, so we
+  // avoid opening a duplicate EventSource and double-parsing 10 Hz snapshots.
   useEffect(() => {
+    if (!attached) return
     const es = new EventSource(eventsUrl())
     es.onmessage = (msg) => {
       try {
@@ -718,22 +715,23 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       }
     }
     return () => es.close()
-  }, [])
+  }, [attached])
 
   // ---------------- Editor diagnostics (ST) ----------------
 
-  // One LSP client per opened POU — it still powers Monaco's semantic
-  // tokens / symbols, but its publishDiagnostics are IGNORED: the LSP
-  // sees one file in isolation, so any reference to a FUNCTION_BLOCK
-  // declared in a sibling file (i.e. every library call) would
-  // false-positive P2008. The project-aware `/api/check` below is the
-  // diagnostics source instead, same as the graphical editors.
+  const currentLanguage = currentPou?.declarations[0]?.language ?? "st"
+
+  // One LSP client per opened ST POU — skipped for JSON-backed graphical
+  // editors (LD/FBD/SFC) where ironplc LSP is unused. `didChange` updates
+  // are debounced so rapid typing does not flood the WebSocket bridge.
   const lspRef = useRef<LspClient | null>(null)
+  const lspSeededPathRef = useRef<string | null>(null)
   useEffect(() => {
-    if (!currentPou) {
+    if (!currentPou || currentLanguage !== "st") {
       setDiagnostics([])
       lspRef.current?.dispose()
       lspRef.current = null
+      lspSeededPathRef.current = null
       return
     }
     const client = new LspClient({
@@ -742,20 +740,30 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       onDiagnostics: () => {},
     })
     lspRef.current = client
+    lspSeededPathRef.current = null
     return () => {
       client.dispose()
       lspRef.current = null
+      lspSeededPathRef.current = null
     }
-  }, [currentPou?.path])
+  }, [currentPou?.path, currentLanguage])
 
   useEffect(() => {
-    lspRef.current?.setSource(source)
-  }, [source])
+    const client = lspRef.current
+    const path = currentPou?.path ?? null
+    if (!client || !path) return
+    if (lspSeededPathRef.current !== path) {
+      lspSeededPathRef.current = path
+      client.setSource(source)
+      return
+    }
+    const timer = setTimeout(() => {
+      client.setSource(source)
+    }, 150)
+    return () => clearTimeout(timer)
+  }, [source, currentPou?.path, currentLanguage])
 
-  // Project-aware squiggles for ST buffers, 350 ms debounced (the
-  // graphical editors run their own identical loop with their JSON
-  // languages — see FBDEditor/LDEditor/SFCEditor).
-  const currentLanguage = currentPou?.declarations[0]?.language ?? "st"
+  // Project-aware squiggles for ST buffers, 350 ms debounced.
   useEffect(() => {
     if (!currentPou || currentLanguage !== "st") {
       setDiagnostics([])
@@ -1217,6 +1225,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       setError(null)
       try {
         await apiDeleteDevice(name)
+        setCurrentDevice((cur) => (cur?.name === name ? null : cur))
         await refreshProject()
       } catch (e) {
         setError(String(e))
@@ -1261,8 +1270,10 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     async (name: string, host: string): Promise<boolean> => {
       setError(null)
       try {
-        await apiCreateEdge(name, host)
+        const edge = await apiCreateEdge(name, host)
         await refreshProject()
+        setCurrentEdge(edge)
+        setView("edge")
         return true
       } catch (e) {
         setError(String(e))
@@ -1320,15 +1331,18 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const attachEdgeAction = useCallback(async (name: string) => {
     setError(null)
     try {
-      // If something's already attached, detach it first so we don't leak
-      // tunnels server-side.
+      // If another edge is currently attached, detach IT first so we never
+      // leak orphaned SSH tunnels server-side.
+      if (attached && attached.name !== name) {
+        await apiDetachEdge(attached.name).catch(() => {})
+      }
       await apiDetachEdge(name).catch(() => {})
       const info = await apiAttachEdge(name)
       setAttached({ name, localPort: info.local_port })
     } catch (e) {
       setError(String(e))
     }
-  }, [])
+  }, [attached])
 
   const detachEdgeAction = useCallback(async () => {
     if (!attached) return

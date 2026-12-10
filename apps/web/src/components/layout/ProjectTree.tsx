@@ -15,6 +15,15 @@ import {
   Server,
 } from "@/components/ui/icons"
 
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
+import { Button } from "@/components/ui/button"
 import { ImportLibraryDialog } from "@/components/dialogs/ImportLibraryDialog"
 import { NewDeviceDialog } from "@/components/dialogs/NewDeviceDialog"
 import { NewEdgeDialog } from "@/components/dialogs/NewEdgeDialog"
@@ -80,6 +89,14 @@ export function ProjectTree() {
     null,
   )
   const [edgeDialog, setEdgeDialog] = useState<{ parent: string } | null>(null)
+  const [confirmAction, setConfirmAction] = useState<{
+    title: string
+    description: string
+    confirmLabel: string
+    run: () => Promise<void>
+  } | null>(null)
+  const [confirmBusy, setConfirmBusy] = useState(false)
+  const [treeNotice, setTreeNotice] = useState<string | null>(null)
 
   // Imported library blocks live under the reserved `lib/<library>/`
   // POU subtree. They're project POUs as far as compile/deploy are
@@ -168,9 +185,13 @@ export function ProjectTree() {
               active={view === "app" && currentPou?.path === node.path}
               onOpen={() => selectPou(node.path)}
               onDelete={() => {
-                if (confirm(`Delete POU file "${node.path}.st"?`)) {
-                  void deletePou(node.path)
-                }
+                const label = pouDisplayLabel(node.path, node.item)
+                setConfirmAction({
+                  title: "Delete POU",
+                  description: `Delete POU file "${label}"? This removes the file from the project.`,
+                  confirmLabel: "Delete",
+                  run: () => deletePou(node.path),
+                })
               }}
             />
           )}
@@ -244,20 +265,20 @@ export function ProjectTree() {
               activePath={view === "app" ? currentPou?.path ?? null : null}
               onOpenBlock={(path) => selectPou(path)}
               onUpdate={() => {
+                setTreeNotice(null)
                 void importLibrary(lib).catch((e) =>
-                  alert(`Update failed: ${e}`),
+                  setTreeNotice(`Update "${lib}" failed: ${String(e)}`),
                 )
               }}
               onRemove={() => {
-                if (
-                  confirm(
-                    `Remove library "${lib}" (${blocks.length} block file(s)) from this project?\nPOUs that call its blocks will stop compiling until you re-import.`,
-                  )
-                ) {
-                  void removeLibrary(lib).catch((e) =>
-                    alert(`Remove failed: ${e}`),
-                  )
-                }
+                setConfirmAction({
+                  title: `Remove library "${lib}"`,
+                  description: `Remove ${blocks.length} block file(s) from this project? POUs that call its blocks will stop compiling until you re-import.`,
+                  confirmLabel: "Remove library",
+                  run: async () => {
+                    await removeLibrary(lib)
+                  },
+                })
               }}
             />
           ))}
@@ -301,9 +322,12 @@ export function ProjectTree() {
               }
               onOpen={() => selectDevice(node.path)}
               onDelete={() => {
-                if (confirm(`Delete device "${node.path}"?`)) {
-                  void deleteDevice(node.path)
-                }
+                setConfirmAction({
+                  title: "Delete device",
+                  description: `Delete device "${node.path}"? Any IO mappings referencing it will need to be updated.`,
+                  confirmLabel: "Delete",
+                  run: () => deleteDevice(node.path),
+                })
               }}
             />
           )}
@@ -373,9 +397,12 @@ export function ProjectTree() {
               attached={attached?.name === node.path}
               onOpen={() => selectEdge(node.path)}
               onDelete={() => {
-                if (confirm(`Delete edge "${node.path}"?`)) {
-                  void deleteEdge(node.path)
-                }
+                setConfirmAction({
+                  title: "Delete edge",
+                  description: `Delete edge target "${node.path}"?`,
+                  confirmLabel: "Delete",
+                  run: () => deleteEdge(node.path),
+                })
               }}
             />
           )}
@@ -454,8 +481,80 @@ export function ProjectTree() {
           }}
         />
       )}
+      {treeNotice && (
+        <div
+          role="alert"
+          className="mx-2 mt-2 rounded border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <span className="break-words">{treeNotice}</span>
+            <button
+              type="button"
+              onClick={() => setTreeNotice(null)}
+              className="shrink-0 underline underline-offset-2"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+      <Dialog
+        open={confirmAction !== null}
+        onOpenChange={(o) => {
+          if (!o && !confirmBusy) setConfirmAction(null)
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="text-[15px]">{confirmAction?.title}</DialogTitle>
+            <DialogDescription>{confirmAction?.description}</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={confirmBusy}
+              onClick={() => setConfirmAction(null)}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              disabled={confirmBusy}
+              onClick={() => {
+                if (!confirmAction) return
+                const action = confirmAction
+                setConfirmBusy(true)
+                setTreeNotice(null)
+                void action
+                  .run()
+                  .then(() => setConfirmAction(null))
+                  .catch((e) => {
+                    setConfirmAction(null)
+                    setTreeNotice(String(e))
+                  })
+                  .finally(() => setConfirmBusy(false))
+              }}
+            >
+              {confirmBusy ? "Working…" : confirmAction?.confirmLabel ?? "Delete"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
+}
+
+function pouDisplayLabel(path: string, item: PouFile): string {
+  const lang = item.declarations[0]?.language?.toLowerCase()
+  if (lang === "ld") return `${path}.ld.json`
+  if (lang === "fbd") return `${path}.fbd.json`
+  if (lang === "sfc") return `${path}.sfc.json`
+  if (lang === "st") return `${path}.st`
+  return path
 }
 
 /// One imported library in the Libraries section: a folder-style header

@@ -333,13 +333,34 @@ fn run_step(
                 }
             }
             if std::time::Instant::now() >= deadline {
+                let observed = match last {
+                    Some(v) => v.to_string(),
+                    None => {
+                        let available = snapshot_var_names(client);
+                        if available.is_empty() {
+                            "nothing (variable absent from snapshot)".into()
+                        } else {
+                            let shown: Vec<&str> =
+                                available.iter().take(12).map(String::as_str).collect();
+                            let more = if available.len() > 12 {
+                                format!(", … (+{} more)", available.len() - 12)
+                            } else {
+                                String::new()
+                            };
+                            format!(
+                                "nothing (variable absent from snapshot; available: {}{})",
+                                shown.join(", "),
+                                more
+                            )
+                        }
+                    }
+                };
                 return Err(format!(
                     "expected {} {} within {}ms — last observed {}",
                     exp.var,
                     exp.op.describe(exp.value),
                     exp.within_ms,
-                    last.map(|v| v.to_string())
-                        .unwrap_or_else(|| "nothing (variable absent from snapshot)".into()),
+                    observed,
                 ));
             }
             std::thread::sleep(std::time::Duration::from_millis(POLL_MS));
@@ -567,6 +588,24 @@ fn read_var(
         }
     }
     Ok(None)
+}
+
+/// Best-effort list of variable names currently present in `/api/runtime/snapshot`,
+/// used to hint typos when an `expect` step times out with an absent variable.
+fn snapshot_var_names(client: &Client) -> Vec<String> {
+    let Ok(snap) = client.get("/api/runtime/snapshot") else {
+        return Vec::new();
+    };
+    let Some(vars) = snap.get("vars").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = vars
+        .iter()
+        .filter_map(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_string))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// Snapshot var → f64, from the display string (BOOL TRUE/FALSE,

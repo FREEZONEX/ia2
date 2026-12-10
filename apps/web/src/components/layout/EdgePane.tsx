@@ -24,9 +24,13 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { ScanOverruns, useScanOverruns } from "./ScanOverruns"
 import { StatusBadge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { EnumSelect } from "@/components/ui/enum-select"
 import { ErrorBox } from "@/components/ui/error-box"
 import { Field } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
+import { NumberCell } from "@/components/ui/number-cell"
+import { monitorWriteValue } from "./monitor-values"
+import { encodeForWrite } from "@/lib/write-encoding"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { PaneHeader } from "@/components/ui/pane-header"
 import { EmptyState } from "@/components/ui/empty-state"
@@ -116,13 +120,13 @@ function Editor({
     setDeployError(null)
   }, [edge])
 
-  // Auto-probe on entry and every 10s while the pane is open. Cheap (one
-  // ssh + curl) and keeps the status badge fresh without user clicks.
+  // Auto-probe on entry and every 10s with in-flight guard so slow SSH probes never stack.
   const probeName = edge.name
   const setProbeRef = useRef(setProbe)
   setProbeRef.current = setProbe
   useEffect(() => {
     let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
     const tick = async () => {
       if (cancelled) return
       try {
@@ -131,14 +135,38 @@ function Editor({
       } catch {
         /* ignore — backend may have moved between project loads */
       }
+      if (!cancelled) timer = setTimeout(() => void tick(), 10_000)
     }
     void tick()
-    const handle = window.setInterval(tick, 10_000)
     return () => {
       cancelled = true
-      window.clearInterval(handle)
+      if (timer !== null) clearTimeout(timer)
     }
   }, [probeName])
+
+  const handleSave = useCallback(async () => {
+    if (saving || !dirty) return
+    setSaving(true)
+    try {
+      await onSave(draft)
+    } catch {
+      /* provider displays the error */
+    } finally {
+      setSaving(false)
+    }
+  }, [saving, dirty, onSave, draft])
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "s") return
+      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return
+      if ((event.target as Element | null)?.closest?.('[aria-label="Monitor"]')) return
+      event.preventDefault()
+      if (dirty) void handleSave()
+    }
+    window.addEventListener("keydown", onKey, true)
+    return () => window.removeEventListener("keydown", onKey, true)
+  }, [dirty, handleSave])
 
   const update = (patch: Partial<Edge>) => setDraft({ ...draft, ...patch })
 
@@ -208,11 +236,7 @@ function Editor({
         meta={<><ReachBadge probe={probe} probing={probing} />{dirty && <span className="text-warn">Unsaved changes</span>}</>}
         actions={<>
           <DocumentReloadButton reload={() => reload(() => fetchEdge(edge.name))} conflict={conflict} />
-          <Button size="sm" disabled={!dirty || saving} aria-busy={saving} onClick={async () => {
-          if (saving) return
-          setSaving(true)
-          try { await onSave(draft) } catch { /* provider displays the error */ } finally { setSaving(false) }
-        }}><Save className="size-4" />{saving ? "Saving…" : "Save changes"}</Button></>}
+          <Button size="sm" disabled={!dirty || saving} aria-busy={saving} onClick={() => void handleSave()}><Save className="size-4" />{saving ? "Saving…" : "Save changes"}</Button></>}
       />
 
       <Tabs value={tab} onValueChange={value => setTab(value as EdgeTab)}>
@@ -232,12 +256,12 @@ function Editor({
               />
             </Field>
             <Field label="SSH port">
-              <Input
-                type="number"
+              <NumberCell
+                min={1}
+                max={65535}
+                fallback={22}
                 value={draft.ssh_port}
-                onChange={(e) =>
-                  update({ ssh_port: Number(e.target.value) || 22 })
-                }
+                onChange={(n) => update({ ssh_port: n })}
               />
             </Field>
             <Field label="SSH user (optional)">
@@ -248,12 +272,12 @@ function Editor({
               />
             </Field>
             <Field label="Runtime port (loopback on edge)">
-              <Input
-                type="number"
+              <NumberCell
+                min={1}
+                max={65535}
+                fallback={13001}
                 value={draft.runtime_port}
-                onChange={(e) =>
-                  update({ runtime_port: Number(e.target.value) || 13001 })
-                }
+                onChange={(n) => update({ runtime_port: n })}
               />
             </Field>
             <Field label="Install dir on edge">
@@ -414,23 +438,25 @@ function LogsPanel({ name }: { name: string }) {
   pausedRef.current = paused
   useEffect(() => {
     let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
     const tick = async () => {
-      if (cancelled || pausedRef.current) return
-      try {
-        const r = await fetchEdgeLogs(name, 400)
-        if (!cancelled) {
-          setLines(r.lines)
-          setError(null)
+      if (!cancelled && !pausedRef.current) {
+        try {
+          const r = await fetchEdgeLogs(name, 400)
+          if (!cancelled) {
+            setLines(r.lines)
+            setError(null)
+          }
+        } catch (e) {
+          if (!cancelled) setError(String(e))
         }
-      } catch (e) {
-        if (!cancelled) setError(String(e))
       }
+      if (!cancelled) timer = setTimeout(() => void tick(), 2000)
     }
     void tick()
-    const h = window.setInterval(tick, 2000)
     return () => {
       cancelled = true
-      window.clearInterval(h)
+      if (timer !== null) clearTimeout(timer)
     }
   }, [name])
   return (
@@ -683,11 +709,20 @@ function DebugPanel({ name }: { name: string }) {
     }
   }, [name, observe])
   useEffect(() => {
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
     setStatus(null)
     observe(null)
-    void refresh()
-    const timer = window.setInterval(refresh, 1500)
-    return () => { appliedPoll.current = ++issuedPoll.current; window.clearInterval(timer) }
+    const tick = async () => {
+      await refresh()
+      if (!cancelled) timer = setTimeout(() => void tick(), 1500)
+    }
+    void tick()
+    return () => {
+      cancelled = true
+      if (timer !== null) clearTimeout(timer)
+      appliedPoll.current = ++issuedPoll.current
+    }
   }, [refresh, observe])
 
   const op = async (
@@ -801,38 +836,58 @@ function DebugPanel({ name }: { name: string }) {
         </div>
       </div>
 
-      <div className="flex items-end gap-2">
-        <div className="flex-1 space-y-1.5">
+      <div className="flex flex-wrap items-end gap-2">
+        <div className="min-w-48 flex-1 space-y-1.5">
           <Label className="text-xs text-muted-foreground">
-            Force a variable (integer value)
+            Force a variable (BOOL / INT / REAL)
           </Label>
-          <select
+          <EnumSelect
             value={forceVar}
-            onChange={(e) => setForceVar(e.target.value)}
-            className="block w-full rounded-md border border-border bg-background px-2 py-1.5 text-[13px]"
-          >
-            <option value="">Select…</option>
-            {vars.map((v) => (
-              <option key={v.name} value={v.name}>
-                {v.name} ({v.type_name})
-              </option>
-            ))}
-          </select>
+            onValueChange={setForceVar}
+            placeholder="Select variable…"
+            options={vars.map((v) => ({
+              value: v.name,
+              label: `${v.name} (${v.type_name})`,
+            }))}
+            className="h-9 w-full"
+          />
         </div>
         <Input
-          className="w-28"
-          placeholder="value"
+          className="h-9 w-32 font-mono"
+          placeholder={
+            vars.find((v) => v.name === forceVar)?.type_name.toUpperCase() === "BOOL"
+              ? "TRUE / FALSE"
+              : "value"
+          }
           value={forceVal}
           onChange={(e) => setForceVal(e.target.value)}
         />
         <Button
           size="sm"
-          disabled={busy || !forceVar || forceVal === "" || Number.isNaN(Number(forceVal))}
-          onClick={() =>
-            void op("force", { name: forceVar, value: Number(forceVal) }).then(() =>
-              setForceVal(""),
-            )
-          }
+          disabled={busy || !forceVar || forceVal.trim() === ""}
+          onClick={() => {
+            const target = vars.find((v) => v.name === forceVar)
+            const typeName = target?.type_name ?? "INT"
+            try {
+              const raw = forceVal.trim()
+              const numeric =
+                typeName.toUpperCase() === "BOOL"
+                  ? /^(true|1|on)$/i.test(raw)
+                    ? 1
+                    : /^(false|0|off)$/i.test(raw)
+                      ? 0
+                      : (() => {
+                          throw new Error("BOOL force expects TRUE/FALSE or 1/0")
+                        })()
+                  : monitorWriteValue(raw, typeName)
+              const encoded = encodeForWrite(numeric, typeName)
+              void op("force", { name: forceVar, value: encoded }).then(() =>
+                setForceVal(""),
+              )
+            } catch (e) {
+              setError(String(e))
+            }
+          }}
         >
           <Pin className="mr-1.5 size-3" />
           Force

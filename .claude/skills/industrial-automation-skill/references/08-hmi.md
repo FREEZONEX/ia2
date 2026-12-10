@@ -30,13 +30,18 @@ Small glyphs use a question mark or clock. A current fault can be visible while
 its equipment state is unknown.
 
 Start from project truth, not from a blank page. `cs hmi generate overview`
-builds a deterministic first pass — alarm bar on top, one section per POU
-file, BOOLs as indicators, numerics as value readouts, `*_sp`-named
-numerics as setpoint inputs with confirmed write actions, and a trend over
-the first numerics. It is deliberately boring and always the same for the
-same project; your job is the creative pass on top of it. If the screen
-already exists, generate returns 409 unless you pass `--force` — never
-force over a screen a human may have curated without asking.
+builds a deterministic 4-zone ISA-101 process overview — top alarm bar, an
+auto-synthesized Process Flow card when equipment variables are detected
+(inlet pump/valve → tank/vessel/mixer → outlet valve/motor/conveyor linked by
+orthogonal rounded animated `shape(polyline)` pipes + paired ISA-101 `analog`
+moving indicators), framed 3-column POU cards (command BOOLs as interactive
+switches, feedback BOOLs as indicators, numerics as value readouts, `*_sp`-named
+numerics as setpoint inputs with confirmed write actions), and a bottom dock
+carrying a Trend plus an Alarmlist (when `alarms.toml` defines alarms) and
+Operation panel (when `[operation]` is configured), with dynamic canvas height.
+It is deterministic for the same project; your job is the creative pass on top
+of it. If the screen already exists, generate returns 409 unless you pass
+`--force` — never force over a screen a human may have curated without asking.
 
 Before writing ops, run `cs get hmi/overview --etag-file overview.etag > overview.json`
 and review that document. `cs get hmi-symbols` prints the palette contract (each built-in symbol's
@@ -91,7 +96,10 @@ layouts are retired; lay children out with coordinates), `text`,
 `value`, `symbol`, `trend`, `alarmbar`, `alarmlist`
 (`{"type":"alarmlist","max_rows":N}` — an alarm-summary table with
 per-row ack, the multi-row companion to the single-line `alarmbar`),
-`button`, `input`, `nav`, `shape` (`rect` / `ellipse` / `line` / `polyline`).
+`button`, `input`, `nav`, `shape` (`rect` / `ellipse` / `line` / `polyline`;
+`line`/`polyline` also support `radius` for rounded orthogonal pipe corners,
+`casing: true` for double-wall process pipes, `arrow: true` for flow direction
+heads, and `bind.flow` for animated directional flow streaks).
 Coordinates live on a fixed grid (default 1280×800, snap 8) that every
 client letterboxes identically. `bind` maps a prop to a variable — a bare
 name in the common case, or `{"variable":"x_raw","expr":"x / 100",

@@ -131,6 +131,9 @@ export function NewPouDialog(props: Props) {
                   <SelectItem value="function_block">
                     Function Block
                   </SelectItem>
+                  {language === "st" && (
+                    <SelectItem value="function">Function</SelectItem>
+                  )}
                 </SelectContent>
               </Select>
             </div>
@@ -138,7 +141,11 @@ export function NewPouDialog(props: Props) {
               <Label htmlFor="pou-language">Language</Label>
               <Select
                 value={language}
-                onValueChange={(v) => setLanguage(v as PouLanguage)}
+                onValueChange={(v) => {
+                  const next = v as PouLanguage
+                  setLanguage(next)
+                  if (next !== "st" && kind === "function") setKind("program")
+                }}
               >
                 <SelectTrigger id="pou-language">
                   <SelectValue />

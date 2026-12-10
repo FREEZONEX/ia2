@@ -21,23 +21,48 @@ export function bindingVariable(b: HmiBinding): string {
   return typeof b === "string" ? b : b.variable
 }
 
-/** Resolve a variable name against the snapshot: exact match, else match
- *  on the tail after the last `.` (multi-PROGRAM `instance.variable`) —
- *  but ONLY when that tail is unambiguous. Two programs both owning a
- *  `level` must show "—", not whichever happened to serialize first;
- *  `cs hmi check` flags the ambiguity so it gets qualified, not guessed. */
+interface SnapshotIndex {
+  exact: Map<string, VarValue>
+  byTail: Map<string, VarValue | "ambiguous">
+}
+
+const snapshotIndexCache = new WeakMap<VarSnapshot, SnapshotIndex>()
+
+function tailOf(name: string): string {
+  const dot = name.lastIndexOf(".")
+  return dot >= 0 ? name.slice(dot + 1) : name
+}
+
+function indexSnapshot(snapshot: VarSnapshot): SnapshotIndex {
+  const cached = snapshotIndexCache.get(snapshot)
+  if (cached) return cached
+  const exact = new Map<string, VarValue>()
+  const byTail = new Map<string, VarValue | "ambiguous">()
+  for (const v of snapshot.vars) {
+    if (!exact.has(v.name)) exact.set(v.name, v)
+    const tail = tailOf(v.name)
+    const prev = byTail.get(tail)
+    if (prev === undefined) byTail.set(tail, v)
+    else byTail.set(tail, "ambiguous")
+  }
+  const index = { exact, byTail }
+  snapshotIndexCache.set(snapshot, index)
+  return index
+}
+
+/** Resolve a variable name against the snapshot in O(1) via a WeakMap index:
+ *  exact match, else match on the tail after the last `.` (multi-PROGRAM
+ *  `instance.variable`) — ONLY when that tail is unambiguous. */
 export function snapshotVariable(
   snapshot: VarSnapshot | null,
   name: string,
 ): VarValue | null {
   if (!snapshot) return null
-  const exact = snapshot.vars.find((v) => v.name === name)
+  const idx = indexSnapshot(snapshot)
+  const exact = idx.exact.get(name)
   if (exact) return exact
-  const tail = name.split(".").pop() ?? name
-  const hits = snapshot.vars.filter(
-    (v) => (v.name.split(".").pop() ?? v.name) === tail,
-  )
-  return hits.length === 1 ? hits[0] : null
+  const tailHit = idx.byTail.get(tailOf(name))
+  return tailHit && tailHit !== "ambiguous" ? tailHit : null
 }
 
 /** Resolve identity BEFORE quality: filtering stale candidates first

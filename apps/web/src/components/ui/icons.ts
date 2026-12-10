@@ -33,6 +33,7 @@ export {
   ChevronUp,
   ChevronUpIcon,
   CircleIcon,
+  Copy,
   Cpu,
   FileCode2,
   Files,

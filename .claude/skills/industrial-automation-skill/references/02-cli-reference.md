@@ -8,9 +8,9 @@ work on all of them the same way.*
 
 Global flags (valid on every command):
 
-- `--server URL` — default `http://127.0.0.1:3001`.
+- `--server URL` — default `IA2_SERVER` env var, else `http://127.0.0.1:3001`.
 - `--project NAME` — target one open project on a multi-project server
-  (adds `X-IA2-Project` to every request, no exceptions).
+  (falls back to `IA2_PROJECT` env var; adds `X-IA2-Project` to every request, no exceptions).
 - `--json` — machine output. Commands whose output is inherently JSON
   (`get`, `api`, `runtime snapshot`, …) emit JSON regardless.
 
@@ -53,7 +53,7 @@ operating.
 cs ls                          # resource-kind overview (start here)
 cs ls pous|devices|edges|hmi|library|projects|device-catalog
 cs get <path> --etag-file version    # read document + this read's version
-cs set <path> --from f|- --if-match @version  # replace only that version
+cs set <path> --from f|- --if-match @version [--etag-file version]  # replace only that version (and save new ETag)
 cs set <new-path> [--from f|-]       # create a named resource
 cs rm  <path>                  # delete (trailing / = folder)
 ```
@@ -102,6 +102,7 @@ cs api GET  /api/edges/pi/probe
 cs api POST /api/edges/pi/attach
 cs api POST /api/devices/rio/esi-assemble --from -    # {"detected":[16,17]} on stdin (decimal idents)
 cs api POST /api/devices/dcs/opcua-browse --from -    # {"node_id":"ns=2;s=Line1"} (null = ObjectsFolder)
+cs api POST /api/devices/plc1/modbus-probe --from -   # {} to probe configured channels (or {"kind":"holding_register","address":0,"count":2})
 cs api POST /api/project/migrate-tasks
 cs api GET  /api/edges/pi/logs --query tail=500
 cs api POST /api/axis-replay --from replay.json      # offline axis captures and parameter comparisons
@@ -161,7 +162,7 @@ cs runtime pause | resume | step [N] [--edge NAME]   # timer-driven pause may ho
 cs runtime force <var> <value> [--edge NAME]     # pinned every scan; type-aware encoding
 cs runtime unforce <var> [--edge NAME]
 cs runtime write <var> <value> [--edge NAME]     # one-shot (program may overwrite)
-cs runtime ack <alarm-id>            # acknowledge an alarm (see 09-sim-alarms.md)
+cs runtime ack <alarm-id> [--edge NAME]          # acknowledge an alarm (see 09-sim-alarms.md)
 ```
 
 Value encoding for force/write: human notation — `TRUE`/`FALSE`/`1`/`0`

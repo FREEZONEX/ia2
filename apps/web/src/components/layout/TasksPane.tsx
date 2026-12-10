@@ -13,6 +13,7 @@ import { useEffect, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { Field } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
+import { NumberCell } from "@/components/ui/number-cell"
 import { PaneHeader } from "@/components/ui/pane-header"
 import { EmptyState as PaneEmptyState } from "@/components/ui/empty-state"
 import {
@@ -306,8 +307,34 @@ function Header({ dirty, isRunning, run, stop, save, reload, conflict }: {
   const act = async (action: "save" | "run" | "stop") => {
     if (pending) return
     setPending(action)
-    try { await ({ save, run, stop })[action]() } catch { /* provider displays the error */ } finally { setPending(null) }
+    try {
+      if (action === "run") {
+        // Save dirty task schedule automatically before running, matching ProgramPane's Run UX.
+        if (dirty) await save()
+        await run()
+      } else if (action === "save") {
+        await save()
+      } else {
+        await stop()
+      }
+    } catch {
+      /* provider displays the error */
+    } finally {
+      setPending(null)
+    }
   }
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "s") return
+      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return
+      if ((event.target as Element | null)?.closest?.('[aria-label="Monitor"]')) return
+      event.preventDefault()
+      if (dirty && !pending) void act("save")
+    }
+    window.addEventListener("keydown", onKey, true)
+    return () => window.removeEventListener("keydown", onKey, true)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dirty, pending, save])
   return (
     <PaneHeader
       title="Tasks"
@@ -323,7 +350,7 @@ function Header({ dirty, isRunning, run, stop, save, reload, conflict }: {
             <Square className="size-4" /> {pending === "stop" ? "Stopping…" : "Stop project"}
           </Button>
         ) : (
-          <Button size="sm" disabled={dirty || pending !== null} title={dirty ? "Save changes before running" : "Compile and run all scheduled programs"} onClick={() => void act("run")}>
+          <Button size="sm" disabled={pending !== null} title={dirty ? "Save schedule and compile/run all scheduled programs" : "Compile and run all scheduled programs"} onClick={() => void act("run")}>
             <Play className="size-4" /> {pending === "run" ? "Starting…" : "Run project"}
           </Button>
         )}
@@ -373,16 +400,15 @@ function TaskCard({
           />
         </Field>
         <Field label="Interval (ms)" className="w-32">
-          <Input type="number" min={1} value={task.interval_ms} className="tabular-nums"
-            onChange={e => onTaskChange({interval_ms: Math.max(1, Number(e.target.value) || 1)})} />
+          <NumberCell min={1} fallback={100} value={task.interval_ms} className="tabular-nums"
+            onChange={(n) => onTaskChange({ interval_ms: n })} />
         </Field>
         <Field label="Priority" className="w-24">
-          <Input
-            type="number"
+          <NumberCell
+            min={0}
+            fallback={1}
             value={task.priority}
-            onChange={(e) =>
-              onTaskChange({ priority: Number(e.target.value) || 0 })
-            }
+            onChange={(n) => onTaskChange({ priority: n })}
             className="tabular-nums"
           />
         </Field>

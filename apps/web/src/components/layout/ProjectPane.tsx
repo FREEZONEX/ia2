@@ -1,4 +1,4 @@
-import { Clock, MonitorDot, Network, Search } from "@/components/ui/icons"
+import { Cable, Clock, MonitorDot, Search } from "@/components/ui/icons"
 import { Button } from "@/components/ui/button"
 import { Sidebar, useSidebar } from "@/components/ui/sidebar"
 import { shortcut } from "@/lib/platform"
@@ -20,7 +20,7 @@ export function ProjectPane({ onSearch, onMonitor, monitorFocused, onCurrent }: 
     <div className="flex flex-col items-center gap-2 p-2">
       <Button variant="ghost" size="icon" aria-label="Search project" title="Find in project" onClick={onSearch}><Search /></Button>
       <Button variant="ghost" size="icon" aria-label="Tasks" title="Tasks" onClick={() => { if (view === "tasks") onCurrent(); else void openTasks() }}><Clock /></Button>
-      <Button variant="ghost" size="icon" aria-label="IO Mapping" title="IO Mapping" onClick={() => { if (view === "iomap") onCurrent(); else void openIoMap() }}><Network /></Button>
+      <Button variant="ghost" size="icon" aria-label="IO Mapping" title="IO Mapping" onClick={() => { if (view === "iomap") onCurrent(); else void openIoMap() }}><Cable /></Button>
     </div>
     <div className="mt-auto flex flex-col items-center gap-1 pb-3">
       <Button variant="ghost" size="icon" aria-label="Runtime monitor" title="Runtime monitor" aria-pressed={monitorFocused} onClick={showMonitor}><MonitorDot /></Button>

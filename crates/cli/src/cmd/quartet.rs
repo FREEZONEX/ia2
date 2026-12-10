@@ -84,15 +84,18 @@ pub(crate) fn cmd_ls(client: &Client, path: Option<&str>, json: bool) -> Result<
                             .and_then(|d| d.as_array())
                             .cloned()
                             .unwrap_or_default();
-                        let info = match decls.first() {
-                            Some(d) => format!(
-                                "{}  {} {}",
-                                as_str(d, "language"),
-                                as_str(d, "type"),
-                                as_str(d, "name")
-                            ),
-                            None => String::new(),
-                        };
+                        let info = decls
+                            .iter()
+                            .map(|d| {
+                                format!(
+                                    "{} {} {}",
+                                    as_str(d, "language"),
+                                    as_str(d, "type"),
+                                    as_str(d, "name")
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
                         (as_str(e, "path").to_string(), info)
                     }
                     "devices" => (
@@ -307,6 +310,7 @@ pub(crate) fn parse_query(raw: &[String]) -> Result<Vec<(String, String)>> {
 pub(crate) struct SetArgs<'a> {
     pub if_match: Option<&'a str>,
     pub force: bool,
+    pub etag_file: Option<&'a std::path::Path>,
     pub from: Option<&'a str>,
     pub protocol: Option<&'a str>,
     pub host: Option<&'a str>,
@@ -317,7 +321,7 @@ pub(crate) struct SetArgs<'a> {
 pub(crate) fn cmd_set(client: &Client, path: &str, args: &SetArgs<'_>, json: bool) -> Result<i32> {
     let plan = resource::resolve_set(path).map_err(UsageError::wrap)?;
     let expected = args.if_match.map(read_if_match).transpose()?;
-    let resp = match plan {
+    let (resp, saved_etag): (serde_json::Value, Option<String>) = match plan {
         SetPlan::Config { kind } => {
             let from = args.from.ok_or_else(|| {
                 usage(format!(
@@ -334,10 +338,13 @@ pub(crate) fn cmd_set(client: &Client, path: &str, args: &SetArgs<'_>, json: boo
                 args.force,
             )?
         }
-        SetPlan::Folder { kind, path } => client.post(
-            &format!("/api/{kind}/folders"),
-            &serde_json::json!({ "path": path }),
-        )?,
+        SetPlan::Folder { kind, path } => (
+            client.post(
+                &format!("/api/{kind}/folders"),
+                &serde_json::json!({ "path": path }),
+            )?,
+            None,
+        ),
         SetPlan::Pou { slug, language } => {
             let api = format!("/api/pous/{}", url_encode(&slug));
             let exists = client.exists(&api)?;
@@ -370,7 +377,7 @@ pub(crate) fn cmd_set(client: &Client, path: &str, args: &SetArgs<'_>, json: boo
                     args.force,
                 )?,
                 // No body: creating the scaffold was the whole job.
-                None if !exists => client.get(&api)?,
+                None if !exists => (client.get(&api)?, version),
                 None => {
                     return Err(usage(format!(
                         "POU `{slug}` already exists — pass `--from <file|->` with the new source"
@@ -440,9 +447,12 @@ pub(crate) fn cmd_set(client: &Client, path: &str, args: &SetArgs<'_>, json: boo
                 Some(b) => {
                     replace_document(client, &api, Body::Json(&b), version.as_deref(), args.force)?
                 }
-                None if !exists => client
-                    .get(&api)
-                    .unwrap_or(serde_json::json!({ "ok": true })),
+                None if !exists => (
+                    client
+                        .get(&api)
+                        .unwrap_or(serde_json::json!({ "ok": true })),
+                    version,
+                ),
                 None => {
                     return Err(usage(format!(
                         "`{kind}/{name}` already exists — pass `--from <file|->` to replace its \
@@ -452,6 +462,12 @@ pub(crate) fn cmd_set(client: &Client, path: &str, args: &SetArgs<'_>, json: boo
             }
         }
     };
+    if let Some(file) = args.etag_file {
+        let etag = saved_etag
+            .ok_or_else(|| usage("this resource/server did not return an ETag".into()))?;
+        write_etag_file(file, &etag)
+            .map_err(|e| usage(format!("writing {}: {e}", file.display())))?;
+    }
     if json {
         print_json(&resp)
     } else {
@@ -466,15 +482,13 @@ fn replace_document(
     body: Body<'_>,
     etag: Option<&str>,
     force: bool,
-) -> Result<serde_json::Value> {
+) -> Result<(serde_json::Value, Option<String>)> {
     let headers = match etag {
         Some(tag) => vec![("If-Match", tag)],
         None if force => vec![],
         None => return Err(usage("replacing an existing document requires --if-match <ETag|@FILE> from your original `cs get --etag-file FILE`, or --force for an intentional replacement; re-read and reapply your edit, never fetch a fresh version for a stale copy".into())),
     };
-    client
-        .request_versioned("PUT", path, body, None, &headers)
-        .map(|(body, _)| body)
+    client.request_versioned("PUT", path, body, None, &headers)
 }
 
 // ---------------------------------------------------------------- rm

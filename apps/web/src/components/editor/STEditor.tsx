@@ -1,7 +1,7 @@
 import "./monaco-local"
 import Editor, { type Monaco, type OnMount } from "@monaco-editor/react"
 import type { editor } from "monaco-editor"
-import { useCallback, useEffect, useRef } from "react"
+import { useCallback, useEffect, useMemo, useRef } from "react"
 
 import { fetchSymbols } from "@/lib/api"
 import { useDarkMode } from "@/lib/dark-mode"
@@ -20,6 +20,14 @@ import {
 } from "./iec61131-language"
 
 let languageRegistered = false
+// Module-scoped active symbol table so the once-registered Monaco completion
+// and hover providers always read the currently mounted STEditor's symbols
+// (never closing over a stale ref from an earlier unmounted instance).
+let activeSymbols: VariableInfo[] = []
+
+const KEYWORD_SET = new Set(keywords.map((k) => k.toUpperCase()))
+const TYPE_SET = new Set(typeKeywords.map((t) => t.toUpperCase()))
+const BUILTIN_SET = new Set(builtins.map((b) => b.toUpperCase()))
 
 type Props = {
   value: string
@@ -28,9 +36,10 @@ type Props = {
   /** Library blocks open read-only — the server rejects writes under
    *  `pous/lib/**`, so the editor shouldn't accept them either. */
   readOnly?: boolean
-  /** Bumps when an agent-driven update replaced the content (see
-   *  `pouSpawnStore`). Plays the staggered per-line reveal. */
+  /** Kept for caller compatibility (no layout-thrashing DOM reveal). */
   spawnTick?: number
+  /** Optional line/column jump target (e.g. clicking a diagnostic in the Problems drawer). */
+  reveal?: { line: number; column: number; nonce: number } | null
 }
 
 export function STEditor({
@@ -38,18 +47,24 @@ export function STEditor({
   onChange,
   diagnostics,
   readOnly = false,
-  spawnTick = 0,
+  reveal = null,
 }: Props) {
   const editorRef = useRef<editor.IStandaloneCodeEditor | null>(null)
   const monacoRef = useRef<Monaco | null>(null)
   const dark = useDarkMode()
   const theme = dark === "dark" ? ACID_DARK : ACID_LIGHT
 
-  // Live symbol table — repopulated whenever the source settles (350ms
-  // debounce, same cadence as our diagnostics poll). The completion
-  // and hover providers read this via a ref so they don't need React
-  // re-renders to pick up new variables.
-  const symbolsRef = useRef<VariableInfo[]>([])
+  const options = useMemo(
+    () => ({
+      ...editorOptions,
+      fontFamily: '"IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace',
+      fontSize: 14,
+      lineHeight: 22,
+      readOnly,
+      domReadOnly: readOnly,
+    }),
+    [readOnly],
+  )
 
   const handleMount: OnMount = useCallback((editorInstance, monaco) => {
     editorRef.current = editorInstance
@@ -73,29 +88,17 @@ export function STEditor({
           startColumn: word.startColumn,
           endColumn: word.endColumn,
         }
-        const make = (
-          label: string,
-          kind: number,
-          detail: string,
-        ) => ({ label, kind, insertText: label, detail, range })
-        // Variables / FB instances — extracted from the current
-        // source by the bridge. ironplc doesn't advertise a
-        // completionProvider, but our HTTP /api/symbols extraction
-        // gives equivalent coverage for the cases that matter
-        // (variables + FB instances declared in the file).
-        const varSuggestions = symbolsRef.current.map((s) => {
-          const kind =
-            s.direction === "fb_instance"
-              ? Kind.Class
-              : s.type_name.toUpperCase().startsWith("BOOL")
-                ? Kind.Variable
-                : Kind.Variable
+        const make = (label: string, kind: number, detail: string) => ({
+          label,
+          kind,
+          insertText: label,
+          detail,
+          range,
+        })
+        const varSuggestions = activeSymbols.map((s) => {
+          const kind = s.direction === "fb_instance" ? Kind.Class : Kind.Variable
           return make(s.name, kind, `${s.direction} : ${s.type_name}`)
         })
-        // Library / project FUNCTION_BLOCK types — so writing
-        // `inst : FB_P…` completes to FB_PID with the block's one-line
-        // doc. Resolved live (the registry fills in as the project tree
-        // loads), Standard builtins already come through `builtins`.
         const fbTypeSuggestions = groupedFbs()
           .filter((g) => g.label !== "Standard")
           .flatMap((g) =>
@@ -113,24 +116,19 @@ export function STEditor({
             ...varSuggestions,
             ...fbTypeSuggestions,
             ...keywords.map((k) => make(k, Kind.Keyword, detailKeyword)),
-            ...typeKeywords.map((t) =>
-              make(t, Kind.TypeParameter, detailType),
-            ),
+            ...typeKeywords.map((t) => make(t, Kind.TypeParameter, detailType)),
             ...builtins.map((b) => make(b, Kind.Function, detailBuiltin)),
           ],
         }
       },
     })
 
-    // Hover provider: when the cursor sits on an identifier, look it
-    // up in the live symbol table and produce a markdown card showing
-    // its IEC type + section. Falls back to the keyword/type list so
-    // hovering `TON` reveals "standard function block", not nothing.
     monaco.languages.registerHoverProvider(LANGUAGE_ID, {
       provideHover(model: editor.ITextModel, position: { lineNumber: number; column: number }) {
         const word = model.getWordAtPosition(position)
         if (!word) return null
-        const sym = symbolsRef.current.find((s) => s.name === word.word)
+        const lower = word.word.toLowerCase()
+        const sym = activeSymbols.find((s) => s.name.toLowerCase() === lower)
         if (sym) {
           return {
             range: {
@@ -140,26 +138,23 @@ export function STEditor({
               endColumn: word.endColumn,
             },
             contents: [
-              {
-                value: `**${sym.name}** : \`${sym.type_name}\``,
-              },
+              { value: `**${sym.name}** : \`${sym.type_name}\`` },
               { value: `*${sym.direction}*` },
             ],
           }
         }
-        // Keyword / builtin / type fallback. Useful for "what is TON?"
-        // — we don't have docs inline, but we name the category.
-        if (keywords.includes(word.word as never)) {
+        const upper = word.word.toUpperCase()
+        if (KEYWORD_SET.has(upper)) {
           return makeHover(position, word, "**keyword**")
         }
-        if (typeKeywords.includes(word.word as never)) {
-          return makeHover(position, word, `**IEC type** \`${word.word}\``)
+        if (TYPE_SET.has(upper)) {
+          return makeHover(position, word, `**IEC type** \`${upper}\``)
         }
-        if (builtins.includes(word.word as never)) {
+        if (BUILTIN_SET.has(upper)) {
           return makeHover(
             position,
             word,
-            `**Standard library** — \`${word.word}\`. See \`cs explain\` if a diagnostic refers to it.`,
+            `**Standard library** — \`${upper}\`. Use \`cs check <CODE>\` for diagnostic details.`,
           )
         }
         return null
@@ -169,58 +164,36 @@ export function STEditor({
     languageRegistered = true
   }, [])
 
-  // Agent-generated reveal: give every visible Monaco line a small
-  // slide-in with a per-line stagger, so code reads as being WRITTEN
-  // rather than blinked into place. Runs only on `spawnTick` bumps
-  // (SSE-driven agent updates) — human typing never triggers it.
-  // Monaco rebuilds `.view-line` DOM asynchronously after the value
-  // prop lands, hence the double-rAF + small delay before we stamp
-  // delays; lines are staggered by their on-screen position (virtual
-  // scrolling does not keep DOM order = visual order).
+  // Jump editor cursor + scroll smoothly when a diagnostic is clicked in the Problems drawer.
   useEffect(() => {
-    if (spawnTick === 0) return
-    const t = setTimeout(() => {
-      requestAnimationFrame(() =>
-        requestAnimationFrame(() => {
-          const dom = editorRef.current?.getDomNode()
-          if (!dom) return
-          const lines = [...dom.querySelectorAll<HTMLElement>(".view-line")].sort(
-            (a, b) => a.offsetTop - b.offsetTop,
-          )
-          lines.forEach((el, i) => {
-            el.style.animationDelay = `${Math.min(i * 22, 700)}ms`
-          })
-          dom.classList.add("pou-lines-spawn")
-          setTimeout(() => {
-            dom.classList.remove("pou-lines-spawn")
-            lines.forEach((el) => {
-              el.style.animationDelay = ""
-            })
-          }, 1600)
-        }),
-      )
-    }, 60)
-    return () => clearTimeout(t)
-  }, [spawnTick])
+    if (!reveal || !editorRef.current) return
+    const ed = editorRef.current
+    const lineNumber = Math.max(1, reveal.line)
+    const column = Math.max(1, reveal.column)
+    ed.revealPositionInCenter({ lineNumber, column })
+    ed.setPosition({ lineNumber, column })
+    ed.focus()
+  }, [reveal])
 
-  // Refetch symbols whenever the source settles. Same 350ms debounce
-  // as the diagnostics path; if symbols fetch fails we just keep the
-  // last good list (network blip shouldn't kill completion).
+  // Refetch symbols whenever the source settles (with cancellation so stale
+  // responses from a previous buffer can never overwrite the current one).
   useEffect(() => {
+    let cancelled = false
     const handle = setTimeout(async () => {
       try {
-        symbolsRef.current = await fetchSymbols(value, "st")
+        const next = await fetchSymbols(value, "st")
+        if (!cancelled) activeSymbols = next
       } catch (e) {
-        console.warn("ST symbols fetch failed:", e)
+        if (!cancelled) console.warn("ST symbols fetch failed:", e)
       }
     }, 350)
-    return () => clearTimeout(handle)
+    return () => {
+      cancelled = true
+      clearTimeout(handle)
+    }
   }, [value])
 
   // Push diagnostics into Monaco's marker pool whenever they change.
-  // We also forward Monaco's `relatedInformation` field so the
-  // "did you mean: foo?" hints show up under the error squiggle —
-  // ironplc Diagnostic.secondary populates `related[]` upstream.
   useEffect(() => {
     const editor = editorRef.current
     const monaco = monacoRef.current
@@ -258,29 +231,15 @@ export function STEditor({
       language={LANGUAGE_ID}
       value={value}
       theme={theme}
-      // Themes must exist before the first paint, otherwise Monaco falls
-      // back to stock `vs` for a frame and the editor flashes white on a
-      // dark workbench. `beforeMount` runs ahead of that first paint;
-      // `onMount` would be one frame too late.
       beforeMount={defineAcidThemes}
       onChange={(v) => onChange(v ?? "")}
       onMount={handleMount}
       loading={<div role="status" className="p-4 text-[13px] text-muted-foreground">Loading code editor…</div>}
-      options={{
-        ...editorOptions,
-        fontFamily: '"IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace',
-        fontSize: 14,
-        lineHeight: 22,
-        readOnly,
-        domReadOnly: readOnly,
-      }}
+      options={options}
     />
   )
 }
 
-/** Small helper to assemble a Monaco hover object from a single
- *  markdown string. Used by the keyword / builtin / type fallback
- *  branches in the hover provider above. */
 function makeHover(
   position: { lineNumber: number; column: number },
   word: { word: string; startColumn: number; endColumn: number },

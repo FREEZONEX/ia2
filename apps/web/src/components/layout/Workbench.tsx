@@ -1,4 +1,4 @@
-import { ChevronRight, Search, X } from "@/components/ui/icons"
+import { Check, ChevronRight, Copy, Search, X } from "@/components/ui/icons"
 import { useEffect, useState, useRef } from "react"
 import { Group, Panel, Separator, usePanelRef, type Layout } from "react-resizable-panels"
 import { SidebarProvider, SidebarTrigger, useSidebar } from "@/components/ui/sidebar"
@@ -24,15 +24,22 @@ export function Workbench() {
 
 function GlobalErrorToast() {
   const { error, clearError } = useRuntime()
+  const [paused, setPaused] = useState(false)
+  const [copied, setCopied] = useState(false)
   useEffect(() => {
-    if (!error) return
+    setCopied(false)
+  }, [error])
+  useEffect(() => {
+    if (!error || paused) return
     const t = window.setTimeout(clearError, 8000)
     return () => window.clearTimeout(t)
-  }, [error, clearError])
+  }, [error, paused, clearError])
   if (!error) return null
   return (
     <div
       role="alert"
+      onMouseEnter={() => setPaused(true)}
+      onMouseLeave={() => setPaused(false)}
       // z-[100] keeps the toast above modal dialog overlays (Radix uses
       // z-50) — a create dialog stays open on failure, so its error must
       // float over the dimming overlay, not behind it.
@@ -41,14 +48,30 @@ function GlobalErrorToast() {
       <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">
         {error}
       </span>
-      <button
-        type="button"
-        onClick={clearError}
-        aria-label="Dismiss error"
-        className="-mt-0.5 -mr-1 shrink-0 rounded p-0.5 text-destructive/70 hover:bg-destructive/10 hover:text-destructive"
-      >
-        <X className="size-3.5" />
-      </button>
+      <div className="-mt-0.5 -mr-1 flex shrink-0 items-center gap-0.5">
+        <button
+          type="button"
+          onClick={() => {
+            void navigator.clipboard?.writeText(error).then(() => {
+              setCopied(true)
+              window.setTimeout(() => setCopied(false), 1800)
+            })
+          }}
+          aria-label="Copy error message"
+          title={copied ? "Copied" : "Copy error"}
+          className="rounded p-0.5 text-destructive/70 hover:bg-destructive/10 hover:text-destructive"
+        >
+          {copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+        </button>
+        <button
+          type="button"
+          onClick={clearError}
+          aria-label="Dismiss error"
+          className="rounded p-0.5 text-destructive/70 hover:bg-destructive/10 hover:text-destructive"
+        >
+          <X className="size-3.5" />
+        </button>
+      </div>
     </div>
   )
 }

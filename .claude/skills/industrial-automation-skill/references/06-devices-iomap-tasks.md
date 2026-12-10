@@ -21,6 +21,7 @@ reapply the edit instead of supplying a fresh version for stale content.
 ```bash
 echo '{"detected":[16,32,48]}'    | cs api POST /api/devices/<name>/esi-assemble --from -   # modular EtherCAT, decimal idents
 echo '{"node_id":"ns=2;s=Line1"}' | cs api POST /api/devices/<name>/opcua-browse --from -   # omit node_id for ObjectsFolder
+echo '{}'                         | cs api POST /api/devices/<name>/modbus-probe --from -   # live Modbus test: RTT, raw hex, 4 word orders
 ```
 
 > **The device body is the full `Device`**: a top-level `"name"` (must equal `<name>`, else 400) **and** a `"protocol"` discriminator (`modbus` | `ethercat` | `opcua` | `canopen`), then that protocol's fields — exactly what `cs get devices/<name>` prints, so it round-trips. `iomap` / `tasks` have no envelope (bodies start at `mappings` / `tasks`). Alarm *definitions* live in `alarms.toml` on the same pattern (`cs get alarms --etag-file alarms.etag` / `cs set alarms --from - --if-match @alarms.etag`); shape + sim/alarm workflow are in `09-sim-alarms.md`.
@@ -72,17 +73,27 @@ Transport is a **tagged union** on `kind`. Old flat-`host`/`port` projects still
 
 `address` is 0-based. An iomap `direction: output` against a read-only channel is a type error.
 
-### Register data types (direct-to-instrument)
-Register channels take two optional fields (default `u16` / `hi_lo`):
+### Register data types, word orders & closed-loop tuning
+Register channels accept optional fields (defaults: `u16`, `hi_lo`, `access: "write"`, `failsafe: { "mode": "zero" }`):
 ```json
-{ "name": "flow",  "kind": "input_register", "address": 2,  "data_type": "f32", "word_order": "hi_lo" },
-{ "name": "total", "kind": "input_register", "address": 30, "data_type": "u32", "word_order": "lo_hi" }
+{ "name": "flow",  "kind": "input_register",   "address": 2,  "data_type": "f32", "word_order": "hi_lo" },
+{ "name": "total", "kind": "input_register",   "address": 30, "data_type": "u32", "word_order": "lo_hi" },
+{ "name": "valve", "kind": "holding_register", "address": 10, "data_type": "u16",
+  "scale": { "raw_min": 0, "raw_max": 10000, "eng_min": 0, "eng_max": 100, "clamp": true },
+  "deadband": 0.2, "failsafe": { "mode": "value", "value": 0 } },
+{ "name": "run_bit", "kind": "holding_register", "address": 20, "data_type": "u16", "bit": 3 }
 ```
 - `data_type`: `u16` (def) | `i16` | `u32` | `i32` | `f32`. 32-bit types span **two consecutive registers** from `address`.
-- `word_order` (32-bit only): `hi_lo` = ABCD (spec default) | `lo_hi` = CDAB (common on Chinese instruments). Float reads as garbage (1.18e-38) → flip this first. Coils/discretes ignore both.
-- `access`: `write` (default) | `read`. The register KIND alone does not grant write permission — couplers routinely map read-only measurements into HOLDING registers (the NX6 maps its DI word and AIs there; see `examples/nx6_modbus`). Mark those `"read"`: writes to them are rejected up front, and the shutdown/trip **failsafe sweep** (which zeroes every writable coil + holding register — deliberate on a field bus, unlike OPC UA's opt-in) skips them instead of drawing an Illegal-data-address exception. `validate_iomap` errors on an Output binding to an `access="read"` channel and warns when an input-only writable register is still marked writable.
+- `word_order` (32-bit only): `hi_lo` = ABCD (spec default) | `lo_hi` = CDAB | `byte_swap_hi_lo` = BADC | `byte_swap_lo_hi` = DCBA. Use `POST /api/devices/<name>/modbus-probe` to see all four decodings side by side from live raw bytes. Coils/discretes ignore both.
+- `scale`: optional linear engineering scaling `{ raw_min, raw_max, eng_min, eng_max, clamp? }` — maps raw counts (e.g. `0..10000`) to/from engineering units (`REAL`, e.g. `0..100%`) transparently inside the adapter.
+- `bit` (`0..15`, 16-bit registers only): extracts a single bit as `BOOL` on read and performs masked read-modify-write on output.
+- `deadband` (writable registers): suppresses redundant bus writes when `|new - last| <= deadband` (prevents PID jitter flooding slow RS-485 links).
+- `failsafe` (writable channels): `{ "mode": "zero" }` (default) | `{ "mode": "value", "value": <f64> }` (e.g. safe 50% damper position) | `{ "mode": "hold" }` (leave actuator as-is on stop/trip).
+- `access`: `write` (default) | `read`. The register KIND alone does not grant write permission — couplers routinely map read-only measurements into HOLDING registers (the NX6 maps its DI word and AIs there; see `examples/nx6_modbus`). Mark those `"read"`: writes to them are rejected up front, and the shutdown/trip **failsafe sweep** skips them instead of drawing an Illegal-data-address exception. `validate_iomap` errors on an Output binding to an `access="read"` channel and warns when an input-only writable register is still marked writable.
+- **Closed-loop device timing/resilience** (all optional): `poll_interval_ms` (min 5 ms TCP / 10 ms RTU), `timeout_ms`, `reconnect_backoff_ms`, `inter_frame_delay_ms` (RS-485 settle), `max_span_gap` (default 8; 0 = no gap bridging), `unhealthy_after_failures` (default 3; 1 = fastest trip), `output_refresh_ms` (periodic re-push of unchanged outputs for slave power-cycle recovery).
+- **Virtual health channels**: every Modbus device automatically exposes read-only input channels `_healthy` (`BOOL`) and `_poll_age_ms` (`DINT`) so PLC logic can directly interlock on link loss or stale measurements.
 
-The adapter merges channels into contiguous **read spans** per function code and bulk-refreshes a mirror every `poll_interval_ms` — a few reads, not one per channel (scales to hundreds). Writes queue so the single RTU connection is never concurrent; a failed poll holds last-known and retries.
+The adapter merges channels into contiguous **read spans** (with automatic per-channel split fallback if a slave rejects bridged gaps), commits each poll cycle atomically to the input mirror, coalesces outputs latest-value-wins (never queueing stale PID setpoints behind bus I/O), and batches contiguous holding-register writes via FC16 (falling back to FC06 on slaves that don't support FC16). Live telemetry (`avg_rtt_ms`, `max_rtt_ms`, `poll_count`, `write_count`, `coalesced_writes`, errors) is exposed under `device_health[].modbus` on `/api/runtime/status`.
 
 ---
 

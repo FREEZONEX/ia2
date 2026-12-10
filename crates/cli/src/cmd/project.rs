@@ -14,7 +14,7 @@ pub(crate) fn cmd_project_check(path: &Path, json: bool) -> Result<i32> {
     let outcome = ironplc_bridge::compile_project(&store);
     let (ok, message): (bool, String) = match outcome {
         Ok(_) => (true, "clean".into()),
-        Err(e) => (false, format!("{e:?}")),
+        Err(e) => (false, format!("{e:#}")),
     };
 
     if json {

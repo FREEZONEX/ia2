@@ -11,10 +11,12 @@ import { cn } from "@/lib/utils"
  */
 export function Field({
   label,
+  hint,
   className,
   children,
 }: {
   label: string
+  hint?: string
   className?: string
   children: React.ReactNode
 }) {
@@ -28,6 +30,7 @@ export function Field({
         {label}
       </Label>
       {child ? React.cloneElement(child, { id, "aria-labelledby": child.props["aria-labelledby"] ?? `${id}-label` }) : children}
+      {hint && <p className="text-[11px] leading-snug text-muted-foreground">{hint}</p>}
     </div>
   )
 }
