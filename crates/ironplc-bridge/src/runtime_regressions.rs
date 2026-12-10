@@ -275,6 +275,10 @@ fn retry_spec(addr: std::net::SocketAddr) -> DeviceSpec {
             poll_interval_ms: 20,
             timeout_ms: Some(100),
             reconnect_backoff_ms: None,
+            inter_frame_delay_ms: None,
+            max_span_gap: None,
+            unhealthy_after_failures: None,
+            output_refresh_ms: None,
             channels: Vec::new(),
         }),
     }
@@ -567,6 +571,10 @@ fn coil_spec(front: std::net::SocketAddr, timeout_ms: u32) -> DeviceSpec {
         data_type: Default::default(),
         word_order: Default::default(),
         access: Default::default(),
+        scale: None,
+        bit: None,
+        deadband: None,
+        failsafe: None,
     }];
     spec
 }

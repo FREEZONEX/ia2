@@ -145,8 +145,10 @@ pub fn standard_stages(
         (
             "events",
             Box::new(move |snap| {
-                // No subscribers is fine.
-                let _ = events.send(snap.clone());
+                // Skip deep-cloning VarSnapshot when no SSE client is connected.
+                if events.receiver_count() > 0 {
+                    let _ = events.send(snap.clone());
+                }
             }),
         ),
     ]

@@ -226,23 +226,35 @@ impl AlarmEngine {
         let mut changed = false;
         let device_health = snap.device_health.as_deref().unwrap_or_default();
         for health in device_health {
-            self.device_defs.entry(health.name.clone()).or_insert_with(|| AlarmDef {
-                id: format!("{}{}", project::DEVICE_ALARM_PREFIX, health.name),
-                variable: format!("device:{}", health.name),
-                condition: AlarmCondition::IsFalse,
-                limit: None, deadband: 0.0, delay_ms: DEVICE_LOSS_DELAY_MS,
-                severity: AlarmSeverity::High,
-                message: format!("Device '{}' is unavailable — check its power and fieldbus connection; input values are stale", health.name),
-            });
+            if !self.device_defs.contains_key(&health.name) {
+                self.device_defs.insert(health.name.clone(), AlarmDef {
+                    id: format!("{}{}", project::DEVICE_ALARM_PREFIX, health.name),
+                    variable: format!("device:{}", health.name),
+                    condition: AlarmCondition::IsFalse,
+                    limit: None, deadband: 0.0, delay_ms: DEVICE_LOSS_DELAY_MS,
+                    severity: AlarmSeverity::High,
+                    message: format!("Device '{}' is unavailable — check its power and fieldbus connection; input values are stale", health.name),
+                });
+            }
         }
+        // Index variables once per snapshot so evaluation stays O(defs + vars)
+        // instead of O(defs * vars) at 10 Hz.
+        let var_by_name: HashMap<&str, &crate::runtime::VarValue> = if self.defs.is_empty() {
+            HashMap::new()
+        } else {
+            let mut map = HashMap::with_capacity(snap.vars.len());
+            for v in &snap.vars {
+                map.entry(v.name.as_str()).or_insert(v);
+            }
+            map
+        };
         let values = self
             .defs
             .iter()
             .map(|def| {
-                let value = snap
-                    .vars
-                    .iter()
-                    .find(|v| v.name == def.variable)
+                let value = var_by_name
+                    .get(def.variable.as_str())
+                    .copied()
                     .filter(|v| !v.input.as_ref().is_some_and(|q| q.stale))
                     .and_then(|v| {
                         let value = typed_value(&v.type_name, v.bits, &v.value);
@@ -262,7 +274,10 @@ impl AlarmEngine {
                 )
             }));
         for (def, value) in values {
-            let st = self.states.entry(def.id.clone()).or_default();
+            let st = match self.states.get_mut(&def.id) {
+                Some(st) => st,
+                None => self.states.entry(def.id.clone()).or_default(),
+            };
             let Some(value) = value else {
                 // Unknown input cannot raise OR clear a process alarm. A
                 // missing interval also cannot count toward its debounce.
@@ -343,6 +358,20 @@ impl AlarmEngine {
                 .then(b.raised_at_us.cmp(&a.raised_at_us))
         });
         out
+    }
+
+    /// Count of alarms currently needing operator attention (active or
+    /// cleared-unacked) without cloning or sorting `AlarmState` entries.
+    pub fn standing_count(&self) -> usize {
+        self.defs
+            .iter()
+            .chain(self.device_defs.values())
+            .chain(self.builtin_defs.values())
+            .filter(|d| {
+                let st = self.states.get(&d.id).unwrap_or(&DEFAULT_RT);
+                st.active || st.cleared_unacked
+            })
+            .count()
     }
 
     /// Most-recent-first journal slice.
@@ -633,6 +662,7 @@ mod tests {
         let mut snap = snap(t_us, 0.0);
         snap.device_health = Some(vec![crate::DeviceHealth {
             cycle: None,
+            modbus: None,
             name: "bus0".into(),
             healthy,
         }]);

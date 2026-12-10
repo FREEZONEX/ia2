@@ -111,6 +111,7 @@ fn qos_of(q: u8) -> QoS {
 }
 
 async fn run(ctx: NorthboundCtx) {
+    let ctx = Arc::new(ctx);
     let cfg = &ctx.config;
     let client_id = if cfg.client_id.is_empty() {
         format!("ia2-{}", ctx.project_name)
@@ -140,6 +141,10 @@ async fn run(ctx: NorthboundCtx) {
     // Shared by the publisher and the reconnect handler below, so a broker
     // reconnect while degraded re-asserts `degraded`, not a false `online`.
     let degraded = Arc::new(AtomicBool::new(false));
+    // Track live broker connectivity so the periodic publisher never fills
+    // rumqttc's bounded request channel while disconnected (which would
+    // deadlock any `.await` publish made on reconnect).
+    let connected = Arc::new(AtomicBool::new(false));
 
     // Publisher half — periodic snapshot + retained birth message. Owned
     // by the runtime process; dies with it (no explicit join needed).
@@ -149,14 +154,11 @@ async fn run(ctx: NorthboundCtx) {
         let latest = ctx.latest.clone();
         let tap = ctx.tap.clone();
         let degraded = degraded.clone();
+        let connected = connected.clone();
         let interval = Duration::from_millis(cfg.publish_interval_ms.max(100) as u64);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(interval);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // Birth: the retained status (delivery rides on the event loop).
-            let _ = client
-                .publish(format!("{prefix}/status"), qos, true, status_now(&degraded))
-                .await;
             loop {
                 tick.tick().await;
                 let lost = crate::supervisor::assess(&tap.health()).is_some();
@@ -174,60 +176,88 @@ async fn run(ctx: NorthboundCtx) {
                             "snapshots are current again"
                         }
                     );
-                    let _ = client
-                        .publish(format!("{prefix}/status"), qos, true, status)
-                        .await;
+                    if connected.load(Ordering::Relaxed) {
+                        let _ = client.try_publish(format!("{prefix}/status"), qos, true, status);
+                    }
                 }
-                if !step.publish_snapshot {
+                if !step.publish_snapshot || !connected.load(Ordering::Relaxed) {
                     continue;
                 }
                 let snap = latest.lock().clone();
                 let Some(snap) = snap else { continue };
                 let payload = snapshot_json(&snap);
-                if let Err(e) = client
-                    .publish(format!("{prefix}/snapshot"), qos, false, payload)
-                    .await
+                if let Err(e) =
+                    client.try_publish(format!("{prefix}/snapshot"), qos, false, payload)
                 {
-                    tracing::debug!(%e, "northbound publish queue error");
+                    tracing::debug!(%e, "northbound publish queue busy; dropping stale snapshot");
                 }
             }
         })
     };
 
-    if cfg.allow_write {
-        if let Err(e) = client.subscribe(format!("{prefix}/write"), qos).await {
-            tracing::warn!(%e, "northbound write-topic subscribe failed");
-        } else {
-            tracing::info!(topic = %format!("{prefix}/write"), "northbound write topic enabled");
-        }
-    }
+    let allow_write = cfg.allow_write;
+    let write_topic = format!("{prefix}/write");
+    // Process inbound writes in strict FIFO order on a dedicated task so a
+    // slow PLC scan never stalls MQTT keepalive/event_loop polling while
+    // preserving causal command ordering (e.g., setpoint then start).
+    let write_tx = if allow_write {
+        tracing::info!(topic = %write_topic, "northbound write topic enabled");
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let write_ctx = ctx.clone();
+        tokio::spawn(async move {
+            while let Some(payload) = rx.recv().await {
+                handle_write(&write_ctx, &payload).await;
+            }
+        });
+        Some(tx)
+    } else {
+        None
+    };
 
     tracing::info!(
         broker = %format!("{}:{}", cfg.broker_host, cfg.broker_port),
         prefix = %prefix,
         interval_ms = cfg.publish_interval_ms,
-        allow_write = cfg.allow_write,
+        allow_write,
         "northbound mqtt starting"
     );
 
     // Event loop half — drives the connection; handles inbound writes.
+    // Never `.await` client publishes/subscribes directly inside this task:
+    // rumqttc's request channel is only drained by `event_loop.poll()`, so
+    // awaiting a full channel here self-deadlocks the connection.
     loop {
         match event_loop.poll().await {
             Ok(Event::Incoming(Packet::Publish(p))) => {
-                if cfg.allow_write && p.topic == format!("{prefix}/write") {
-                    handle_write(&ctx, &p.payload).await;
+                if let Some(tx) = &write_tx {
+                    if p.topic == write_topic && tx.try_send(p.payload.to_vec()).is_err() {
+                        tracing::warn!(topic = %write_topic, "northbound write queue full; dropping inbound command");
+                    }
                 }
             }
             Ok(Event::Incoming(Packet::ConnAck(_))) => {
+                connected.store(true, Ordering::Relaxed);
                 tracing::info!("northbound mqtt connected");
-                // (Re)assert the retained status after every (re)connect: what
-                // the feed is NOW, which is `online` only while it is live.
-                let _ = client
-                    .publish(format!("{prefix}/status"), qos, true, status_now(&degraded))
-                    .await;
+                // Subscribe before announcing `online` so observers waiting on
+                // the retained birth status can immediately publish writes.
+                let client = client.clone();
+                let status_topic = format!("{prefix}/status");
+                let status_text = status_now(&degraded);
+                let sub_topic = allow_write.then(|| write_topic.clone());
+                tokio::spawn(async move {
+                    if let Some(topic) = sub_topic {
+                        if let Err(e) = client.subscribe(topic, qos).await {
+                            tracing::warn!(%e, "northbound write-topic subscribe failed");
+                        }
+                    }
+                    if let Err(e) = client.publish(status_topic, qos, true, status_text).await {
+                        tracing::debug!(%e, "northbound status publish failed after connect");
+                    }
+                });
             }
             Ok(_) => {}
             Err(e) => {
+                connected.store(false, Ordering::Relaxed);
                 tracing::warn!(%e, "northbound mqtt connection error; retrying");
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
@@ -445,6 +475,7 @@ mod tests {
             vars: vec![input],
             device_health: Some(vec![ironplc_bridge::DeviceHealth {
                 cycle: None,
+                modbus: None,
                 name: "meter".into(),
                 healthy: false,
             }]),

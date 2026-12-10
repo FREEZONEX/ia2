@@ -9,7 +9,7 @@
 //! Query serves min/max/last buckets so a trend over any window is one
 //! HTTP GET — no client-side accumulation, no history lost on reload.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,7 +17,7 @@ use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 use serde::Serialize;
 use ts_rs::TS;
 
@@ -74,7 +74,7 @@ pub struct HistoryResponse {
 }
 
 struct Inner {
-    series: HashMap<String, Vec<(u64, f64, bool)>>, // ring via rotate-trim
+    series: HashMap<String, VecDeque<(u64, f64, bool)>>,
     last_sample_us: u64,
 }
 
@@ -182,7 +182,7 @@ impl Drop for PersistQueue {
 /// instead make every later call panic, and the snapshot task that feeds this
 /// is one of them.
 pub struct Historian {
-    inner: Mutex<Inner>,
+    inner: RwLock<Inner>,
     capacity: usize,
     sample_interval_us: u64,
     /// `None` for an in-memory historian (the IDE server's).
@@ -214,7 +214,7 @@ impl Historian {
             }
         }
         Self {
-            inner: Mutex::new(inner),
+            inner: RwLock::new(inner),
             capacity,
             sample_interval_us: sample_interval_us.max(100_000),
             persist,
@@ -232,7 +232,7 @@ impl Historian {
         sink: Box<dyn FnMut(&str) + Send>,
     ) -> Self {
         Self {
-            inner: Mutex::new(Inner {
+            inner: RwLock::new(Inner {
                 series: HashMap::new(),
                 last_sample_us: 0,
             }),
@@ -259,7 +259,7 @@ impl Historian {
     /// Drop every ring (project closed). Persistence files are left
     /// alone — they belong to the edge's post-mortem story.
     pub fn clear(&self) {
-        let mut inner = self.inner.lock();
+        let mut inner = self.inner.write();
         inner.series.clear();
         inner.last_sample_us = 0;
     }
@@ -267,56 +267,63 @@ impl Historian {
     /// Feed one live snapshot; throttled internally to the sample
     /// cadence. Non-numeric variables are skipped (BOOL records 0/1).
     pub fn note_snapshot(&self, snap: &VarSnapshot) {
-        let mut inner = self.inner.lock();
-        // `timestamp_us` is elapsed-since-THIS-run, so it rewinds to zero every
-        // time a program is started. The IDE server shares one historian across
-        // runs — `clear()` only fires on project close — so without this a
-        // forward-only throttle discards every sample of the new run until its
-        // clock passes the old run's last one. A ten-minute run costs ten
-        // minutes of the next run's history: flat trend, no error, nothing in a
-        // log.
-        //
-        // Rings go too, not just the cursor. The axis is per-run, so samples
-        // from two runs are not comparable; keeping them would leave the ring
-        // non-monotonic, and `query` buckets by walking samples in order and
-        // merging into the LAST point — out-of-order input there does not
-        // merge, it emits points that jump backwards in time.
-        if snap.timestamp_us < inner.last_sample_us {
-            tracing::info!(
-                previous_last_us = inner.last_sample_us,
-                now_us = snap.timestamp_us,
-                "snapshot clock rewound — new run; starting a fresh history window"
-            );
-            inner.series.clear();
-            inner.last_sample_us = 0;
-        }
-        if snap.timestamp_us < inner.last_sample_us + self.sample_interval_us {
-            return;
-        }
-        inner.last_sample_us = snap.timestamp_us;
-
-        let mut line = serde_json::Map::new();
-        let mut stale_vars = Vec::new();
-        for var in &snap.vars {
-            let tv = typed_value(&var.type_name, var.bits, &var.value);
-            let v = tv
-                .as_f64()
-                .or_else(|| tv.as_bool().map(|b| if b { 1.0 } else { 0.0 }));
-            let Some(v) = v else { continue };
-            let ring = inner.series.entry(var.name.clone()).or_default();
-            let stale = var.input.as_ref().is_some_and(|q| q.stale);
-            ring.push((snap.timestamp_us, v, stale));
-            if stale {
-                stale_vars.push(var.name.as_str());
+        let persist_enabled = self.persist.is_some();
+        let mut persist_line_data: Option<(serde_json::Map<String, serde_json::Value>, Vec<&str>)> =
+            None;
+        {
+            let mut inner = self.inner.write();
+            if snap.timestamp_us < inner.last_sample_us {
+                tracing::info!(
+                    previous_last_us = inner.last_sample_us,
+                    now_us = snap.timestamp_us,
+                    "snapshot clock rewound — new run; starting a fresh history window"
+                );
+                inner.series.clear();
+                inner.last_sample_us = 0;
             }
-            if ring.len() > self.capacity {
-                let excess = ring.len() - self.capacity;
-                ring.drain(..excess);
+            if snap.timestamp_us < inner.last_sample_us + self.sample_interval_us {
+                return;
             }
-            line.insert(var.name.clone(), serde_json::json!(v));
+            inner.last_sample_us = snap.timestamp_us;
+
+            let mut line = if persist_enabled {
+                Some(serde_json::Map::with_capacity(snap.vars.len()))
+            } else {
+                None
+            };
+            let mut stale_vars = Vec::new();
+            for var in &snap.vars {
+                let tv = typed_value(&var.type_name, var.bits, &var.value);
+                let v = tv
+                    .as_f64()
+                    .or_else(|| tv.as_bool().map(|b| if b { 1.0 } else { 0.0 }));
+                let Some(v) = v else { continue };
+                let stale = var.input.as_ref().is_some_and(|q| q.stale);
+                let ring = match inner.series.get_mut(&var.name) {
+                    Some(ring) => ring,
+                    None => inner
+                        .series
+                        .entry(var.name.clone())
+                        .or_insert_with(|| VecDeque::with_capacity(self.capacity.min(256))),
+                };
+                ring.push_back((snap.timestamp_us, v, stale));
+                while ring.len() > self.capacity {
+                    ring.pop_front();
+                }
+                if let Some(ref mut map) = line {
+                    if stale {
+                        stale_vars.push(var.name.as_str());
+                    }
+                    map.insert(var.name.clone(), serde_json::json!(v));
+                }
+            }
+            if let Some(map) = line {
+                persist_line_data = Some((map, stale_vars));
+            }
         }
 
-        if let Some(persist) = &self.persist {
+        // Serialize outside the lock so readers aren't stalled by JSON formatting.
+        if let (Some(persist), Some((line, stale_vars))) = (&self.persist, persist_line_data) {
             persist.offer(
                 serde_json::json!({ "t": snap.timestamp_us, "v": line, "stale": stale_vars })
                     .to_string(),
@@ -332,7 +339,7 @@ impl Historian {
         to_us: u64,
         step_ms: u64,
     ) -> HistoryResponse {
-        let inner = self.inner.lock();
+        let inner = self.inner.read();
         // `step_ms` comes straight off the request. Saturating, so a step too
         // large to express in microseconds is one bucket covering everything
         // rather than an overflow (and, where it wraps to zero, a division by
@@ -349,32 +356,36 @@ impl Historian {
         let series = names
             .iter()
             .map(|name| {
-                let samples = inner.series.get(name).map(Vec::as_slice).unwrap_or(&[]);
-                if let Some((t, _, _)) = samples.first() {
-                    oldest = oldest.min(*t);
-                }
                 let mut points: Vec<HistoryPoint> = Vec::new();
-                for (t, v, stale) in samples {
-                    if *t < from_us || (to_us > 0 && *t > to_us) {
-                        continue;
+                if let Some(samples) = inner.series.get(name) {
+                    if let Some((t, _, _)) = samples.front() {
+                        oldest = oldest.min(*t);
                     }
-                    let bucket = t - (t - from_us) % step_us;
-                    match points.last_mut() {
-                        Some(p) if p.t_us == bucket => {
-                            p.min = p.min.min(*v);
-                            p.max = p.max.max(*v);
-                            p.v = *v;
-                            if *stale {
-                                p.stale = Some(true);
-                            }
+                    // Binary search for `from_us` so recent-window queries over
+                    // full 2-hour rings skip old samples in O(log N).
+                    let start = samples.partition_point(|(t, _, _)| *t < from_us);
+                    for (t, v, stale) in samples.iter().skip(start) {
+                        if to_us > 0 && *t > to_us {
+                            break;
                         }
-                        _ => points.push(HistoryPoint {
-                            t_us: bucket,
-                            min: *v,
-                            max: *v,
-                            v: *v,
-                            stale: stale.then_some(true),
-                        }),
+                        let bucket = t - (t - from_us) % step_us;
+                        match points.last_mut() {
+                            Some(p) if p.t_us == bucket => {
+                                p.min = p.min.min(*v);
+                                p.max = p.max.max(*v);
+                                p.v = *v;
+                                if *stale {
+                                    p.stale = Some(true);
+                                }
+                            }
+                            _ => points.push(HistoryPoint {
+                                t_us: bucket,
+                                min: *v,
+                                max: *v,
+                                v: *v,
+                                stale: stale.then_some(true),
+                            }),
+                        }
                     }
                 }
                 HistorySeries {
@@ -457,7 +468,11 @@ fn rotate(p: &mut Persist) {
 
 /// Load the newest segments into fresh rings so an edge restart keeps
 /// its recent history. Reads oldest→newest so rings end up in order.
-fn preload(series: &mut HashMap<String, Vec<(u64, f64, bool)>>, dir: &PathBuf, capacity: usize) {
+fn preload(
+    series: &mut HashMap<String, VecDeque<(u64, f64, bool)>>,
+    dir: &PathBuf,
+    capacity: usize,
+) {
     for seg in segment_paths(dir) {
         let Ok(file) = std::fs::File::open(&seg) else {
             continue;
@@ -474,14 +489,16 @@ fn preload(series: &mut HashMap<String, Vec<(u64, f64, bool)>>, dir: &PathBuf, c
             };
             for (name, v) in vals {
                 if let Some(v) = v.as_f64() {
-                    let ring = series.entry(name.clone()).or_default();
+                    let ring = series
+                        .entry(name.clone())
+                        .or_insert_with(|| VecDeque::with_capacity(capacity.min(256)));
                     let stale = row
                         .get("stale")
                         .and_then(|s| s.as_array())
                         .is_some_and(|s| s.iter().any(|s| s.as_str() == Some(name)));
-                    ring.push((t, v, stale));
-                    if ring.len() > capacity {
-                        ring.remove(0);
+                    ring.push_back((t, v, stale));
+                    while ring.len() > capacity {
+                        ring.pop_front();
                     }
                 }
             }
@@ -665,7 +682,7 @@ mod tests {
         // next caller still works and still sees what was recorded.
         let h = four_samples();
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = h.inner.lock();
+            let _guard = h.inner.write();
             panic!("a caller died holding the historian lock");
         }));
         assert!(caught.is_err());

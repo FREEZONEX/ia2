@@ -85,15 +85,18 @@ impl LogCapture {
     }
 
     fn push_line(&self, line: String) {
+        let broadcast = self.tx.receiver_count() > 0;
+        let line_for_tx = broadcast.then(|| line.clone());
         {
             let mut b = self.buf.lock();
             while b.len() >= self.cap {
                 b.pop_front();
             }
-            b.push_back(line.clone());
+            b.push_back(line);
         }
-        // No subscribers is fine — ignore the send error.
-        let _ = self.tx.send(line);
+        if let Some(line) = line_for_tx {
+            let _ = self.tx.send(line);
+        }
     }
 
     /// Most recent `n` captured lines, oldest-first.
@@ -1162,13 +1165,7 @@ struct Status {
 async fn status(State(state): State<AppState>) -> Json<Status> {
     let last_snapshot = state.latest.lock().clone();
     let scan_count = last_snapshot.as_ref().map(|s| s.scan_count).unwrap_or(0);
-    let alarms_standing = state
-        .alarms
-        .lock()
-        .states()
-        .iter()
-        .filter(|a| a.standing())
-        .count();
+    let alarms_standing = state.alarms.lock().standing_count();
     Json(Status {
         retain: state.handle.retain().status(),
         runtime_id: runtime_instance_id(),

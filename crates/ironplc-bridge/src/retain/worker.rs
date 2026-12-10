@@ -399,6 +399,14 @@ impl RetainWriter {
             task,
         }
     }
+    /// True if a periodic sample can be accepted right now without building
+    /// `BTreeMap` state that would just be dropped against a full mailbox.
+    pub(crate) fn can_accept_sample(&self) -> bool {
+        self.samples
+            .as_ref()
+            .is_some_and(|sender| sender.capacity() > 0)
+    }
+
     /// A full mailbox skips this sample; the next period samples the current
     /// VM. There is at most one queued sample plus one in flight.
     pub(crate) fn sample(
@@ -416,20 +424,28 @@ impl RetainWriter {
             return;
         } // no partial checkpoint
         let generation = self.control.generation.load(Ordering::Acquire);
-        let sample = Sample {
-            state: {
-                let mut state = plan.sample(raw, generation, scan_count);
-                state.resolution = self.control.resolution.get().cloned().flatten();
-                state
-            },
-            sampled_ms: self.control.elapsed_ms(),
-        };
         if final_sample {
+            let sample = Sample {
+                state: {
+                    let mut state = plan.sample(raw, generation, scan_count);
+                    state.resolution = self.control.resolution.get().cloned().flatten();
+                    state
+                },
+                sampled_ms: self.control.elapsed_ms(),
+            };
             self.final_sample = Some(sample);
             return;
         }
         if let Some(sender) = &self.samples {
             if let Ok(permit) = sender.try_reserve() {
+                let sample = Sample {
+                    state: {
+                        let mut state = plan.sample(raw, generation, scan_count);
+                        state.resolution = self.control.resolution.get().cloned().flatten();
+                        state
+                    },
+                    sampled_ms: self.control.elapsed_ms(),
+                };
                 self.control.queued.fetch_add(1, Ordering::AcqRel);
                 self.control.sampled.store(generation, Ordering::Release);
                 permit.send(sample);

@@ -126,7 +126,19 @@ impl FailsafeJobs {
                             // Give the adapter worker a flush opportunity. This
                             // delay does not establish transmission or safety.
                             tokio::time::sleep(Duration::from_millis(50)).await;
-                            isolate_device_call(device.shutdown()).await
+                            // Bound adapter teardown so a wedged driver cannot
+                            // hang process exit past the service drain deadline.
+                            match tokio::time::timeout(
+                                Duration::from_secs(5),
+                                isolate_device_call(device.shutdown()),
+                            )
+                            .await
+                            {
+                                Ok(res) => res,
+                                Err(_) => Ok(Err(IoError::Transport(
+                                    "device shutdown timed out after 5s".into(),
+                                ))),
+                            }
                         })
                     })
                     .await;

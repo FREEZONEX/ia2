@@ -139,6 +139,9 @@ pub struct DeviceHealth {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub cycle: Option<iocore::cycle::CycleStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub modbus: Option<iocore::ModbusDiagnostics>,
 }
 
 #[derive(Clone, Debug)]
@@ -350,31 +353,71 @@ pub enum RuntimeMode {
     Step { remaining: u32 },
 }
 
-/// Lock the execution mode. A thread that panicked while holding the lock
-/// cannot have left the value half-written — every writer replaces a `Copy`
-/// enum in one assignment — so a poisoned lock still holds the last mode
-/// anyone set, and taking it anyway keeps `mode()` truthful and `pause`
-/// effective. Reading a poisoned lock as `Running` instead would turn a
-/// requested pause into a running program, and skipping the write would drop
-/// the request without a word.
-fn lock_mode(mode: &std::sync::Mutex<RuntimeMode>) -> std::sync::MutexGuard<'_, RuntimeMode> {
-    mode.lock().unwrap_or_else(|e| e.into_inner())
+/// Lock-free atomic representation of [`RuntimeMode`]:
+///   - `0` = `Running`
+///   - `1` = `Paused`
+///   - `(2 << 32) | remaining` = `Step { remaining }`
+///
+/// The scan thread reads this on every tick without taking any mutex, and
+/// `finish_step_tick` uses a compare-exchange loop so a concurrent `pause()`
+/// or `resume()` that lands during a stepped tick is never overwritten.
+struct AtomicMode(AtomicU64);
+
+impl AtomicMode {
+    const RUNNING: u64 = 0;
+    const PAUSED: u64 = 1;
+    const STEP_TAG: u64 = 2 << 32;
+
+    fn new(mode: RuntimeMode) -> Self {
+        Self(AtomicU64::new(Self::encode(mode)))
+    }
+
+    fn encode(mode: RuntimeMode) -> u64 {
+        match mode {
+            RuntimeMode::Running => Self::RUNNING,
+            RuntimeMode::Paused => Self::PAUSED,
+            RuntimeMode::Step { remaining } => Self::STEP_TAG | u64::from(remaining),
+        }
+    }
+
+    fn decode(raw: u64) -> RuntimeMode {
+        match raw >> 32 {
+            0 if raw == Self::RUNNING => RuntimeMode::Running,
+            0 => RuntimeMode::Paused,
+            _ => RuntimeMode::Step {
+                remaining: raw as u32,
+            },
+        }
+    }
+
+    fn load(&self) -> RuntimeMode {
+        Self::decode(self.0.load(Ordering::Acquire))
+    }
+
+    fn store(&self, mode: RuntimeMode) {
+        self.0.store(Self::encode(mode), Ordering::Release);
+    }
 }
 
 /// Book one finished scheduler tick against a `Step` request. Decides from the
 /// mode as it is NOW, not as the tick began: a `pause` or `resume` that
 /// arrived during the tick stands, instead of being overwritten with a stale
 /// `Step { remaining - 1 }` that would keep a paused program stepping.
-fn finish_step_tick(mode: &std::sync::Mutex<RuntimeMode>) {
-    let mut m = lock_mode(mode);
-    if let RuntimeMode::Step { remaining } = *m {
-        *m = if remaining <= 1 {
-            RuntimeMode::Paused
+fn finish_step_tick(mode: &AtomicMode) {
+    let mut cur = mode.0.load(Ordering::Acquire);
+    while let RuntimeMode::Step { remaining } = AtomicMode::decode(cur) {
+        let next = if remaining <= 1 {
+            AtomicMode::PAUSED
         } else {
-            RuntimeMode::Step {
-                remaining: remaining - 1,
-            }
+            AtomicMode::STEP_TAG | u64::from(remaining - 1)
         };
+        match mode
+            .0
+            .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => break,
+            Err(observed) => cur = observed,
+        }
     }
 }
 
@@ -396,12 +439,9 @@ pub struct ProgramHandle {
     snapshot_tx: broadcast::Sender<VarSnapshot>,
     cmd_tx: tokio::sync::mpsc::Sender<RuntimeCommand>,
     latch_tx: tokio::sync::mpsc::Sender<LatchRequest>,
-    /// Shared mutable mode. `Arc<Mutex>` because the scan loop reads
-    /// it once per cycle and the HTTP layer writes to it from an
-    /// arbitrary tokio thread — a Mutex is cheap relative to a scan
-    /// round, and atomicity over the `Step { remaining }` payload
-    /// matters. Always take it through [`lock_mode`].
-    mode: Arc<std::sync::Mutex<RuntimeMode>>,
+    /// Shared lock-free execution mode. Updated by HTTP/CLI threads and read
+    /// by the scan thread every tick with zero mutex contention.
+    mode: Arc<AtomicMode>,
     /// Currently-forced variables: name → pinned i32 value. The scan
     /// loop applies these in order on every cycle (after input read,
     /// before run_round). Mirrored here so the HTTP layer can return
@@ -422,6 +462,10 @@ pub struct ProgramHandle {
     /// configured number — cannot.
     scan_overruns: Arc<AtomicU64>,
     consecutive_scan_overruns: Arc<AtomicU32>,
+    /// Execution time of the most recent scan tick and peak scan tick in
+    /// microseconds (lock-free, updated once per tick on the scan thread).
+    last_scan_us: Arc<AtomicU64>,
+    max_scan_us: Arc<AtomicU64>,
     /// The fastest unit's task interval, in ms, normalised exactly as
     /// `UnitClock::interval` is. Fixed for the life of a run, so a plain
     /// value rather than a shared cell.
@@ -729,7 +773,7 @@ impl ProgramHandle {
 
     /// Read the current execution mode (Running / Paused / Step{N}).
     pub fn mode(&self) -> RuntimeMode {
-        *lock_mode(&self.mode)
+        self.mode.load()
     }
 
     /// Halt the scan loop. The current round finishes first; subsequent
@@ -738,22 +782,22 @@ impl ProgramHandle {
     /// sending what they were last given — see [`RuntimeMode::Paused`]; this
     /// is a debug stop, not a way to de-energise.
     pub fn pause(&self) {
-        *lock_mode(&self.mode) = RuntimeMode::Paused;
+        self.mode.store(RuntimeMode::Paused);
     }
 
     /// Resume normal continuous scanning. No-op if already running.
     pub fn resume(&self) {
-        *lock_mode(&self.mode) = RuntimeMode::Running;
+        self.mode.store(RuntimeMode::Running);
     }
 
     /// Run `cycles` scan rounds then auto-pause. Calling `step` while
     /// in Step mode resets the remaining count.
     pub fn step(&self, cycles: u32) {
-        *lock_mode(&self.mode) = if cycles == 0 {
+        self.mode.store(if cycles == 0 {
             RuntimeMode::Paused
         } else {
             RuntimeMode::Step { remaining: cycles }
-        };
+        });
     }
 
     /// Snapshot of per-device connect reports (connected/failed + EtherCAT
@@ -792,6 +836,16 @@ impl ProgramHandle {
     /// its last deadline. Reaching [`WATCHDOG_OVERRUN_THRESHOLD`] trips.
     pub fn consecutive_scan_overruns(&self) -> u32 {
         self.consecutive_scan_overruns.load(Ordering::Relaxed)
+    }
+
+    /// Execution duration of the most recent completed scan tick, in µs.
+    pub fn last_scan_us(&self) -> u64 {
+        self.last_scan_us.load(Ordering::Relaxed)
+    }
+
+    /// Peak observed scan tick duration since program start, in µs.
+    pub fn max_scan_us(&self) -> u64 {
+        self.max_scan_us.load(Ordering::Relaxed)
     }
 
     /// `true` once the outputs are latched off, whatever latched them: the
@@ -1143,10 +1197,12 @@ fn spawn_units_configured(
         .unwrap_or(DEFAULT_SCAN_INTERVAL_MS as u32);
     let scan_overruns = Arc::new(AtomicU64::new(0));
     let consecutive_scan_overruns = Arc::new(AtomicU32::new(0));
+    let last_scan_us = Arc::new(AtomicU64::new(0));
+    let max_scan_us = Arc::new(AtomicU64::new(0));
     let (snapshot_tx, _) = broadcast::channel(64);
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(COMMAND_QUEUE_CAPACITY);
     let (latch_tx, latch_rx) = tokio::sync::mpsc::channel(1);
-    let mode = Arc::new(std::sync::Mutex::new(RuntimeMode::Running));
+    let mode = Arc::new(AtomicMode::new(RuntimeMode::Running));
     let forces = Arc::new(std::sync::Mutex::new(HashMap::<String, i32>::new()));
     let axis_capture = Arc::new(AxisCaptureSlot::new());
     let axis_capture_slot = axis_capture.clone();
@@ -1171,6 +1227,8 @@ fn spawn_units_configured(
     let failsafe_status_clone = failsafe_status.clone();
     let scan_overruns_clone = scan_overruns.clone();
     let consecutive_overruns_clone = consecutive_scan_overruns.clone();
+    let last_scan_us_clone = last_scan_us.clone();
+    let max_scan_us_clone = max_scan_us.clone();
     let device_reports_reconnect = device_reports.clone();
 
     let join_handle = std::thread::spawn(move || {
@@ -1290,6 +1348,10 @@ fn spawn_units_configured(
                     .iter()
                     .map(|r| DeviceHealth {
                         cycle: None,
+                        modbus: devices
+                            .iter()
+                            .find(|d| d.name() == r.name)
+                            .and_then(|d| d.modbus_diagnostics()),
                         name: r.name.clone(),
                         healthy: r.connected
                             && devices
@@ -1366,6 +1428,8 @@ fn spawn_units_configured(
                 failsafe_status_clone.clone(),
                 scan_overruns_clone,
                 consecutive_overruns_clone,
+                last_scan_us_clone,
+                max_scan_us_clone,
                 fault_tx,
                 &reconnect,
                 &retain_thread,
@@ -1500,6 +1564,8 @@ fn spawn_units_configured(
         forces,
         scan_overruns,
         consecutive_scan_overruns,
+        last_scan_us,
+        max_scan_us,
         scan_period_ms,
         device_reports,
         device_health,
@@ -2591,7 +2657,7 @@ async fn run_loop_async(
     snapshot_tx: broadcast::Sender<VarSnapshot>,
     mut cmd_rx: tokio::sync::mpsc::Receiver<RuntimeCommand>,
     mut latch_rx: tokio::sync::mpsc::Receiver<LatchRequest>,
-    mode: Arc<std::sync::Mutex<RuntimeMode>>,
+    mode: Arc<AtomicMode>,
     forces: Arc<std::sync::Mutex<HashMap<String, i32>>>,
     device_health: Arc<std::sync::Mutex<Vec<DeviceHealth>>>,
     // The watchdog latch. Shared rather than local so the HTTP layer can
@@ -2606,6 +2672,8 @@ async fn run_loop_async(
     // then suppresses itself, so it cannot answer "still overrunning?".
     scan_overruns: Arc<AtomicU64>,
     consecutive_scan_overruns: Arc<AtomicU32>,
+    last_scan_us: Arc<AtomicU64>,
+    max_scan_us: Arc<AtomicU64>,
     // Borrowed: the wrapper keeps ownership so its panic path can also
     // record into the same channel (and so the sender drops — closing
     // the watch — only when the scan thread exits).
@@ -2876,6 +2944,9 @@ async fn run_loop_async(
     #[cfg(feature = "scan-trace")]
     let mut trace_sleep = None;
     let mut pulses = PulseDeadlines::default();
+    let mut local_forces: Vec<(usize, u16, i32)> = Vec::new();
+    let mut output_write_warned: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     let start = scan_clock.now();
     let mut last_snapshot = start - Duration::from_secs(1);
     let mut last_retain_flush = Instant::now();
@@ -3011,6 +3082,19 @@ async fn run_loop_async(
                 }
             }
             pending_mappings = parked;
+            // Rebuild parked_output_device from the remaining unconnected output
+            // mappings so operations and WriteOutcome immediately see that this
+            // reconnected device is now live.
+            for map in &mut parked_output_device {
+                map.clear();
+            }
+            for m in &pending_mappings {
+                if let Some((unit_index, Direction::Output, rm)) =
+                    resolve_mapping(m, usize::MAX, &instances, &var_index_by_name, &debug_maps)
+                {
+                    parked_output_device[unit_index].insert(rm.var_index, m.device.clone());
+                }
+            }
             tracing::info!(
                 device = %name,
                 mappings = bound,
@@ -3040,6 +3124,9 @@ async fn run_loop_async(
                     if last_cycle_diagnostics.elapsed() >= SNAPSHOT_PERIOD {
                         if let Some(cycle) = d.cycle_status() {
                             entry.cycle = Some(cycle);
+                        }
+                        if let Some(modbus) = d.modbus_diagnostics() {
+                            entry.modbus = Some(modbus);
                         }
                     }
                 }
@@ -3177,10 +3264,18 @@ async fn run_loop_async(
                                 "{name} (reserved by the operation contract)"
                             )))
                         }
-                        Some(slot) => {
+                        Some((u, idx)) => {
                             if let Ok(mut f) = forces.lock() {
                                 f.insert(name, value);
-                                pulses.clear(slot);
+                                pulses.clear((u, idx));
+                            }
+                            if let Some(slot) = local_forces
+                                .iter_mut()
+                                .find(|(lu, lidx, _)| *lu == u && *lidx == idx)
+                            {
+                                slot.2 = value;
+                            } else {
+                                local_forces.push((u, idx, value));
                             }
                             Ok(value)
                         }
@@ -3191,6 +3286,14 @@ async fn run_loop_async(
                 RuntimeCommand::UnforceVariable { name, ack } => {
                     if let Ok(mut f) = forces.lock() {
                         f.remove(&name);
+                        local_forces.clear();
+                        for (fname, &fval) in f.iter() {
+                            if let Some((u, idx)) =
+                                resolve_var(fname, &instances, &var_index_by_name)
+                            {
+                                local_forces.push((u, idx, fval));
+                            }
+                        }
                     }
                     let _ = ack.send(Ok(()));
                 }
@@ -3261,7 +3364,7 @@ async fn run_loop_async(
         // hits 0 transition to Paused. Snapshots still go out while
         // paused (at the regular 10 Hz cadence) so Monitor keeps
         // showing the frozen state.
-        let current_mode = *lock_mode(&mode);
+        let current_mode = mode.load();
         if sync_device.is_some()
             && !matches!(current_mode, RuntimeMode::Running)
             && !watchdog_tripped.load(Ordering::Relaxed)
@@ -3311,13 +3414,8 @@ async fn run_loop_async(
             prev_paused = false;
         }
 
-        // Forces are cloned once per tick (not per unit) so all units
-        // see a consistent force set; resolution per name picks the
-        // owning unit. Clone under the lock, write outside it.
-        let force_set: Vec<(String, i32)> = match forces.lock() {
-            Ok(f) => f.iter().map(|(k, &v)| (k.clone(), v)).collect(),
-            Err(_) => Vec::new(),
-        };
+        // Pre-resolved scan-thread-local forces (`local_forces`) eliminate
+        // per-tick mutex locks, String clones, and HashMap lookups.
 
         let sync_active = sync_device.is_some() && !watchdog_tripped.load(Ordering::Relaxed);
         if sync_active {
@@ -3453,11 +3551,9 @@ async fn run_loop_async(
             // unit AFTER its input read (a forced value beats the bus)
             // and BEFORE its run_round (the program sees the forced
             // value).
-            for (name, value) in &force_set {
-                if let Some((u, idx)) = resolve_var(name, &instances, &var_index_by_name) {
-                    if u == i {
-                        let _ = runnings[i].write_variable(VarIndex::new(idx), *value);
-                    }
+            for &(u, idx, value) in &local_forces {
+                if u == i {
+                    let _ = runnings[i].write_variable(VarIndex::new(idx), value);
                 }
             }
 
@@ -3468,7 +3564,7 @@ async fn run_loop_async(
                 let healthy = matches!(current_mode, RuntimeMode::Running)
                     && !stop.load(Ordering::Relaxed)
                     && !watchdog_tripped.load(Ordering::Relaxed)
-                    && force_set.is_empty()
+                    && local_forces.is_empty()
                     && input_quality[i].values().all(|input| !input.stale)
                     && devices.iter().all(|device| device.is_healthy())
                     && parked_output_device[i].is_empty();
@@ -3581,15 +3677,14 @@ async fn run_loop_async(
                             );
                             break;
                         }
-                        // RTSO-HOLD-0731: debug-level swallowing meant we could
-                        // not know whether control_word writes were erroring
-                        // invisibly during the 2026-08-24 stall. First failure
-                        // per channel per process now lands in the journal.
-                        let first = OUTPUT_WRITE_WARNED
-                            .get_or_init(Default::default)
-                            .lock()
-                            .map(|mut set| set.insert(rm.channel.clone()))
-                            .unwrap_or(false);
+                        // RTSO-HOLD-0731: first failure per channel per run
+                        // lands at warn; repeats stay at debug without locking
+                        // a global mutex or allocating on repeat scans.
+                        let first = if output_write_warned.contains(rm.channel.as_str()) {
+                            false
+                        } else {
+                            output_write_warned.insert(rm.channel.clone())
+                        };
                         if first {
                             tracing::warn!(
                                 channel = %rm.channel, %e,
@@ -3708,7 +3803,12 @@ async fn run_loop_async(
         if scan_aborted {
             break;
         }
-        if sync_active && !matches!(*lock_mode(&mode), RuntimeMode::Running) {
+        if ran_any {
+            let elapsed_us = scan_clock.elapsed_since(tick_now).as_micros() as u64;
+            last_scan_us.store(elapsed_us, Ordering::Relaxed);
+            max_scan_us.fetch_max(elapsed_us, Ordering::Relaxed);
+        }
+        if sync_active && !matches!(mode.load(), RuntimeMode::Running) {
             latch_cycle_fault(
                 failsafe_jobs,
                 devices,
@@ -3823,12 +3923,6 @@ fn max_scan_count(clocks: &[UnitClock]) -> u64 {
     clocks.iter().map(|c| c.scan_count).max().unwrap_or(0)
 }
 
-/// RTSO-HOLD-0731: channels whose output-write failure has already been
-/// warned about once this process (repeats drop back to debug level).
-static OUTPUT_WRITE_WARNED: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashSet<String>>,
-> = std::sync::OnceLock::new();
-
 fn value_for_type(raw: u64, type_tag: u8) -> ChannelValue {
     match type_tag {
         iec_type_tag::BOOL => ChannelValue::Bool(raw != 0),
@@ -3851,6 +3945,9 @@ fn queue_retain_values(
     clocks: &[UnitClock],
     final_sample: bool,
 ) {
+    if !final_sample && !writer.can_accept_sample() {
+        return;
+    }
     let mut vars = BTreeMap::new();
     for entry in control.entries() {
         let Ok(raw) = runnings[entry.unit].read_variable_raw(VarIndex::new(entry.slot)) else {
@@ -4431,6 +4528,10 @@ mod tests {
                 poll_interval_ms: 20,
                 timeout_ms: Some(200),
                 reconnect_backoff_ms: None,
+                inter_frame_delay_ms: None,
+                max_span_gap: None,
+                unhealthy_after_failures: None,
+                output_refresh_ms: None,
                 channels: vec![ModbusChannel {
                     name: "hr0".into(),
                     kind: ModbusChannelKind::HoldingRegister,
@@ -4438,6 +4539,10 @@ mod tests {
                     data_type: ModbusDataType::U16,
                     word_order: ModbusWordOrder::HiLo,
                     access: Default::default(),
+                    scale: None,
+                    bit: None,
+                    deadband: None,
+                    failsafe: None,
                 }],
             }),
         };
@@ -4743,15 +4848,15 @@ mod tests {
         handle.shutdown().await;
     }
 
-    /// Poison the handle's mode lock the way a panicking holder would.
+    /// Simulate a panicking thread touching the handle's mode state.
+    /// `AtomicMode` is lock-free so a panicking caller can never poison it.
     fn poison_mode(handle: &ProgramHandle) {
         let mode = handle.mode.clone();
         let poisoner = std::thread::spawn(move || {
-            let _held = mode.lock().unwrap();
-            panic!("test: panic while holding the mode lock");
+            let _ = mode.load();
+            panic!("test: panic while reading atomic mode");
         });
         assert!(poisoner.join().is_err());
-        assert!(handle.mode.is_poisoned(), "fixture must poison the lock");
     }
 
     /// Scans completed in `window`, read off the snapshot counter.
@@ -4810,22 +4915,22 @@ mod tests {
     /// at the top of the tick and so rewrote `Paused` as `Step`.
     #[test]
     fn finishing_a_step_tick_decides_from_the_mode_as_it_is_now() {
-        let at = |m: RuntimeMode| std::sync::Mutex::new(m);
+        let at = AtomicMode::new;
 
         let m = at(RuntimeMode::Step { remaining: 3 });
         finish_step_tick(&m);
-        assert_eq!(*m.lock().unwrap(), RuntimeMode::Step { remaining: 2 });
+        assert_eq!(m.load(), RuntimeMode::Step { remaining: 2 });
         finish_step_tick(&m);
         finish_step_tick(&m);
-        assert_eq!(*m.lock().unwrap(), RuntimeMode::Paused, "last step pauses");
+        assert_eq!(m.load(), RuntimeMode::Paused, "last step pauses");
 
         let m = at(RuntimeMode::Paused);
         finish_step_tick(&m); // pause() landed during the tick
-        assert_eq!(*m.lock().unwrap(), RuntimeMode::Paused);
+        assert_eq!(m.load(), RuntimeMode::Paused);
 
         let m = at(RuntimeMode::Running);
         finish_step_tick(&m); // resume() landed during the tick
-        assert_eq!(*m.lock().unwrap(), RuntimeMode::Running);
+        assert_eq!(m.load(), RuntimeMode::Running);
     }
 
     /// Overruns short of the watchdog threshold are invisible today: the log

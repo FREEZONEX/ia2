@@ -252,28 +252,34 @@ pub async fn write_with_pulse(
 /// types without a numeric wire form (STRING/WSTRING and anything
 /// unknown), passed through as a JSON string.
 pub fn typed_value(type_name: &str, bits: u64, display: &str) -> serde_json::Value {
-    let t = type_name.to_ascii_uppercase();
-    match t.as_str() {
-        "BOOL" => serde_json::Value::Bool(bits != 0),
-        "REAL" => {
-            let f = f32::from_bits(bits as u32) as f64;
-            number_or_string(f, display)
-        }
-        "LREAL" => {
-            let f = f64::from_bits(bits);
-            number_or_string(f, display)
-        }
-        // Signed integer family: the VM stores sign-extended values in
+    if type_name.eq_ignore_ascii_case("BOOL") {
+        serde_json::Value::Bool(bits != 0)
+    } else if type_name.eq_ignore_ascii_case("REAL") {
+        let f = f32::from_bits(bits as u32) as f64;
+        number_or_string(f, display)
+    } else if type_name.eq_ignore_ascii_case("LREAL") {
+        let f = f64::from_bits(bits);
+        number_or_string(f, display)
+    } else if type_name.eq_ignore_ascii_case("SINT")
+        || type_name.eq_ignore_ascii_case("INT")
+        || type_name.eq_ignore_ascii_case("DINT")
+        || type_name.eq_ignore_ascii_case("TIME")
+    {
+        // Signed integer family + TIME: the VM stores sign-extended values in
         // the low 32 bits of the slot.
-        "SINT" | "INT" | "DINT" => serde_json::json!(bits as u32 as i32 as i64),
-        "LINT" => serde_json::json!(bits as i64),
-        // Unsigned + bit-string family.
-        "USINT" | "BYTE" => serde_json::json!(bits as u8),
-        "UINT" | "WORD" => serde_json::json!(bits as u16),
-        "UDINT" | "DWORD" => serde_json::json!(bits as u32),
-        "ULINT" | "LWORD" => serde_json::json!(bits),
-        "TIME" => serde_json::json!(bits as u32 as i32 as i64),
-        _ => serde_json::Value::String(display.to_string()),
+        serde_json::json!(bits as u32 as i32 as i64)
+    } else if type_name.eq_ignore_ascii_case("LINT") {
+        serde_json::json!(bits as i64)
+    } else if type_name.eq_ignore_ascii_case("USINT") || type_name.eq_ignore_ascii_case("BYTE") {
+        serde_json::json!(bits as u8)
+    } else if type_name.eq_ignore_ascii_case("UINT") || type_name.eq_ignore_ascii_case("WORD") {
+        serde_json::json!(bits as u16)
+    } else if type_name.eq_ignore_ascii_case("UDINT") || type_name.eq_ignore_ascii_case("DWORD") {
+        serde_json::json!(bits as u32)
+    } else if type_name.eq_ignore_ascii_case("ULINT") || type_name.eq_ignore_ascii_case("LWORD") {
+        serde_json::json!(bits)
+    } else {
+        serde_json::Value::String(display.to_string())
     }
 }
 

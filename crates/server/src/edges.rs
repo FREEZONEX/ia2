@@ -55,10 +55,18 @@ impl AttachmentRegistry {
     }
 
     pub fn current_port(&self, project_name: &str, edge_name: &str) -> Option<u16> {
-        self.by_key
-            .lock()
-            .get(&(project_name.to_string(), edge_name.to_string()))
-            .map(|a| a.local_port)
+        let mut guard = self.by_key.lock();
+        let key = (project_name.to_string(), edge_name.to_string());
+        // Evict tunnels whose ssh process already exited so the IDE never
+        // stays stuck showing a dead attachment as live.
+        let dead = guard
+            .get_mut(&key)
+            .is_some_and(|a| matches!(a.child.try_wait(), Ok(Some(_)) | Err(_)));
+        if dead {
+            guard.remove(&key);
+            return None;
+        }
+        guard.get(&key).map(|a| a.local_port)
     }
 
     pub fn insert(&self, project_name: String, edge_name: String, local_port: u16, child: Child) {
@@ -1395,11 +1403,18 @@ pub async fn attach_edge(
         }
     }
     if !ready {
+        // Kill the hung ssh process FIRST so reading stderr cannot block
+        // forever waiting for EOF on a stalled handshake.
+        let _ = child.kill().await;
+        let _ = child.wait().await;
         let mut err_buf = String::new();
         if let Some(mut stderr) = child.stderr.take() {
-            let _ = stderr.read_to_string(&mut err_buf).await;
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                stderr.read_to_string(&mut err_buf),
+            )
+            .await;
         }
-        let _ = child.kill().await;
         return Err(io::Error::other(format!(
             "ssh port-forward to {host} never came up: {err}",
             host = edge.host,
@@ -1440,6 +1455,10 @@ pub fn ssh_cmd(edge: &Edge) -> Command {
         .arg("BatchMode=yes")
         .arg("-o")
         .arg("ConnectTimeout=5")
+        .arg("-o")
+        .arg("ServerAliveInterval=5")
+        .arg("-o")
+        .arg("ServerAliveCountMax=2")
         .arg("-o")
         .arg("StrictHostKeyChecking=accept-new");
     let target = if edge.ssh_user.is_empty() {

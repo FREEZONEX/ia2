@@ -180,6 +180,17 @@ pub struct AgentSession {
     pub last_heartbeat: Instant,
 }
 
+/// Cached `(tasks_mtime, devices_dir_mtime, program_instances, device_names)` per project.
+pub type StatusMetaEntry = (
+    Option<std::time::SystemTime>,
+    Option<std::time::SystemTime>,
+    Vec<String>,
+    Vec<String>,
+);
+
+/// Map from project name to its cached `/api/runtime/status` filesystem metadata.
+pub type StatusMetaCache = Arc<Mutex<std::collections::HashMap<String, StatusMetaEntry>>>;
+
 #[derive(Clone)]
 pub struct AppState {
     pub start_time: Instant,
@@ -207,6 +218,14 @@ pub struct AppState {
     /// down before it refuses to start. A field so a test can shorten it.
     pub run_handover_timeout: Duration,
     pub event_tx: broadcast::Sender<AppEvent>,
+    /// Dedicated broadcast channel for high-rate VarSnapshot frames so a slow
+    /// SSE subscriber lagging on 10 Hz snapshots never drops low-frequency
+    /// structural events (`Mutation`, `Started`, `Stopped`, `Error`, `AgentActivity`).
+    pub snapshot_event_tx: broadcast::Sender<VarSnapshot>,
+    /// Cached `(tasks_mtime, devices_dir_mtime, program_instances, device_names)`
+    /// per project so 1 Hz `/api/runtime/status` polls do not re-read and parse
+    /// `tasks.toml` and every `devices/*.toml` on every request.
+    pub status_meta_cache: StatusMetaCache,
     pub demo_slave: DemoSlave,
     /// The address the in-process demo Modbus slave is listening on
     /// (e.g. "127.0.0.1:5502"). Empty string when the slave is disabled.
@@ -305,6 +324,7 @@ impl AppState {
         web_dist: Option<std::path::PathBuf>,
     ) -> Self {
         let (event_tx, _) = broadcast::channel(256);
+        let (snapshot_event_tx, _) = broadcast::channel(32);
         Self {
             start_time: Instant::now(),
             projects: Arc::new(Mutex::new(ProjectRegistry::default())),
@@ -314,6 +334,8 @@ impl AppState {
             engineering: Arc::default(),
             run_handover_timeout: RUN_HANDOVER_TIMEOUT,
             event_tx,
+            snapshot_event_tx,
+            status_meta_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
             demo_slave,
             demo_modbus_addr,
             attachments: AttachmentRegistry::new(),
@@ -655,9 +677,18 @@ impl AppState {
         topic: impl Into<String>,
         detail: MutationDetail,
     ) {
+        let project = project.into();
+        let topic = topic.into();
+        if topic == "tasks"
+            || topic == "devices"
+            || topic == "project"
+            || topic.starts_with("devices/")
+        {
+            self.status_meta_cache.lock().remove(&project);
+        }
         let _ = self.event_tx.send(AppEvent::Mutation(MutationEvent {
-            project: project.into(),
-            topic: topic.into(),
+            project,
+            topic,
             detail,
         }));
     }

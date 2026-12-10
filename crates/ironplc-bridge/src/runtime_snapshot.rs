@@ -75,20 +75,23 @@ impl SnapshotPublisher {
         timestamp_us: u64,
         scan_count: u64,
     ) {
-        let Ok(health) = health.try_lock() else {
+        let Ok(health_guard) = health.try_lock() else {
             return;
         };
-        let health = health.clone();
         // Link loss latches stale until a fresh read. Merely recovering
         // the transport (especially when paused) cannot clear it.
         for input in quality.iter_mut().flat_map(|unit| unit.values_mut()) {
-            input.stale |= !health
+            input.stale |= !health_guard
                 .iter()
                 .any(|device| device.name == input.device && device.healthy);
         }
+        // Check mailbox capacity before cloning device health, VM slots, and
+        // input quality maps on the scan thread.
         let Ok(permit) = self.samples.try_reserve() else {
             return;
         };
+        let health = health_guard.clone();
+        drop(health_guard);
         let units = self
             .plans
             .iter()
