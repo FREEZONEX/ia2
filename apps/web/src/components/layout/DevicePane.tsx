@@ -3,7 +3,7 @@ import { useEffect, useState } from "react"
 import { EmptyState } from "@/components/ui/empty-state"
 import { PaneHeader } from "@/components/ui/pane-header"
 
-import { fetchPouVariables } from "@/lib/api"
+import { fetchProjectVariables } from "@/lib/api"
 import { useRuntime } from "@/state/runtime"
 import type { VariableInfo } from "@/types/generated/VariableInfo"
 
@@ -26,20 +26,22 @@ export function DevicePane() {
   const { currentDevice, project, iomap, saveDevice, saveIomap } = useRuntime()
   const [varsByApp, setVarsByApp] = useState<Record<string, VariableInfo[]>>({})
 
-  // Pre-fetch variables for every POU once, so the inline add-binding form
-  // can offer autocomplete without per-row latency.
+  // Pre-fetch project variables in one HTTP call (excluding read-only library blocks).
   useEffect(() => {
     if (!project) return
     let cancelled = false
-    Promise.all(
-      project.pous.map((p) =>
-        fetchPouVariables(p.path)
-          .then((vs) => [p.path, vs] as const)
-          .catch(() => [p.path, [] as VariableInfo[]] as const),
-      ),
-    ).then((entries) => {
-      if (!cancelled) setVarsByApp(Object.fromEntries(entries))
-    })
+    fetchProjectVariables(project.name)
+      .then((res) => {
+        if (cancelled) return
+        const grouped: Record<string, VariableInfo[]> = {}
+        for (const v of res.variables) {
+          if (v.file_path.startsWith("lib/")) continue
+          const arr = grouped[v.file_path] ?? (grouped[v.file_path] = [])
+          arr.push({ name: v.name, type_name: v.type_name, direction: v.direction })
+        }
+        setVarsByApp(grouped)
+      })
+      .catch(() => {})
     return () => {
       cancelled = true
     }
@@ -61,7 +63,7 @@ export function DevicePane() {
     deviceName: currentDevice.name,
     iomap,
     saveIomap,
-    apps: project?.pous.map((p) => p.path) ?? [],
+    apps: project?.pous.filter((p) => !p.path.startsWith("lib/")).map((p) => p.path) ?? [],
     varsByApp,
   }
 

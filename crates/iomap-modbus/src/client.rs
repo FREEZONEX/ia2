@@ -1,65 +1,66 @@
-//! Modbus TCP / RTU IoDevice adapter — mirror + bulk-poll model.
+//! Modbus TCP / RTU IoDevice adapter — closed-loop coalescing mirror + bulk-poll engine.
 //!
-//! The naive shape (one Modbus round-trip per channel per scan) dies at
-//! plant scale: hundreds of channels × a scan loop = thousands of
-//! requests per second, and RTU at 9600 baud manages ~20 round-trips/s
-//! total. So this adapter mirrors the OPC UA one:
+//! Designed for deterministic closed-loop control (PID, valve/VFD loops,
+//! mixed EtherCAT + Modbus RTU plants):
 //!
-//! - At connect, channels are sorted per function-code group and merged
-//!   into contiguous read **spans** (small gaps are bridged — reading a
-//!   few throwaway registers beats an extra round-trip).
-//! - A background poll task owns the connection and refreshes the whole
-//!   mirror every `poll_interval_ms` — a handful of bulk reads instead
-//!   of N singles. `read_channel` returns the mirrored value.
-//! - Writes (and failsafe) are forwarded to the same task over a command
-//!   channel, so the single Modbus connection is never used
-//!   concurrently — which RTU serial physically cannot tolerate anyway.
-//! - Writes are **on-change and fire-and-forget**: the scan loop pushes
-//!   every mapped output every scan, but a value the wire already has is
-//!   skipped, and a changed value is queued without awaiting the wire —
-//!   otherwise a 2 ms motion task sharing the runtime with an RTU device
-//!   stalls on serial round-trips (~30 ms each at 9600 baud). The
-//!   last-written cache is invalidated on write failure, link loss,
-//!   failsafe, and recovery, so lost outputs are always re-pushed.
-//!
-//! 32-bit channel types (`u32`/`i32`/`f32`) span two consecutive
-//! registers with configurable word order — the norm for instrument
-//! floats and totalizers when IA2 talks to field devices directly.
+//! - **Bulk-read spans with automatic gap-split fallback**: channels are merged
+//!   per function-code group across configurable `max_span_gap` (default 8;
+//!   `0` disables bridging). If a bridged span hits a Modbus `Protocol`
+//!   exception (e.g. `IllegalDataAddress` on an unmapped gap register), the
+//!   engine splits that span into per-channel sub-spans automatically so
+//!   strict slaves work without manual tuning.
+//! - **Atomic mirror swap**: all spans in one poll cycle stage into a scratch
+//!   buffer and commit to `mirror` under a single brief write lock — no torn
+//!   multi-span snapshots.
+//! - **Latest-value-wins coalescing write mailbox + FC16 batching**: rapid PID
+//!   updates overwrite the pending slot per channel instead of backing up in a
+//!   FIFO queue (zero stale setpoint lag, zero `"queue full"` drops, zero
+//!   disconnected busy-churn). Wire deduplication runs *after* engineering
+//!   scaling, clamping, and encoding (with optional `deadband`). Contiguous
+//!   holding-register outputs coalesce into a single FC16 write (with automatic
+//!   fallback to FC06 on FC06-only slaves).
+//! - **Safety & ergonomics**: saturating integer clamping (negative PID output
+//!   never wraps to `65535` on `U16`), NaN/Inf rejection, 4 word/byte orders
+//!   (`ABCD`/`CDAB`/`BADC`/`DCBA`), declarative linear scaling, 16-bit register
+//!   bit extraction & masked read-modify-write, custom per-channel failsafe
+//!   (`zero` / `value` / `hold`), virtual `_healthy` & `_poll_age_ms` channels
+//!   for ST bumpless hold, DNS resolution on TCP, and live `ModbusDiagnostics`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use iocore::{ChannelValue, HealthTracker, HealthTransition, IoDevice, IoError};
+use iocore::{ChannelValue, HealthTracker, HealthTransition, IoDevice, IoError, ModbusDiagnostics};
 #[cfg(target_os = "linux")]
 use project::ModbusRs485;
 use project::{
     ModbusAccess, ModbusChannel, ModbusChannelKind, ModbusConfig, ModbusDataBits, ModbusDataType,
-    ModbusParity, ModbusStopBits, ModbusTransport, ModbusWordOrder,
+    ModbusFailsafe, ModbusParity, ModbusStopBits, ModbusTransport, ModbusWordOrder,
 };
-use tokio::sync::{mpsc, oneshot};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_modbus::client::{rtu, tcp, Context, Reader, Writer};
 use tokio_modbus::Slave;
 use tokio_serial::{
     DataBits as SerialDataBits, Parity as SerialParity, SerialStream, StopBits as SerialStopBits,
 };
 
-/// Bridge a gap of up to this many registers/bits when merging adjacent
-/// channels into one read span. Reading a few dead registers costs
-/// microseconds; an extra round-trip costs milliseconds.
-const MAX_SPAN_GAP: u16 = 8;
-/// Protocol limits per read request (with a little headroom under the
-/// spec maxima of 125 registers / 2000 bits).
+/// Default address gap bridged into one read span (overridable via
+/// `ModbusConfig.max_span_gap`).
+const DEFAULT_MAX_SPAN_GAP: u16 = 8;
+/// Protocol limits per read/write request (with headroom under spec maxima
+/// of 125 registers / 2000 bits).
 const MAX_REGS_PER_READ: u16 = 120;
 const MAX_BITS_PER_READ: u16 = 1968;
+const MAX_REGS_PER_WRITE: usize = 120;
 
-/// Consecutive failed mirror refreshes before the device is flagged
-/// unhealthy (one ERROR log per outage, not one per poll).
-const UNHEALTHY_AFTER_FAILURES: u32 = 3;
+/// Default consecutive failed mirror refreshes before the device flips
+/// unhealthy (overridable via `ModbusConfig.unhealthy_after_failures`).
+const DEFAULT_UNHEALTHY_AFTER_FAILURES: u32 = 3;
 /// Default per-request timeout (TCP connect + every Modbus request) when
 /// `ModbusConfig.timeout_ms` is unset.
 const DEFAULT_TIMEOUT_MS: u32 = 1_000;
@@ -82,6 +83,23 @@ fn initial_backoff(config: &ModbusConfig) -> Duration {
     Duration::from_millis(ms as u64)
 }
 
+/// Effective poll interval: TCP loops can sample down to 5 ms; RTU serial is
+/// floored at 10 ms to avoid starving the UART.
+fn effective_poll_interval(config: &ModbusConfig) -> Duration {
+    let min_ms = match config.transport {
+        ModbusTransport::Tcp(_) => 5,
+        ModbusTransport::Rtu(_) => 10,
+    };
+    Duration::from_millis(config.poll_interval_ms.max(min_ms) as u64)
+}
+
+fn unhealthy_threshold(config: &ModbusConfig) -> u32 {
+    config
+        .unhealthy_after_failures
+        .unwrap_or(DEFAULT_UNHEALTHY_AFTER_FAILURES)
+        .max(1)
+}
+
 /// Exponential reconnect backoff: starts at `initial`, doubles per
 /// failed attempt, saturates at `cap`, resets on a healthy poll.
 #[derive(Debug)]
@@ -101,7 +119,6 @@ impl Backoff {
         }
     }
 
-    /// Delay to wait before the next attempt (doubles for the one after).
     fn next_delay(&mut self) -> Duration {
         let delay = self.next;
         self.next = (self.next * 2).min(self.cap);
@@ -113,12 +130,9 @@ impl Backoff {
     }
 }
 
-/// Internal transfer-failure classification. The distinction drives the
-/// reconnect logic:
-/// - `Protocol` — the slave answered with a Modbus exception code. The
-///   link works; reconnecting would not help.
-/// - `Transport` — socket/serial error or request timeout. The
-///   connection is dead (or desynced) and must be re-established.
+/// Internal transfer-failure classification.
+/// - `Protocol` — slave answered with a Modbus exception code (link alive).
+/// - `Transport` — socket/serial error or request timeout (link dead/desynced).
 #[derive(Debug)]
 enum XferError {
     Protocol(String),
@@ -132,8 +146,6 @@ impl XferError {
         }
     }
 
-    /// Preserve classification at the adapter boundary: a slave's
-    /// rejection is not a dead connection (and failsafe keeps sweeping).
     fn into_io(self) -> IoError {
         match self {
             XferError::Protocol(m) => IoError::Protocol(m),
@@ -144,9 +156,7 @@ impl XferError {
 
 /// Run one Modbus request under the per-request timeout and flatten
 /// tokio-modbus's nested `Result<Result<T, Exception>, Error>` into our
-/// transport/protocol classification. A timeout counts as transport: a
-/// late response would desync the transaction stream (fatal on RTU,
-/// risky on TCP), so the connection is rebuilt.
+/// transport/protocol classification.
 async fn request<T, P, E>(
     timeout: Duration,
     fut: impl std::future::Future<Output = Result<Result<T, P>, E>>,
@@ -168,54 +178,156 @@ where
 
 /// One contiguous read of `count` units starting at `start` for a
 /// function-code group.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Span {
     kind: ModbusChannelKind,
     start: u16,
     count: u16,
 }
 
-/// Commands the IoDevice façade sends to the connection-owning task.
-enum Cmd {
-    Write {
-        channel: ModbusChannel,
-        value: ChannelValue,
-        ack: oneshot::Sender<Result<(), IoError>>,
-    },
+/// Wire-encoded representation of a single channel write. Comparing wire
+/// values *after* scaling, clamping, and encoding prevents fractional float
+/// jitter on integer channels from spamming identical register words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WireValue {
+    Coil(bool),
+    Regs(Vec<u16>),
+    Bit { bit: u8, on: bool },
+}
+
+#[derive(Debug, Clone)]
+struct PendingWrite {
+    channel: ModbusChannel,
+    wire: WireValue,
+}
+
+#[derive(Debug, Default)]
+struct PendingState {
+    /// Latest-value-wins dirty outputs waiting for the wire, keyed by channel name.
+    dirty: BTreeMap<String, PendingWrite>,
+    /// Last wire value + raw engineering numeric value accepted for each channel.
+    last_written: HashMap<String, (WireValue, f64)>,
+    /// Number of intermediate writes superseded before reaching the wire.
+    coalesced_writes: u64,
+}
+
+/// High-priority lifecycle commands (Failsafe / Stop). Ordinary writes bypass
+/// this channel and ride the latest-value-wins `PendingState` mailbox instead.
+enum CtrlCmd {
     Failsafe {
         ack: oneshot::Sender<Result<(), IoError>>,
     },
     Stop,
 }
 
+#[derive(Debug)]
+struct DiagState {
+    connected: bool,
+    span_count: u16,
+    poll_count: u64,
+    poll_overruns: u64,
+    last_poll_ms: u32,
+    avg_rtt_ms: f32,
+    max_rtt_ms: u32,
+    last_good_poll: Option<Instant>,
+    write_count: u64,
+    transport_errors: u64,
+    protocol_errors: u64,
+    consecutive_failures: u32,
+    last_error: Option<String>,
+}
+
+impl Default for DiagState {
+    fn default() -> Self {
+        Self {
+            connected: false,
+            span_count: 0,
+            poll_count: 0,
+            poll_overruns: 0,
+            last_poll_ms: 0,
+            avg_rtt_ms: 0.0,
+            max_rtt_ms: 0,
+            last_good_poll: None,
+            write_count: 0,
+            transport_errors: 0,
+            protocol_errors: 0,
+            consecutive_failures: 0,
+            last_error: None,
+        }
+    }
+}
+
+impl DiagState {
+    fn snapshot(&self, coalesced_writes: u64) -> ModbusDiagnostics {
+        let last_good_age_ms = self
+            .last_good_poll
+            .map(|t| t.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        ModbusDiagnostics {
+            connected: self.connected,
+            span_count: self.span_count,
+            poll_count: self.poll_count,
+            poll_overruns: self.poll_overruns,
+            last_poll_ms: self.last_poll_ms,
+            avg_rtt_ms: self.avg_rtt_ms,
+            max_rtt_ms: self.max_rtt_ms,
+            last_good_age_ms,
+            write_count: self.write_count,
+            coalesced_writes,
+            transport_errors: self.transport_errors,
+            protocol_errors: self.protocol_errors,
+            consecutive_failures: self.consecutive_failures,
+            last_error: self.last_error.clone(),
+        }
+    }
+
+    fn record_poll_ok(&mut self, rtt_ms: u32, poll_budget_ms: u32) {
+        self.connected = true;
+        self.poll_count = self.poll_count.saturating_add(1);
+        self.last_poll_ms = rtt_ms;
+        self.max_rtt_ms = self.max_rtt_ms.max(rtt_ms);
+        if self.poll_count == 1 {
+            self.avg_rtt_ms = rtt_ms as f32;
+        } else {
+            // Smooth EWMA (alpha = 0.2) for live telemetry readability.
+            self.avg_rtt_ms = self.avg_rtt_ms * 0.8 + (rtt_ms as f32) * 0.2;
+        }
+        if rtt_ms > poll_budget_ms {
+            self.poll_overruns = self.poll_overruns.saturating_add(1);
+        }
+        self.last_good_poll = Some(Instant::now());
+        self.consecutive_failures = 0;
+    }
+
+    fn record_error(&mut self, err: &XferError, consecutive_failures: u32) {
+        match err {
+            XferError::Transport(_) => {
+                self.transport_errors = self.transport_errors.saturating_add(1);
+            }
+            XferError::Protocol(_) => {
+                self.protocol_errors = self.protocol_errors.saturating_add(1);
+            }
+        }
+        self.consecutive_failures = consecutive_failures;
+        self.last_error = Some(err.message().to_string());
+    }
+}
+
 pub struct ModbusDevice {
     name: String,
     channels: HashMap<String, ModbusChannel>,
     mirror: Arc<RwLock<HashMap<String, ChannelValue>>>,
-    /// Mirrored from the poll task's `HealthTracker`: `false` after
-    /// `UNHEALTHY_AFTER_FAILURES` consecutive failed refreshes, `true`
-    /// again on the first successful poll.
     healthy: Arc<AtomicBool>,
     outputs_inhibited: Arc<AtomicBool>,
-    /// Last value successfully *queued* per channel — the write-on-change
-    /// cache. Shared with the poll task, which evicts entries whose wire
-    /// write failed and clears the whole map on link loss / failsafe /
-    /// recovery (the device may have watchdog-zeroed its outputs while we
-    /// were away, so everything must be re-pushed).
-    last_written: Arc<Mutex<HashMap<String, ChannelValue>>>,
-    cmd_tx: mpsc::Sender<Cmd>,
+    pending: Arc<Mutex<PendingState>>,
+    write_notify: Arc<Notify>,
+    diag: Arc<Mutex<DiagState>>,
+    ctrl_tx: mpsc::Sender<CtrlCmd>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ModbusDevice {
     pub async fn connect(name: String, config: &ModbusConfig) -> Result<Self, IoError> {
-        // The channel table below is keyed by name, so a name declared twice
-        // does not collide — it overwrites, and the earlier channel ceases to
-        // exist while every mapping onto that name silently moves to the
-        // survivor. Refuse: a config that cannot be read unambiguously is not
-        // one to run a plant on. `/api/project/validate` reports the same
-        // thing at author time, but the edge runtime validates nothing — this
-        // is the only check that always runs.
         let dups =
             project::duplicate_channel_names(config.channels.iter().map(|c| c.name.as_str()));
         if !dups.is_empty() {
@@ -232,39 +344,63 @@ impl ModbusDevice {
             .iter()
             .map(|c| (c.name.clone(), c.clone()))
             .collect();
-        let spans = plan_spans(&config.channels);
+        let max_gap = config.max_span_gap.unwrap_or(DEFAULT_MAX_SPAN_GAP);
+        let mut spans = plan_spans_with_gap(&config.channels, max_gap);
         let mirror = Arc::new(RwLock::new(HashMap::new()));
+        let mut holding_shadow: HashMap<u16, u16> = HashMap::new();
+        let inter_frame = Duration::from_millis(config.inter_frame_delay_ms.unwrap_or(0) as u64);
 
-        // Seed the mirror with one full poll so the first scan round sees
-        // real values — and so an unreachable slave fails the connect
-        // loudly instead of silently serving zeros. A bare RTU timeout here
-        // is annotated with the RS485 hint (issue #13).
-        poll_once(&mut client, &spans, &config.channels, &mirror, timeout)
-            .await
-            .map_err(|e| annotate_rtu_connect_failure(&config.transport, e.into_io()))?;
+        // Seed the mirror with one full poll so the first scan sees real
+        // values and unreachable slaves fail connect loudly.
+        let seed_started = Instant::now();
+        poll_once(
+            &mut client,
+            &mut spans,
+            &config.channels,
+            &mirror,
+            &mut holding_shadow,
+            timeout,
+            inter_frame,
+        )
+        .await
+        .map_err(|e| annotate_rtu_connect_failure(&config.transport, e.into_io()))?;
+        let seed_ms = seed_started.elapsed().as_millis() as u32;
 
         let healthy = Arc::new(AtomicBool::new(true));
         let outputs_inhibited = Arc::new(AtomicBool::new(false));
-        let last_written: Arc<Mutex<HashMap<String, ChannelValue>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let (cmd_tx, cmd_rx) = mpsc::channel(32);
+        let pending = Arc::new(Mutex::new(PendingState::default()));
+        let write_notify = Arc::new(Notify::new());
+        let diag = Arc::new(Mutex::new({
+            let mut d = DiagState {
+                connected: true,
+                span_count: spans.len() as u16,
+                ..Default::default()
+            };
+            d.record_poll_ok(seed_ms, effective_poll_interval(config).as_millis() as u32);
+            d
+        }));
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(8);
         let task = tokio::spawn(poll_task(
             name.clone(),
             client,
             config.clone(),
             spans,
             mirror.clone(),
-            cmd_rx,
+            holding_shadow,
+            pending.clone(),
+            write_notify.clone(),
+            ctrl_rx,
             healthy.clone(),
             outputs_inhibited.clone(),
-            last_written.clone(),
+            diag.clone(),
         ));
 
         tracing::info!(
             device = %name,
             channels = channels.len(),
-            poll_ms = config.poll_interval_ms,
+            poll_ms = effective_poll_interval(config).as_millis() as u64,
             timeout_ms = timeout.as_millis() as u64,
+            seed_ms,
             "modbus connected; mirror seeded"
         );
 
@@ -274,8 +410,10 @@ impl ModbusDevice {
             mirror,
             healthy,
             outputs_inhibited,
-            last_written,
-            cmd_tx,
+            pending,
+            write_notify,
+            diag,
+            ctrl_tx,
             task: Some(task),
         })
     }
@@ -288,11 +426,9 @@ impl ModbusDevice {
     }
 }
 
-/// Open the configured transport: TCP opens a socket (bounded by the
-/// per-request timeout — a SYN to a black-holed host can otherwise hang
-/// for minutes), RTU opens a serial port. Past this point the Modbus
-/// PDUs are identical. Used both at `connect` and by the poll task's
-/// reconnect path.
+/// Open the configured transport: TCP resolves hostnames or IP literals and
+/// connects within `timeout`; RTU opens the serial port and applies optional
+/// Linux `TIOCSRS485` flags.
 async fn establish(
     transport: &ModbusTransport,
     slave_id: u8,
@@ -301,8 +437,28 @@ async fn establish(
     match transport {
         ModbusTransport::Tcp(p) => {
             let addr_str = format!("{}:{}", p.host, p.port);
-            let socket = SocketAddr::from_str(&addr_str)
-                .map_err(|e| IoError::Connect(format!("invalid address {addr_str}: {e}")))?;
+            let socket = match SocketAddr::from_str(&addr_str) {
+                Ok(addr) => addr,
+                Err(_) => {
+                    let resolved = tokio::time::timeout(
+                        timeout,
+                        tokio::net::lookup_host((p.host.as_str(), p.port)),
+                    )
+                    .await
+                    .map_err(|_| {
+                        IoError::Connect(format!(
+                            "resolving {addr_str} timed out after {}ms",
+                            timeout.as_millis()
+                        ))
+                    })?
+                    .map_err(|e| IoError::Connect(format!("invalid address {addr_str}: {e}")))?
+                    .next()
+                    .ok_or_else(|| {
+                        IoError::Connect(format!("hostname {addr_str} resolved to no addresses"))
+                    })?;
+                    resolved
+                }
+            };
             match tokio::time::timeout(timeout, tcp::connect_slave(socket, Slave(slave_id))).await {
                 Err(_) => Err(IoError::Connect(format!(
                     "connect to {addr_str} timed out after {}ms",
@@ -359,11 +515,6 @@ async fn establish(
 }
 
 /// `struct serial_rs485` flag bits and control-byte assembly (linux/serial.h).
-/// Kept platform-independent (not `cfg(linux)`-gated) so the bit logic is
-/// unit-testable on any host; only the ioctl that consumes it is Linux-only.
-/// `allow(dead_code)`: the constants + `flags()` are consumed by
-/// `apply_rs485_linux` (Linux only) and the tests, so a non-Linux lib build
-/// legitimately sees them unused.
 #[allow(dead_code)]
 mod rs485 {
     use project::ModbusRs485;
@@ -373,9 +524,6 @@ mod rs485 {
     pub const SER_RS485_RTS_AFTER_SEND: u32 = 1 << 2;
     pub const SER_RS485_RX_DURING_TX: u32 = 1 << 4;
 
-    /// Build the `flags` word for `struct serial_rs485` from the config:
-    /// always ENABLED; RTS asserted high on send (`RTS_ON_SEND`) or low
-    /// (`RTS_AFTER_SEND`); optionally keep RX on during TX.
     pub fn flags(cfg: &ModbusRs485) -> u32 {
         let mut f = SER_RS485_ENABLED;
         f |= if cfg.rts_on_send {
@@ -429,16 +577,10 @@ mod rs485 {
     }
 }
 
-/// Enable Linux RS485 mode (`TIOCSRS485`) on the freshly-opened serial fd so
-/// the UART driver toggles RTS/DE around each frame. Required for RTS-gated
-/// RS485 transceivers (common on cheap USB-485 dongles): without it the
-/// transmitter never engages and every Modbus request times out — the byte
-/// stream looks correct in software but nothing is driven onto the bus.
 #[cfg(target_os = "linux")]
 fn apply_rs485_linux(stream: &SerialStream, cfg: &ModbusRs485) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
 
-    // linux/serial.h: `struct serial_rs485` is 8 x u32.
     #[repr(C)]
     struct SerialRs485 {
         flags: u32,
@@ -446,8 +588,6 @@ fn apply_rs485_linux(stream: &SerialStream, cfg: &ModbusRs485) -> std::io::Resul
         delay_rts_after_send: u32,
         _padding: [u32; 5],
     }
-    // Wrong size → the ioctl reads/writes out of bounds; catch it at compile
-    // time rather than corrupting kernel state.
     const _: () = assert!(std::mem::size_of::<SerialRs485>() == 32);
     const TIOCSRS485: libc::Ioctl = 0x542F;
 
@@ -466,13 +606,6 @@ fn apply_rs485_linux(stream: &SerialStream, cfg: &ModbusRs485) -> std::io::Resul
     Ok(())
 }
 
-/// Turn the classic RTS-gated silent failure (issue #13) into a loud,
-/// actionable error. An RTU port that opens fine but whose seed poll gets
-/// no valid response — every request times out / only direction-switch
-/// noise comes back — is, on a `transport.rs485 = None` config, very often
-/// a USB-485 adapter whose transmitter is RTS-gated: in plain serial mode
-/// the master never drives the bus. Append that hint so the user isn't left
-/// staring at a bare timeout with correct baud/parity/wiring.
 fn annotate_rtu_connect_failure(transport: &ModbusTransport, err: IoError) -> IoError {
     let rtu_without_rs485 = matches!(transport, ModbusTransport::Rtu(p) if p.rs485.is_none());
     let IoError::Transport(msg) = &err else {
@@ -503,10 +636,14 @@ fn unit_len(ch: &ModbusChannel) -> u16 {
     }
 }
 
-/// Merge the channel list into bulk-read spans per function-code group:
-/// sort by address, bridge gaps ≤ MAX_SPAN_GAP, split at protocol size
-/// limits.
+/// Merge the channel list into bulk-read spans per function-code group using
+/// the default gap bridge (`DEFAULT_MAX_SPAN_GAP`).
+#[cfg(test)]
 fn plan_spans(channels: &[ModbusChannel]) -> Vec<Span> {
+    plan_spans_with_gap(channels, DEFAULT_MAX_SPAN_GAP)
+}
+
+fn plan_spans_with_gap(channels: &[ModbusChannel], max_gap: u16) -> Vec<Span> {
     let mut spans = Vec::new();
     for kind in [
         ModbusChannelKind::Coil,
@@ -533,7 +670,7 @@ fn plan_spans(channels: &[ModbusChannel]) -> Vec<Span> {
                         <= span
                             .start
                             .saturating_add(span.count)
-                            .saturating_add(MAX_SPAN_GAP)
+                            .saturating_add(max_gap)
                         && end - span.start <= max =>
                 {
                     span.count = span.count.max(end - span.start);
@@ -557,103 +694,250 @@ fn plan_spans(channels: &[ModbusChannel]) -> Vec<Span> {
     spans
 }
 
-/// Decode one channel's value out of a span's register window.
+fn scale_to_eng(ch: &ModbusChannel, raw: f64) -> f64 {
+    let Some(s) = ch.scale else {
+        return raw;
+    };
+    let span = s.raw_max - s.raw_min;
+    if !span.is_finite() || span.abs() < f64::EPSILON {
+        return raw;
+    }
+    let eng = s.eng_min + (raw - s.raw_min) * (s.eng_max - s.eng_min) / span;
+    if s.clamp {
+        let (lo, hi) = if s.eng_min <= s.eng_max {
+            (s.eng_min, s.eng_max)
+        } else {
+            (s.eng_max, s.eng_min)
+        };
+        eng.clamp(lo, hi)
+    } else {
+        eng
+    }
+}
+
+fn scale_to_raw(ch: &ModbusChannel, eng: f64) -> f64 {
+    let Some(s) = ch.scale else {
+        return eng;
+    };
+    let span = s.eng_max - s.eng_min;
+    if !span.is_finite() || span.abs() < f64::EPSILON {
+        return eng;
+    }
+    let raw = s.raw_min + (eng - s.eng_min) * (s.raw_max - s.raw_min) / span;
+    if s.clamp {
+        let (lo, hi) = if s.raw_min <= s.raw_max {
+            (s.raw_min, s.raw_max)
+        } else {
+            (s.raw_max, s.raw_min)
+        };
+        raw.clamp(lo, hi)
+    } else {
+        raw
+    }
+}
+
+fn assemble_u32(a: u16, b: u16, order: ModbusWordOrder) -> u32 {
+    let hi_lo = |x: u16, y: u16| ((x as u32) << 16) | (y as u32);
+    match order {
+        ModbusWordOrder::HiLo => hi_lo(a, b),
+        ModbusWordOrder::LoHi => hi_lo(b, a),
+        ModbusWordOrder::ByteSwapHiLo => hi_lo(a.swap_bytes(), b.swap_bytes()),
+        ModbusWordOrder::ByteSwapLoHi => hi_lo(b.swap_bytes(), a.swap_bytes()),
+    }
+}
+
+fn split_u32(raw: u32, order: ModbusWordOrder) -> [u16; 2] {
+    let (hi, lo) = ((raw >> 16) as u16, raw as u16);
+    match order {
+        ModbusWordOrder::HiLo => [hi, lo],
+        ModbusWordOrder::LoHi => [lo, hi],
+        ModbusWordOrder::ByteSwapHiLo => [hi.swap_bytes(), lo.swap_bytes()],
+        ModbusWordOrder::ByteSwapLoHi => [lo.swap_bytes(), hi.swap_bytes()],
+    }
+}
+
+/// Decode one channel's value out of a span's register window (applying bit
+/// extraction or linear engineering scaling when configured).
 fn decode_regs(ch: &ModbusChannel, regs: &[u16]) -> ChannelValue {
-    let hi_lo = |a: u16, b: u16| ((a as u32) << 16) | b as u32;
+    if let Some(bit) = ch.bit {
+        let word = regs.first().copied().unwrap_or(0);
+        return ChannelValue::Bool(bit < 16 && ((word >> bit) & 1) != 0);
+    }
     match ch.data_type {
-        ModbusDataType::U16 => ChannelValue::U16(regs.first().copied().unwrap_or(0)),
+        ModbusDataType::U16 => {
+            let v = regs.first().copied().unwrap_or(0);
+            if ch.scale.is_some() {
+                ChannelValue::Real(scale_to_eng(ch, v as f64) as f32)
+            } else {
+                ChannelValue::U16(v)
+            }
+        }
         ModbusDataType::I16 => {
-            // Carry as numeric i32 so negative instrument values survive
-            // (U16 would smuggle 65496 instead of -40).
-            ChannelValue::I32(regs.first().copied().unwrap_or(0) as i16 as i32)
+            let v = regs.first().copied().unwrap_or(0) as i16 as i32;
+            if ch.scale.is_some() {
+                ChannelValue::Real(scale_to_eng(ch, v as f64) as f32)
+            } else {
+                ChannelValue::I32(v)
+            }
         }
         ModbusDataType::U32 | ModbusDataType::I32 | ModbusDataType::F32 => {
             let (a, b) = (
                 regs.first().copied().unwrap_or(0),
                 regs.get(1).copied().unwrap_or(0),
             );
-            let raw = match ch.word_order {
-                ModbusWordOrder::HiLo => hi_lo(a, b),
-                ModbusWordOrder::LoHi => hi_lo(b, a),
-            };
+            let raw = assemble_u32(a, b, ch.word_order);
             match ch.data_type {
-                ModbusDataType::F32 => ChannelValue::Real(f32::from_bits(raw)),
-                _ => ChannelValue::I32(raw as i32),
+                ModbusDataType::F32 => {
+                    let f = f32::from_bits(raw);
+                    if ch.scale.is_some() {
+                        ChannelValue::Real(scale_to_eng(ch, f as f64) as f32)
+                    } else {
+                        ChannelValue::Real(f)
+                    }
+                }
+                ModbusDataType::U32 => {
+                    if ch.scale.is_some() {
+                        ChannelValue::Real(scale_to_eng(ch, raw as f64) as f32)
+                    } else {
+                        ChannelValue::U32(raw)
+                    }
+                }
+                ModbusDataType::I32 => {
+                    let v = raw as i32;
+                    if ch.scale.is_some() {
+                        ChannelValue::Real(scale_to_eng(ch, v as f64) as f32)
+                    } else {
+                        ChannelValue::I32(v)
+                    }
+                }
+                _ => unreachable!(),
             }
         }
     }
 }
 
-/// Encode a channel value into 1 or 2 registers for writing.
-fn encode_regs(ch: &ModbusChannel, value: ChannelValue) -> Vec<u16> {
-    match ch.data_type {
-        ModbusDataType::U16 | ModbusDataType::I16 => vec![value.to_i32() as u16],
-        ModbusDataType::U32 | ModbusDataType::I32 | ModbusDataType::F32 => {
-            let raw: u32 = match ch.data_type {
-                ModbusDataType::F32 => value.to_f32().to_bits(),
-                _ => value.to_i32() as u32,
-            };
-            let (hi, lo) = ((raw >> 16) as u16, raw as u16);
-            match ch.word_order {
-                ModbusWordOrder::HiLo => vec![hi, lo],
-                ModbusWordOrder::LoHi => vec![lo, hi],
+/// Encode a channel value into 1 or 2 registers with saturating clamping so
+/// negative or out-of-range PID outputs never wrap modulo 65536 on the wire.
+fn encode_regs(ch: &ModbusChannel, value: ChannelValue) -> Result<Vec<u16>, IoError> {
+    let eng = value.to_f64();
+    if !eng.is_finite() {
+        return Err(IoError::TypeMismatch {
+            channel: ch.name.clone(),
+            value,
+        });
+    }
+    let raw_f = scale_to_raw(ch, eng);
+    if !raw_f.is_finite() {
+        return Err(IoError::TypeMismatch {
+            channel: ch.name.clone(),
+            value,
+        });
+    }
+    Ok(match ch.data_type {
+        ModbusDataType::U16 => {
+            vec![raw_f.round().clamp(0.0, u16::MAX as f64) as u16]
+        }
+        ModbusDataType::I16 => {
+            vec![raw_f.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16 as u16]
+        }
+        ModbusDataType::U32 => {
+            let raw = raw_f.round().clamp(0.0, u32::MAX as f64) as u32;
+            split_u32(raw, ch.word_order).to_vec()
+        }
+        ModbusDataType::I32 => {
+            let raw = raw_f.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32 as u32;
+            split_u32(raw, ch.word_order).to_vec()
+        }
+        ModbusDataType::F32 => {
+            let f = raw_f as f32;
+            if !f.is_finite() {
+                return Err(IoError::TypeMismatch {
+                    channel: ch.name.clone(),
+                    value,
+                });
             }
+            split_u32(f.to_bits(), ch.word_order).to_vec()
+        }
+    })
+}
+
+fn encode_wire(ch: &ModbusChannel, value: ChannelValue) -> Result<WireValue, IoError> {
+    match ch.kind {
+        ModbusChannelKind::Coil => Ok(WireValue::Coil(value.to_i32() != 0)),
+        ModbusChannelKind::HoldingRegister => {
+            if let Some(bit) = ch.bit {
+                if bit > 15 {
+                    return Err(IoError::TypeMismatch {
+                        channel: ch.name.clone(),
+                        value,
+                    });
+                }
+                Ok(WireValue::Bit {
+                    bit,
+                    on: value.to_i32() != 0,
+                })
+            } else {
+                Ok(WireValue::Regs(encode_regs(ch, value)?))
+            }
+        }
+        ModbusChannelKind::DiscreteInput | ModbusChannelKind::InputRegister => {
+            Err(IoError::TypeMismatch {
+                channel: ch.name.clone(),
+                value,
+            })
         }
     }
 }
 
-/// One full mirror refresh: every span in one bulk read each.
-async fn poll_once(
+/// Read one span from the wire and stage decoded values into `staged` (and
+/// update `holding_shadow` for raw 16-bit holding words).
+async fn read_one_span(
     client: &mut Context,
-    spans: &[Span],
+    span: &Span,
     channels: &[ModbusChannel],
-    mirror: &Arc<RwLock<HashMap<String, ChannelValue>>>,
+    staged: &mut Vec<(String, ChannelValue)>,
+    holding_shadow: &mut HashMap<u16, u16>,
     timeout: Duration,
 ) -> Result<(), XferError> {
-    for span in spans {
-        match span.kind {
-            ModbusChannelKind::Coil | ModbusChannelKind::DiscreteInput => {
-                let bits = match span.kind {
-                    ModbusChannelKind::Coil => {
-                        request(timeout, client.read_coils(span.start, span.count)).await?
-                    }
-                    _ => {
-                        request(timeout, client.read_discrete_inputs(span.start, span.count))
-                            .await?
-                    }
-                };
-                let mut m = mirror.write().expect("mirror poisoned");
-                for ch in channels.iter().filter(|c| c.kind == span.kind) {
-                    if ch.address >= span.start {
-                        let off = (ch.address - span.start) as usize;
-                        if let Some(&b) = bits.get(off) {
-                            m.insert(ch.name.clone(), ChannelValue::Bool(b));
-                        }
+    match span.kind {
+        ModbusChannelKind::Coil | ModbusChannelKind::DiscreteInput => {
+            let bits = match span.kind {
+                ModbusChannelKind::Coil => {
+                    request(timeout, client.read_coils(span.start, span.count)).await?
+                }
+                _ => request(timeout, client.read_discrete_inputs(span.start, span.count)).await?,
+            };
+            for ch in channels.iter().filter(|c| c.kind == span.kind) {
+                if ch.address >= span.start {
+                    let off = (ch.address - span.start) as usize;
+                    if let Some(&b) = bits.get(off) {
+                        staged.push((ch.name.clone(), ChannelValue::Bool(b)));
                     }
                 }
             }
-            ModbusChannelKind::HoldingRegister | ModbusChannelKind::InputRegister => {
-                let words = match span.kind {
-                    ModbusChannelKind::HoldingRegister => {
-                        request(
-                            timeout,
-                            client.read_holding_registers(span.start, span.count),
-                        )
-                        .await?
-                    }
-                    _ => {
-                        request(timeout, client.read_input_registers(span.start, span.count))
-                            .await?
-                    }
-                };
-                let mut m = mirror.write().expect("mirror poisoned");
-                for ch in channels.iter().filter(|c| c.kind == span.kind) {
-                    if ch.address >= span.start {
-                        let off = (ch.address - span.start) as usize;
-                        let end = off + ch.data_type.register_len() as usize;
-                        if end <= words.len() {
-                            m.insert(ch.name.clone(), decode_regs(ch, &words[off..end]));
-                        }
+        }
+        ModbusChannelKind::HoldingRegister | ModbusChannelKind::InputRegister => {
+            let words = match span.kind {
+                ModbusChannelKind::HoldingRegister => {
+                    request(
+                        timeout,
+                        client.read_holding_registers(span.start, span.count),
+                    )
+                    .await?
+                }
+                _ => request(timeout, client.read_input_registers(span.start, span.count)).await?,
+            };
+            if span.kind == ModbusChannelKind::HoldingRegister {
+                for (i, &w) in words.iter().enumerate() {
+                    holding_shadow.insert(span.start.saturating_add(i as u16), w);
+                }
+            }
+            for ch in channels.iter().filter(|c| c.kind == span.kind) {
+                if ch.address >= span.start {
+                    let off = (ch.address - span.start) as usize;
+                    let end = off + ch.data_type.register_len() as usize;
+                    if end <= words.len() {
+                        staged.push((ch.name.clone(), decode_regs(ch, &words[off..end])));
                     }
                 }
             }
@@ -662,51 +946,384 @@ async fn poll_once(
     Ok(())
 }
 
-/// Execute one write command against the connection. Read-only kinds are
-/// rejected up front in `write_channel`, before the command is queued.
-async fn do_write(
+/// Split a bridged span that hit a `Protocol` exception into per-channel
+/// sub-spans (no gap bridging) so strict slaves with address holes still work.
+fn split_span_to_channels(span: &Span, channels: &[ModbusChannel]) -> Vec<Span> {
+    let mut sub: Vec<Span> = channels
+        .iter()
+        .filter(|c| {
+            c.kind == span.kind
+                && c.address >= span.start
+                && c.address < span.start.saturating_add(span.count)
+        })
+        .map(|c| Span {
+            kind: c.kind,
+            start: c.address,
+            count: unit_len(c),
+        })
+        .collect();
+    sub.sort_unstable_by_key(|s| (s.start, s.count));
+    sub.dedup();
+    sub
+}
+
+/// One full mirror refresh across all spans:
+/// - stages every span into a local Vec and commits to `mirror` under ONE
+///   brief write lock (eliminating torn multi-span snapshots);
+/// - automatically splits bridged spans that hit `Protocol` exceptions;
+/// - isolates per-span protocol errors so healthy spans still refresh.
+async fn poll_once(
+    client: &mut Context,
+    spans: &mut Vec<Span>,
+    channels: &[ModbusChannel],
+    mirror: &Arc<RwLock<HashMap<String, ChannelValue>>>,
+    holding_shadow: &mut HashMap<u16, u16>,
+    timeout: Duration,
+    inter_frame: Duration,
+) -> Result<(), XferError> {
+    let mut staged: Vec<(String, ChannelValue)> = Vec::with_capacity(channels.len());
+    let mut first_protocol_err: Option<XferError> = None;
+    let mut split_replacements: Vec<(usize, Vec<Span>)> = Vec::new();
+
+    for (idx, span) in spans.iter().enumerate() {
+        if idx > 0 && !inter_frame.is_zero() {
+            tokio::time::sleep(inter_frame).await;
+        }
+        match read_one_span(client, span, channels, &mut staged, holding_shadow, timeout).await {
+            Ok(()) => {}
+            Err(e @ XferError::Transport(_)) => return Err(e),
+            Err(e @ XferError::Protocol(_)) => {
+                // If this span bridged a gap across multiple channels, try
+                // splitting into exact per-channel reads once.
+                let sub = split_span_to_channels(span, channels);
+                if sub.len() > 1 || (sub.len() == 1 && sub[0] != *span) {
+                    let mut sub_err: Option<XferError> = None;
+                    for (si, s) in sub.iter().enumerate() {
+                        if si > 0 && !inter_frame.is_zero() {
+                            tokio::time::sleep(inter_frame).await;
+                        }
+                        match read_one_span(
+                            client,
+                            s,
+                            channels,
+                            &mut staged,
+                            holding_shadow,
+                            timeout,
+                        )
+                        .await
+                        {
+                            Ok(()) => {}
+                            Err(te @ XferError::Transport(_)) => return Err(te),
+                            Err(pe) => {
+                                sub_err.get_or_insert(pe);
+                            }
+                        }
+                    }
+                    // Permanently adopt the split spans if they worked better.
+                    if sub_err.is_none() {
+                        tracing::info!(
+                            kind = ?span.kind,
+                            start = span.start,
+                            count = span.count,
+                            sub_spans = sub.len(),
+                            "modbus bridged span rejected by slave; auto-split to per-channel spans"
+                        );
+                        split_replacements.push((idx, sub));
+                    } else if let Some(pe) = sub_err {
+                        first_protocol_err.get_or_insert(pe);
+                    }
+                } else {
+                    first_protocol_err.get_or_insert(e);
+                }
+            }
+        }
+    }
+
+    if !split_replacements.is_empty() {
+        let mut rebuilt = Vec::with_capacity(spans.len() + split_replacements.len());
+        let mut rep_iter = split_replacements.into_iter().peekable();
+        for (idx, span) in spans.drain(..).enumerate() {
+            if let Some((ridx, _)) = rep_iter.peek() {
+                if *ridx == idx {
+                    let (_, subs) = rep_iter.next().unwrap();
+                    rebuilt.extend(subs);
+                    continue;
+                }
+            }
+            rebuilt.push(span);
+        }
+        *spans = rebuilt;
+    }
+
+    // Atomic commit of all freshly read channels in a single lock acquisition.
+    if !staged.is_empty() {
+        let mut m = mirror.write().expect("mirror poisoned");
+        for (k, v) in staged {
+            m.insert(k, v);
+        }
+    }
+
+    match first_protocol_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Execute one single-channel wire write.
+async fn do_write_wire(
     client: &mut Context,
     ch: &ModbusChannel,
-    value: ChannelValue,
+    wire: &WireValue,
+    holding_shadow: &mut HashMap<u16, u16>,
     timeout: Duration,
 ) -> Result<(), XferError> {
     if ch.access == ModbusAccess::Read {
-        // A holding register can carry a read-only measurement (the NX6
-        // maps DI/AI there); the register kind alone does not grant
-        // write permission.
         return Err(XferError::Protocol(format!(
             "channel '{}' is configured access=read",
             ch.name
         )));
     }
-    match ch.kind {
-        ModbusChannelKind::Coil => {
-            let b = value.to_i32() != 0;
-            request(timeout, client.write_single_coil(ch.address, b)).await
+    match (ch.kind, wire) {
+        (ModbusChannelKind::Coil, WireValue::Coil(b)) => {
+            request(timeout, client.write_single_coil(ch.address, *b)).await
         }
-        ModbusChannelKind::HoldingRegister => {
-            let regs = encode_regs(ch, value);
-            if regs.len() == 1 {
+        (ModbusChannelKind::HoldingRegister, WireValue::Regs(regs)) => {
+            let res = if regs.len() == 1 {
                 request(timeout, client.write_single_register(ch.address, regs[0])).await
             } else {
-                request(timeout, client.write_multiple_registers(ch.address, &regs)).await
+                request(timeout, client.write_multiple_registers(ch.address, regs)).await
+            };
+            if res.is_ok() {
+                for (i, &w) in regs.iter().enumerate() {
+                    holding_shadow.insert(ch.address.saturating_add(i as u16), w);
+                }
             }
+            res
         }
-        ModbusChannelKind::DiscreteInput | ModbusChannelKind::InputRegister => Err(
-            XferError::Protocol(format!("channel '{}' is read-only", ch.name)),
-        ),
+        (ModbusChannelKind::HoldingRegister, WireValue::Bit { bit, on }) => {
+            let prev = holding_shadow.get(&ch.address).copied().unwrap_or(0);
+            let next = if *on {
+                prev | (1u16 << *bit)
+            } else {
+                prev & !(1u16 << *bit)
+            };
+            let res = request(timeout, client.write_single_register(ch.address, next)).await;
+            if res.is_ok() {
+                holding_shadow.insert(ch.address, next);
+            }
+            res
+        }
+        _ => Err(XferError::Protocol(format!(
+            "channel '{}' is read-only or mismatched wire type",
+            ch.name
+        ))),
     }
 }
 
-/// Zero every writable channel. Continues past per-channel *protocol*
-/// errors and returns the first — drive as many outputs safe as possible
-/// even if one register write is rejected. A *transport* error aborts the
-/// sweep instead: the link is gone, so the remaining writes can only burn
-/// the shutdown budget timing out one by one.
+/// Flush a batch of dirty writes with contiguous FC16 coalescing for
+/// multi-channel holding registers (and automatic fallback to FC06 on
+/// FC06-only slaves). Respects `outputs_inhibited` before every wire frame.
+#[allow(clippy::too_many_arguments)]
+async fn flush_dirty_batch(
+    device: &str,
+    client: &mut Context,
+    batch: Vec<PendingWrite>,
+    holding_shadow: &mut HashMap<u16, u16>,
+    pending: &Arc<Mutex<PendingState>>,
+    outputs_inhibited: &Arc<AtomicBool>,
+    diag: &Arc<Mutex<DiagState>>,
+    fc16_supported: &mut bool,
+    timeout: Duration,
+    inter_frame: Duration,
+) -> Result<(), XferError> {
+    // Partition into contiguous HoldingRegister(Regs) runs vs single writes
+    // (Coils and Bit-masked HoldingRegisters).
+    let mut hr_writes: Vec<PendingWrite> = Vec::new();
+    let mut other_writes: Vec<PendingWrite> = Vec::new();
+    for item in batch {
+        if item.channel.kind == ModbusChannelKind::HoldingRegister
+            && matches!(item.wire, WireValue::Regs(_))
+        {
+            hr_writes.push(item);
+        } else {
+            other_writes.push(item);
+        }
+    }
+    hr_writes.sort_unstable_by_key(|w| w.channel.address);
+
+    // Group contiguous HoldingRegister writes into runs so e.g. 4 adjacent
+    // AO registers flush in ONE FC16 round-trip instead of 4 separate frames.
+    let mut runs: Vec<Vec<PendingWrite>> = Vec::new();
+    for item in hr_writes {
+        let len = match &item.wire {
+            WireValue::Regs(r) => r.len() as u16,
+            _ => 0,
+        };
+        let can_extend = runs.last().is_some_and(|run| {
+            let last = run.last().unwrap();
+            let last_len = match &last.wire {
+                WireValue::Regs(r) => r.len() as u16,
+                _ => 0,
+            };
+            let run_start = run[0].channel.address;
+            let expected_next = last.channel.address.saturating_add(last_len);
+            let new_total = (item.channel.address.saturating_add(len) - run_start) as usize;
+            item.channel.address == expected_next && new_total <= MAX_REGS_PER_WRITE
+        });
+        if can_extend {
+            runs.last_mut().unwrap().push(item);
+        } else {
+            runs.push(vec![item]);
+        }
+    }
+
+    let mut sent_any = false;
+    for run in runs {
+        if outputs_inhibited.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if sent_any && !inter_frame.is_zero() {
+            tokio::time::sleep(inter_frame).await;
+        }
+        if run.len() >= 2 && *fc16_supported {
+            let start = run[0].channel.address;
+            let mut words = Vec::new();
+            for item in &run {
+                if let WireValue::Regs(r) = &item.wire {
+                    words.extend_from_slice(r);
+                }
+            }
+            match request(timeout, client.write_multiple_registers(start, &words)).await {
+                Ok(()) => {
+                    sent_any = true;
+                    for (i, &w) in words.iter().enumerate() {
+                        holding_shadow.insert(start.saturating_add(i as u16), w);
+                    }
+                    if let Ok(mut d) = diag.lock() {
+                        d.write_count = d.write_count.saturating_add(1);
+                    }
+                    continue;
+                }
+                Err(XferError::Protocol(msg)) => {
+                    // Slave may not implement FC16 (or rejected one register
+                    // in the run) — fall back to per-channel writes cleanly.
+                    tracing::debug!(
+                        device = %device,
+                        start,
+                        count = words.len(),
+                        error = %msg,
+                        "FC16 coalesced write rejected; falling back to per-channel writes"
+                    );
+                    *fc16_supported = false;
+                }
+                Err(e @ XferError::Transport(_)) => {
+                    if let Ok(mut p) = pending.lock() {
+                        p.last_written.clear();
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        // Single-channel writes (either run.len() == 1 or FC16 fallback).
+        for item in run {
+            if outputs_inhibited.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if sent_any && !inter_frame.is_zero() {
+                tokio::time::sleep(inter_frame).await;
+            }
+            let res =
+                do_write_wire(client, &item.channel, &item.wire, holding_shadow, timeout).await;
+            sent_any = true;
+            match res {
+                Ok(()) => {
+                    if let Ok(mut d) = diag.lock() {
+                        d.write_count = d.write_count.saturating_add(1);
+                    }
+                }
+                Err(e @ XferError::Transport(_)) => {
+                    if let Ok(mut p) = pending.lock() {
+                        p.last_written.clear();
+                    }
+                    return Err(e);
+                }
+                Err(e @ XferError::Protocol(_)) => {
+                    tracing::debug!(
+                        device = %device,
+                        channel = %item.channel.name,
+                        error = %e.message(),
+                        "queued write rejected; evicting cache entry"
+                    );
+                    if let Ok(mut p) = pending.lock() {
+                        p.last_written.remove(&item.channel.name);
+                    }
+                    if let Ok(mut d) = diag.lock() {
+                        d.protocol_errors = d.protocol_errors.saturating_add(1);
+                        d.last_error = Some(e.message().to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    for item in other_writes {
+        if outputs_inhibited.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if sent_any && !inter_frame.is_zero() {
+            tokio::time::sleep(inter_frame).await;
+        }
+        let res = do_write_wire(client, &item.channel, &item.wire, holding_shadow, timeout).await;
+        sent_any = true;
+        match res {
+            Ok(()) => {
+                if let Ok(mut d) = diag.lock() {
+                    d.write_count = d.write_count.saturating_add(1);
+                }
+            }
+            Err(e @ XferError::Transport(_)) => {
+                if let Ok(mut p) = pending.lock() {
+                    p.last_written.clear();
+                }
+                return Err(e);
+            }
+            Err(e @ XferError::Protocol(_)) => {
+                tracing::debug!(
+                    device = %device,
+                    channel = %item.channel.name,
+                    error = %e.message(),
+                    "queued write rejected; evicting cache entry"
+                );
+                if let Ok(mut p) = pending.lock() {
+                    p.last_written.remove(&item.channel.name);
+                }
+                if let Ok(mut d) = diag.lock() {
+                    d.protocol_errors = d.protocol_errors.saturating_add(1);
+                    d.last_error = Some(e.message().to_string());
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Apply configured safe values to every writable channel.
+///
+/// Honors `ModbusFailsafe`:
+/// - `None | Some(Zero)` → writes 0 (scaled/clamped if scaling is configured
+///   only when `Value` is given; `Zero` writes raw 0 for legacy safety)
+/// - `Some(Value { value })` → writes the configured safe engineering/raw value
+/// - `Some(Hold)` → leaves the channel untouched
+///
+/// Continues past per-channel *protocol* errors and returns the first; a
+/// *transport* error aborts the sweep so shutdown does not burn time timing
+/// out on a dead link.
 async fn do_failsafe(
     device: &str,
     client: &mut Context,
     channels: &[ModbusChannel],
+    holding_shadow: &mut HashMap<u16, u16>,
     timeout: Duration,
 ) -> Result<(), XferError> {
     let mut first_err: Option<XferError> = None;
@@ -717,11 +1334,36 @@ async fn do_failsafe(
                 ModbusChannelKind::Coil | ModbusChannelKind::HoldingRegister
             )
     }) {
-        let zero = match ch.data_type {
-            ModbusDataType::F32 => ChannelValue::Real(0.0),
-            _ => ChannelValue::I32(0),
+        let wire = match ch.failsafe {
+            Some(ModbusFailsafe::Hold) => continue,
+            Some(ModbusFailsafe::Value { value }) => {
+                let cv = if ch.kind == ModbusChannelKind::Coil || ch.bit.is_some() {
+                    ChannelValue::Bool(value != 0.0)
+                } else {
+                    ChannelValue::F64(value)
+                };
+                match encode_wire(ch, cv) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        let pe = XferError::Protocol(e.to_string());
+                        first_err.get_or_insert(pe);
+                        continue;
+                    }
+                }
+            }
+            None | Some(ModbusFailsafe::Zero) => match ch.kind {
+                ModbusChannelKind::Coil => WireValue::Coil(false),
+                ModbusChannelKind::HoldingRegister if ch.bit.is_some() => WireValue::Bit {
+                    bit: ch.bit.unwrap(),
+                    on: false,
+                },
+                ModbusChannelKind::HoldingRegister => {
+                    WireValue::Regs(vec![0u16; ch.data_type.register_len() as usize])
+                }
+                _ => continue,
+            },
         };
-        match do_write(client, ch, zero, timeout).await {
+        match do_write_wire(client, ch, &wire, holding_shadow, timeout).await {
             Ok(()) => {}
             Err(e @ XferError::Transport(_)) => {
                 tracing::warn!(device = %device, channel = %ch.name, error = %e.message(), "failsafe aborted: transport gone");
@@ -739,22 +1381,25 @@ async fn do_failsafe(
             Err(e)
         }
         None => {
-            tracing::info!(device = %device, "modbus failsafe applied (outputs zeroed)");
+            tracing::info!(device = %device, "modbus failsafe applied");
             Ok(())
         }
     }
 }
 
-/// Drop a dead connection and schedule the next reconnect attempt.
 fn drop_link(
     device: &str,
     link: &mut Option<Context>,
     retry_at: &mut tokio::time::Instant,
     backoff: &mut Backoff,
+    diag: &Arc<Mutex<DiagState>>,
 ) {
     *link = None;
     let delay = backoff.next_delay();
     *retry_at = tokio::time::Instant::now() + delay;
+    if let Ok(mut d) = diag.lock() {
+        d.connected = false;
+    }
     tracing::warn!(
         device = %device,
         retry_in_ms = delay.as_millis() as u64,
@@ -762,9 +1407,6 @@ fn drop_link(
     );
 }
 
-/// Health bookkeeping for one failed mirror refresh. Exactly one ERROR
-/// per outage (when the threshold is crossed); WARN before that, DEBUG
-/// for the repeats while already unhealthy.
 fn note_poll_failure(device: &str, health: &mut HealthTracker, error: &str) {
     match health.record_failure() {
         HealthTransition::BecameUnhealthy => {
@@ -784,11 +1426,7 @@ fn note_poll_failure(device: &str, health: &mut HealthTracker, error: &str) {
     }
 }
 
-/// Marks the device unhealthy when `poll_task` exits by ANY path, panic
-/// included. The flag is written only by this task's `HealthTracker`, so a
-/// task that dies freezes it at its last value — a device whose refresh loop
-/// is gone kept reporting healthy while serving a mirror nothing would ever
-/// update again. (`RealEthercat` closes the same hole with its `DoneGuard`.)
+/// Marks the device unhealthy when `poll_task` exits by ANY path, panic included.
 struct PollTaskGuard {
     device: String,
     healthy: Arc<AtomicBool>,
@@ -807,129 +1445,103 @@ impl Drop for PollTaskGuard {
     }
 }
 
-/// The connection-owning task: periodic mirror refresh, interleaved
-/// with write/failsafe commands. Single owner = no concurrent use of
-/// the transport (mandatory for RTU, polite for TCP slaves).
-///
-/// Resilience model:
-/// - every failed refresh bumps the consecutive-failure counter; at
-///   `UNHEALTHY_AFTER_FAILURES` the shared `healthy` flag flips (ERROR
-///   logged once), and the first successful refresh clears it (INFO);
-/// - a *transport* failure additionally drops the connection and
-///   re-establishes it with exponential backoff (initial =
-///   `reconnect_backoff_ms`, doubling to a 10 s cap) — instead of
-///   polling a dead context forever. RTU reopens the serial port the
-///   same way;
-/// - while disconnected, writes fail fast and reads keep serving the
-///   last-known mirror.
+/// The connection-owning task: priority failsafe/stop, periodic mirror refresh,
+/// and coalesced latest-value-wins output flushes.
 #[allow(clippy::too_many_arguments)]
 async fn poll_task(
     device: String,
     client: Context,
     config: ModbusConfig,
-    spans: Vec<Span>,
+    mut spans: Vec<Span>,
     mirror: Arc<RwLock<HashMap<String, ChannelValue>>>,
-    mut cmd_rx: mpsc::Receiver<Cmd>,
+    mut holding_shadow: HashMap<u16, u16>,
+    pending: Arc<Mutex<PendingState>>,
+    write_notify: Arc<Notify>,
+    mut ctrl_rx: mpsc::Receiver<CtrlCmd>,
     healthy: Arc<AtomicBool>,
     outputs_inhibited: Arc<AtomicBool>,
-    last_written: Arc<Mutex<HashMap<String, ChannelValue>>>,
+    diag: Arc<Mutex<DiagState>>,
 ) {
-    // Declared before anything that can panic, so it drops (and flips the
-    // flag) on every way out of this function.
     let _alive = PollTaskGuard {
         device: device.clone(),
         healthy: healthy.clone(),
     };
-    let interval = Duration::from_millis(config.poll_interval_ms.max(20) as u64);
+    let interval = effective_poll_interval(&config);
+    let poll_budget_ms = interval.as_millis() as u32;
     let timeout = request_timeout(&config);
-    let mut health = HealthTracker::with_flag(UNHEALTHY_AFTER_FAILURES, healthy);
+    let inter_frame = Duration::from_millis(config.inter_frame_delay_ms.unwrap_or(0) as u64);
+    let output_refresh = config
+        .output_refresh_ms
+        .filter(|&ms| ms > 0)
+        .map(|ms| Duration::from_millis(ms as u64));
+    let mut last_refresh = Instant::now();
+    let mut health = HealthTracker::with_flag(unhealthy_threshold(&config), healthy);
     let mut backoff = Backoff::new(initial_backoff(&config), RECONNECT_BACKOFF_CAP);
     let mut link: Option<Context> = Some(client);
     let mut retry_at = tokio::time::Instant::now();
+    let mut fc16_supported = true;
 
     let mut tick = tokio::time::interval(interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate tick — connect() already ran the seed poll.
+    tick.tick().await;
+
     loop {
+        // Strict priority via `biased;`:
+        //   1. Stop / Failsafe (never delayed behind writes or polls)
+        //   2. Periodic mirror refresh (continuous PID writes can never starve PV inputs)
+        //   3. Dirty output flush (only armed while link is up — zero disconnected churn!)
         tokio::select! {
-            cmd = cmd_rx.recv() => match cmd {
-                Some(Cmd::Write { channel, value, ack }) => {
-                    // Order transport admission and inhibition on the same atomic.
-                    // An admitted request may finish after inhibition. This task
-                    // finishes it before taking another write or the safe sweep.
-                    let admitted = outputs_inhibited
-                        .compare_exchange(false, false, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok();
-                    if !admitted {
-                        let _ = ack.send(Err(inhibited_output_error()));
-                        continue;
+            biased;
+            cmd = ctrl_rx.recv() => match cmd {
+                Some(CtrlCmd::Failsafe { ack }) => {
+                    // Discard any remaining queued ordinary writes before safe sweep.
+                    if let Ok(mut p) = pending.lock() {
+                        p.dirty.clear();
+                        p.last_written.clear();
                     }
-                    let res = match link.as_mut() {
-                        Some(client) => do_write(client, &channel, value, timeout).await,
-                        None => Err(XferError::Transport(
-                            "modbus connection down (reconnecting)".into(),
-                        )),
-                    };
-                    if let Err(e) = &res {
-                        // The facade no longer awaits the ack: log here and
-                        // evict the write-on-change entry so the scan loop's
-                        // next push of this channel goes back on the wire.
-                        tracing::debug!(
-                            device = %device,
-                            channel = %channel.name,
-                            error = %e.message(),
-                            "queued write failed; will retry on next scan push"
-                        );
-                        last_written
-                            .lock()
-                            .expect("last_written poisoned")
-                            .remove(&channel.name);
-                    }
-                    if matches!(res, Err(XferError::Transport(_))) && link.is_some() {
-                        drop_link(&device, &mut link, &mut retry_at, &mut backoff);
-                        // Link is gone — the device may watchdog-zero its
-                        // outputs while we reconnect. Forget everything so
-                        // recovery re-pushes the full output image.
-                        last_written
-                            .lock()
-                            .expect("last_written poisoned")
-                            .clear();
-                    }
-                    let _ = ack.send(res.map_err(XferError::into_io));
-                }
-                Some(Cmd::Failsafe { ack }) => {
                     let res = match link.as_mut() {
                         Some(client) => {
-                            do_failsafe(&device, client, &config.channels, timeout).await
+                            do_failsafe(&device, client, &config.channels, &mut holding_shadow, timeout).await
                         }
                         None => Err(XferError::Transport(
                             "modbus connection down (reconnecting)".into(),
                         )),
                     };
                     if matches!(res, Err(XferError::Transport(_))) && link.is_some() {
-                        drop_link(&device, &mut link, &mut retry_at, &mut backoff);
+                        drop_link(&device, &mut link, &mut retry_at, &mut backoff, &diag);
                     }
-                    // Outputs were (attempted to be) zeroed behind the
-                    // cache's back — nothing it remembers is true anymore.
-                    last_written
-                        .lock()
-                        .expect("last_written poisoned")
-                        .clear();
                     let _ = ack.send(res.map_err(XferError::into_io));
                 }
-                Some(Cmd::Stop) | None => break,
+                Some(CtrlCmd::Stop) | None => break,
             },
             _ = tick.tick() => {
-                // Reconnect first if the link is down and the backoff has
-                // elapsed, so the same tick can already refresh the mirror.
+                // Reconnect first if the link is down and backoff has elapsed.
                 if link.is_none() && tokio::time::Instant::now() >= retry_at {
                     match establish(&config.transport, config.slave_id, timeout).await {
                         Ok(ctx) => {
                             tracing::info!(device = %device, "modbus transport re-established");
                             link = Some(ctx);
+                            fc16_supported = true;
+                            if let Ok(mut d) = diag.lock() {
+                                d.connected = true;
+                            }
+                            if let Ok(mut p) = pending.lock() {
+                                // Outputs may have watchdog-zeroed during outage;
+                                // force next scan push (and wake any waiting dirty writes).
+                                p.last_written.clear();
+                                if !p.dirty.is_empty() {
+                                    write_notify.notify_one();
+                                }
+                            }
                         }
                         Err(e) => {
                             let delay = backoff.next_delay();
                             retry_at = tokio::time::Instant::now() + delay;
+                            if let Ok(mut d) = diag.lock() {
+                                d.connected = false;
+                                d.last_error = Some(e.to_string());
+                            }
                             tracing::debug!(
                                 device = %device,
                                 %e,
@@ -939,43 +1551,110 @@ async fn poll_task(
                         }
                     }
                 }
+
+                // Periodic output refresh: invalidate last_written so a silently
+                // power-cycled slave recovers commanded outputs on the next scan.
+                if let Some(refresh) = output_refresh {
+                    if link.is_some() && last_refresh.elapsed() >= refresh {
+                        last_refresh = Instant::now();
+                        if let Ok(mut p) = pending.lock() {
+                            p.last_written.clear();
+                        }
+                    }
+                }
+
                 match link.as_mut() {
                     Some(client) => {
-                        match poll_once(client, &spans, &config.channels, &mirror, timeout).await {
+                        let poll_started = Instant::now();
+                        let res = poll_once(
+                            client,
+                            &mut spans,
+                            &config.channels,
+                            &mirror,
+                            &mut holding_shadow,
+                            timeout,
+                            inter_frame,
+                        )
+                        .await;
+                        let rtt_ms = poll_started.elapsed().as_millis() as u32;
+                        match res {
                             Ok(()) => {
                                 backoff.reset();
+                                if let Ok(mut d) = diag.lock() {
+                                    d.span_count = spans.len() as u16;
+                                    d.record_poll_ok(rtt_ms, poll_budget_ms);
+                                }
                                 if health.record_success() == HealthTransition::Recovered {
                                     tracing::info!(device = %device, "modbus device recovered; mirror refreshing again");
-                                    // The outage may have watchdog-zeroed the
-                                    // device's outputs — drop the cache so the
-                                    // scan loop re-pushes the full image.
-                                    last_written
-                                        .lock()
-                                        .expect("last_written poisoned")
-                                        .clear();
+                                    if let Ok(mut p) = pending.lock() {
+                                        p.last_written.clear();
+                                    }
                                 }
                             }
                             Err(e) => {
                                 let transport_dead = matches!(e, XferError::Transport(_));
                                 note_poll_failure(&device, &mut health, e.message());
+                                if let Ok(mut d) = diag.lock() {
+                                    d.record_error(&e, health.consecutive_failures());
+                                }
                                 if transport_dead {
-                                    drop_link(&device, &mut link, &mut retry_at, &mut backoff);
-                                    last_written
-                                        .lock()
-                                        .expect("last_written poisoned")
-                                        .clear();
+                                    drop_link(&device, &mut link, &mut retry_at, &mut backoff, &diag);
+                                    if let Ok(mut p) = pending.lock() {
+                                        p.last_written.clear();
+                                    }
                                 }
                             }
                         }
                     }
-                    // No link: the mirror is stale — count it as a failed
-                    // refresh so the unhealthy flag flips even if the very
-                    // first transport drop happened on a write.
-                    None => note_poll_failure(
+                    None => {
+                        note_poll_failure(
+                            &device,
+                            &mut health,
+                            "connection down (reconnecting)",
+                        );
+                        if let Ok(mut d) = diag.lock() {
+                            d.connected = false;
+                            d.consecutive_failures = health.consecutive_failures();
+                        }
+                    }
+                }
+            }
+            _ = write_notify.notified(), if link.is_some() => {
+                if outputs_inhibited.load(Ordering::Acquire) {
+                    if let Ok(mut p) = pending.lock() {
+                        p.dirty.clear();
+                    }
+                    continue;
+                }
+                let batch: Vec<PendingWrite> = {
+                    let mut p = pending.lock().expect("pending poisoned");
+                    std::mem::take(&mut p.dirty).into_values().collect()
+                };
+                if batch.is_empty() {
+                    continue;
+                }
+                if let Some(client) = link.as_mut() {
+                    let res = flush_dirty_batch(
                         &device,
-                        &mut health,
-                        "connection down (reconnecting)",
-                    ),
+                        client,
+                        batch,
+                        &mut holding_shadow,
+                        &pending,
+                        &outputs_inhibited,
+                        &diag,
+                        &mut fc16_supported,
+                        timeout,
+                        inter_frame,
+                    )
+                    .await;
+                    if let Err(e) = res {
+                        if let Ok(mut d) = diag.lock() {
+                            d.record_error(&e, health.consecutive_failures());
+                        }
+                        if matches!(e, XferError::Transport(_)) && link.is_some() {
+                            drop_link(&device, &mut link, &mut retry_at, &mut backoff, &diag);
+                        }
+                    }
                 }
             }
         }
@@ -993,14 +1672,38 @@ impl IoDevice for ModbusDevice {
         &self.name
     }
 
+    fn modbus_diagnostics(&self) -> Option<ModbusDiagnostics> {
+        let coalesced = self.pending.lock().map(|p| p.coalesced_writes).unwrap_or(0);
+        self.diag.lock().ok().map(|d| d.snapshot(coalesced))
+    }
+
     async fn read_channel(&mut self, channel: &str) -> Result<ChannelValue, IoError> {
+        // Virtual diagnostic channels for closed-loop IEC logic (e.g.
+        // wiring `FB_PID.track := NOT coupler_ok` for bumpless fault hold).
+        if channel == "_healthy" {
+            return Ok(ChannelValue::Bool(self.is_healthy()));
+        }
+        if channel == "_poll_age_ms" {
+            let age = self
+                .diag
+                .lock()
+                .ok()
+                .and_then(|d| d.last_good_poll)
+                .map(|t| t.elapsed().as_millis().min(i32::MAX as u128) as i32)
+                .unwrap_or(i32::MAX);
+            return Ok(ChannelValue::I32(age));
+        }
+
         let ch = self.channel(channel)?;
         let default = match (ch.kind, ch.data_type) {
             (ModbusChannelKind::Coil | ModbusChannelKind::DiscreteInput, _) => {
                 ChannelValue::Bool(false)
             }
+            _ if ch.bit.is_some() => ChannelValue::Bool(false),
+            _ if ch.scale.is_some() => ChannelValue::Real(0.0),
             (_, ModbusDataType::F32) => ChannelValue::Real(0.0),
             (_, ModbusDataType::U16) => ChannelValue::U16(0),
+            (_, ModbusDataType::U32) => ChannelValue::U32(0),
             _ => ChannelValue::I32(0),
         };
         Ok(self
@@ -1017,8 +1720,6 @@ impl IoDevice for ModbusDevice {
             return Err(inhibited_output_error());
         }
         let ch = self.channel(channel)?;
-        // Reject read-only kinds before the round-trip to the poll task —
-        // same `TypeMismatch` the write used to produce, just earlier.
         if matches!(
             ch.kind,
             ModbusChannelKind::DiscreteInput | ModbusChannelKind::InputRegister
@@ -1028,55 +1729,62 @@ impl IoDevice for ModbusDevice {
                 value,
             });
         }
-        // Write-on-change: skip values the wire already has. Optimistically
-        // record the new value before queueing — the poll task evicts the
-        // entry if the wire write later fails, so the next scan retries.
-        {
-            let mut lw = self.last_written.lock().expect("last_written poisoned");
-            if lw.get(channel) == Some(&value) {
-                return Ok(());
-            }
-            lw.insert(channel.to_string(), value);
+        if ch.access == ModbusAccess::Read {
+            return Err(IoError::Protocol(format!(
+                "channel '{}' is configured access=read",
+                ch.name
+            )));
         }
-        // Fire-and-forget: never park the scan thread on a serial
-        // round-trip. Failures surface via the poll task's log + health
-        // flag, and the evicted cache entry gets the write retried.
-        let (ack, _rx) = oneshot::channel();
-        if let Err(e) = self.cmd_tx.try_send(Cmd::Write {
-            channel: ch,
-            value,
-            ack,
-        }) {
-            self.last_written
-                .lock()
-                .expect("last_written poisoned")
-                .remove(channel);
-            return Err(IoError::Transport(match e {
-                mpsc::error::TrySendError::Full(_) => "modbus write queue full".into(),
-                mpsc::error::TrySendError::Closed(_) => "modbus poll task gone".into(),
-            }));
+        // Encode + clamp + scale BEFORE deduplicating so tiny float jitter
+        // that produces the same integer register word is skipped immediately.
+        let wire = encode_wire(&ch, value)?;
+        let numeric = value.to_f64();
+
+        let should_notify = {
+            let mut p = self.pending.lock().expect("pending poisoned");
+            if let Some((prev_wire, prev_num)) = p.last_written.get(channel) {
+                if *prev_wire == wire {
+                    return Ok(());
+                }
+                if let Some(db) = ch.deadband {
+                    if db > 0.0 && (numeric - *prev_num).abs() < db {
+                        return Ok(());
+                    }
+                }
+            }
+            p.last_written
+                .insert(ch.name.clone(), (wire.clone(), numeric));
+            let replaced = p
+                .dirty
+                .insert(ch.name.clone(), PendingWrite { channel: ch, wire })
+                .is_some();
+            if replaced {
+                p.coalesced_writes = p.coalesced_writes.saturating_add(1);
+            }
+            true
+        };
+        if should_notify {
+            self.write_notify.notify_one();
         }
         Ok(())
     }
 
-    /// `false` once the poll task has seen `UNHEALTHY_AFTER_FAILURES`
-    /// consecutive failed refreshes (link down / slave silent); `true`
-    /// again after the first successful refresh. Reads keep serving
-    /// last-known values while unhealthy — this flag is how callers
-    /// tell live data from a stale mirror.
     fn is_healthy(&self) -> bool {
         self.healthy.load(Ordering::Relaxed)
     }
 
     fn inhibit_outputs(&mut self) {
         self.outputs_inhibited.store(true, Ordering::Release);
+        if let Ok(mut p) = self.pending.lock() {
+            p.dirty.clear();
+        }
     }
 
     async fn enter_failsafe(&mut self) -> Result<(), IoError> {
         self.inhibit_outputs();
         let (ack, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(Cmd::Failsafe { ack })
+        self.ctrl_tx
+            .send(CtrlCmd::Failsafe { ack })
             .await
             .map_err(|_| IoError::Transport("modbus poll task gone".into()))?;
         rx.await
@@ -1084,19 +1792,323 @@ impl IoDevice for ModbusDevice {
     }
 
     async fn shutdown(&mut self) -> Result<(), IoError> {
-        let _ = self.cmd_tx.send(Cmd::Stop).await;
+        let _ = self.ctrl_tx.send(CtrlCmd::Stop).await;
         if let Some(task) = self.task.take() {
-            // Bounded: the task exits on Stop within one poll cycle.
             let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
         }
         Ok(())
     }
 }
 
+// ============================================================
+//  Live one-shot Modbus probe (commissioning & word-order check)
+// ============================================================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModbusProbeRequest {
+    /// Optional ad-hoc probe target. When omitted, probes all channels
+    /// declared in the device config.
+    #[serde(default)]
+    pub kind: Option<ModbusChannelKind>,
+    #[serde(default)]
+    pub address: Option<u16>,
+    #[serde(default)]
+    pub count: Option<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModbusProbeDecodings {
+    pub u16: u16,
+    pub i16: i16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub u32_hi_lo: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub u32_lo_hi: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub f32_hi_lo: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub f32_lo_hi: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub f32_byte_swap_hi_lo: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub f32_byte_swap_lo_hi: Option<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModbusProbeChannelResult {
+    pub name: String,
+    pub kind: ModbusChannelKind,
+    pub address: u16,
+    pub raw_hex: String,
+    pub decoded: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decodings: Option<ModbusProbeDecodings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModbusProbeResult {
+    pub ok: bool,
+    pub rtt_ms: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub channels: Vec<ModbusProbeChannelResult>,
+}
+
+fn decodings_for(words: &[u16]) -> ModbusProbeDecodings {
+    let w0 = words.first().copied().unwrap_or(0);
+    let two = words.len() >= 2;
+    let fin = |f: f32| f.is_finite().then_some(f);
+    ModbusProbeDecodings {
+        u16: w0,
+        i16: w0 as i16,
+        u32_hi_lo: two.then(|| assemble_u32(words[0], words[1], ModbusWordOrder::HiLo)),
+        u32_lo_hi: two.then(|| assemble_u32(words[0], words[1], ModbusWordOrder::LoHi)),
+        f32_hi_lo: two
+            .then(|| {
+                fin(f32::from_bits(assemble_u32(
+                    words[0],
+                    words[1],
+                    ModbusWordOrder::HiLo,
+                )))
+            })
+            .flatten(),
+        f32_lo_hi: two
+            .then(|| {
+                fin(f32::from_bits(assemble_u32(
+                    words[0],
+                    words[1],
+                    ModbusWordOrder::LoHi,
+                )))
+            })
+            .flatten(),
+        f32_byte_swap_hi_lo: two
+            .then(|| {
+                fin(f32::from_bits(assemble_u32(
+                    words[0],
+                    words[1],
+                    ModbusWordOrder::ByteSwapHiLo,
+                )))
+            })
+            .flatten(),
+        f32_byte_swap_lo_hi: two
+            .then(|| {
+                fin(f32::from_bits(assemble_u32(
+                    words[0],
+                    words[1],
+                    ModbusWordOrder::ByteSwapLoHi,
+                )))
+            })
+            .flatten(),
+    }
+}
+
+fn format_channel_value(v: ChannelValue) -> String {
+    match v {
+        ChannelValue::Bool(b) => if b { "TRUE" } else { "FALSE" }.into(),
+        ChannelValue::U16(n) => n.to_string(),
+        ChannelValue::U32(n) => n.to_string(),
+        ChannelValue::I32(n) => n.to_string(),
+        ChannelValue::Real(f) => format!("{f:.4}"),
+        ChannelValue::F64(f) => format!("{f:.4}"),
+    }
+}
+
+/// Connect once to a configured Modbus TCP or RTU device, measure RTT, and
+/// read either an ad-hoc register range or all configured channels.
+pub async fn probe_modbus(config: &ModbusConfig, req: &ModbusProbeRequest) -> ModbusProbeResult {
+    let started = Instant::now();
+    let timeout = request_timeout(config);
+    let mut client = match establish(&config.transport, config.slave_id, timeout).await {
+        Ok(c) => c,
+        Err(e) => {
+            let err = annotate_rtu_connect_failure(&config.transport, e);
+            return ModbusProbeResult {
+                ok: false,
+                rtt_ms: started.elapsed().as_millis() as u32,
+                error: Some(err.to_string()),
+                channels: vec![],
+            };
+        }
+    };
+
+    let mut results = Vec::new();
+    let mut any_error: Option<String> = None;
+
+    if let (Some(kind), Some(address)) = (req.kind, req.address) {
+        let count = req.count.unwrap_or(1).clamp(1, MAX_REGS_PER_READ);
+        match kind {
+            ModbusChannelKind::Coil | ModbusChannelKind::DiscreteInput => {
+                let res = match kind {
+                    ModbusChannelKind::Coil => {
+                        request(timeout, client.read_coils(address, count)).await
+                    }
+                    _ => request(timeout, client.read_discrete_inputs(address, count)).await,
+                };
+                match res {
+                    Ok(bits) => {
+                        for (i, b) in bits.into_iter().take(count as usize).enumerate() {
+                            let addr = address.saturating_add(i as u16);
+                            results.push(ModbusProbeChannelResult {
+                                name: format!("{kind:?}@{addr}"),
+                                kind,
+                                address: addr,
+                                raw_hex: if b { "0x01".into() } else { "0x00".into() },
+                                decoded: if b { "TRUE".into() } else { "FALSE".into() },
+                                decodings: None,
+                                error: None,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        let io_err = annotate_rtu_connect_failure(&config.transport, e.into_io());
+                        any_error = Some(io_err.to_string());
+                    }
+                }
+            }
+            ModbusChannelKind::HoldingRegister | ModbusChannelKind::InputRegister => {
+                let res = match kind {
+                    ModbusChannelKind::HoldingRegister => {
+                        request(timeout, client.read_holding_registers(address, count)).await
+                    }
+                    _ => request(timeout, client.read_input_registers(address, count)).await,
+                };
+                match res {
+                    Ok(words) => {
+                        for i in 0..words.len() {
+                            let addr = address.saturating_add(i as u16);
+                            let slice = &words[i..words.len().min(i + 2)];
+                            let raw_hex = format!("0x{:04X}", words[i]);
+                            results.push(ModbusProbeChannelResult {
+                                name: format!("reg@{addr}"),
+                                kind,
+                                address: addr,
+                                raw_hex,
+                                decoded: words[i].to_string(),
+                                decodings: Some(decodings_for(slice)),
+                                error: None,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        let io_err = annotate_rtu_connect_failure(&config.transport, e.into_io());
+                        any_error = Some(io_err.to_string());
+                    }
+                }
+            }
+        }
+    } else if config.channels.is_empty() {
+        // No channels configured yet — do a benign 1-register read at 0 so the
+        // probe still proves live wire connectivity (a Modbus exception still
+        // proves the slave replied on the bus!).
+        match request(timeout, client.read_holding_registers(0, 1)).await {
+            Ok(_) => {}
+            Err(XferError::Protocol(_)) => {
+                // Slave replied with an exception -> transport & slave ID work!
+            }
+            Err(e) => {
+                let io_err = annotate_rtu_connect_failure(&config.transport, e.into_io());
+                any_error = Some(io_err.to_string());
+            }
+        }
+    } else {
+        for ch in &config.channels {
+            let len = unit_len(ch);
+            match ch.kind {
+                ModbusChannelKind::Coil | ModbusChannelKind::DiscreteInput => {
+                    let res = match ch.kind {
+                        ModbusChannelKind::Coil => {
+                            request(timeout, client.read_coils(ch.address, 1)).await
+                        }
+                        _ => request(timeout, client.read_discrete_inputs(ch.address, 1)).await,
+                    };
+                    match res {
+                        Ok(bits) => {
+                            let b = bits.first().copied().unwrap_or(false);
+                            results.push(ModbusProbeChannelResult {
+                                name: ch.name.clone(),
+                                kind: ch.kind,
+                                address: ch.address,
+                                raw_hex: if b { "0x01".into() } else { "0x00".into() },
+                                decoded: if b { "TRUE".into() } else { "FALSE".into() },
+                                decodings: None,
+                                error: None,
+                            });
+                        }
+                        Err(e) => {
+                            let msg = annotate_rtu_connect_failure(&config.transport, e.into_io())
+                                .to_string();
+                            any_error.get_or_insert_with(|| msg.clone());
+                            results.push(ModbusProbeChannelResult {
+                                name: ch.name.clone(),
+                                kind: ch.kind,
+                                address: ch.address,
+                                raw_hex: String::new(),
+                                decoded: String::new(),
+                                decodings: None,
+                                error: Some(msg),
+                            });
+                        }
+                    }
+                }
+                ModbusChannelKind::HoldingRegister | ModbusChannelKind::InputRegister => {
+                    let res = match ch.kind {
+                        ModbusChannelKind::HoldingRegister => {
+                            request(timeout, client.read_holding_registers(ch.address, len)).await
+                        }
+                        _ => request(timeout, client.read_input_registers(ch.address, len)).await,
+                    };
+                    match res {
+                        Ok(words) => {
+                            let val = decode_regs(ch, &words);
+                            let raw_hex = words
+                                .iter()
+                                .map(|w| format!("0x{w:04X}"))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            results.push(ModbusProbeChannelResult {
+                                name: ch.name.clone(),
+                                kind: ch.kind,
+                                address: ch.address,
+                                raw_hex,
+                                decoded: format_channel_value(val),
+                                decodings: Some(decodings_for(&words)),
+                                error: None,
+                            });
+                        }
+                        Err(e) => {
+                            let msg = annotate_rtu_connect_failure(&config.transport, e.into_io())
+                                .to_string();
+                            any_error.get_or_insert_with(|| msg.clone());
+                            results.push(ModbusProbeChannelResult {
+                                name: ch.name.clone(),
+                                kind: ch.kind,
+                                address: ch.address,
+                                raw_hex: String::new(),
+                                decoded: String::new(),
+                                decodings: None,
+                                error: Some(msg),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ModbusProbeResult {
+        ok: any_error.is_none(),
+        rtt_ms: started.elapsed().as_millis() as u32,
+        error: any_error,
+        channels: results,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use project::{ModbusRs485, ModbusRtuParams, ModbusTcpParams};
+    use project::{ModbusRs485, ModbusRtuParams, ModbusScaling, ModbusTcpParams};
 
     fn rtu(rs485: Option<ModbusRs485>) -> ModbusTransport {
         ModbusTransport::Rtu(ModbusRtuParams {
@@ -1107,6 +2119,39 @@ mod tests {
             parity: Default::default(),
             rs485,
         })
+    }
+
+    fn base_cfg(port: u16, channels: Vec<ModbusChannel>) -> ModbusConfig {
+        ModbusConfig {
+            transport: ModbusTransport::Tcp(ModbusTcpParams {
+                host: "127.0.0.1".into(),
+                port,
+            }),
+            slave_id: 1,
+            poll_interval_ms: 100,
+            timeout_ms: None,
+            reconnect_backoff_ms: None,
+            inter_frame_delay_ms: None,
+            max_span_gap: None,
+            unhealthy_after_failures: None,
+            output_refresh_ms: None,
+            channels,
+        }
+    }
+
+    fn reg(name: &str, addr: u16, dt: ModbusDataType, wo: ModbusWordOrder) -> ModbusChannel {
+        ModbusChannel {
+            name: name.into(),
+            kind: ModbusChannelKind::HoldingRegister,
+            address: addr,
+            data_type: dt,
+            word_order: wo,
+            access: Default::default(),
+            scale: None,
+            bit: None,
+            deadband: None,
+            failsafe: None,
+        }
     }
 
     #[test]
@@ -1158,7 +2203,6 @@ mod tests {
 
     #[test]
     fn non_timeout_rtu_error_is_left_alone() {
-        // A modbus exception is a real reply — the link works; no RS485 hint.
         let original = "modbus exception: IllegalDataAddress";
         let err = annotate_rtu_connect_failure(&rtu(None), IoError::Transport(original.into()));
         let IoError::Transport(m) = err else {
@@ -1167,63 +2211,71 @@ mod tests {
         assert_eq!(m, original);
     }
 
-    fn reg(name: &str, addr: u16, dt: ModbusDataType, wo: ModbusWordOrder) -> ModbusChannel {
-        ModbusChannel {
-            name: name.into(),
-            kind: ModbusChannelKind::HoldingRegister,
-            address: addr,
-            data_type: dt,
-            word_order: wo,
-            access: Default::default(),
-        }
-    }
-
     #[test]
     fn spans_merge_adjacent_and_bridge_small_gaps() {
         let chans = vec![
             reg("a", 0, ModbusDataType::U16, ModbusWordOrder::HiLo),
-            reg("b", 1, ModbusDataType::F32, ModbusWordOrder::HiLo), // regs 1-2
-            reg("c", 7, ModbusDataType::U16, ModbusWordOrder::HiLo), // gap of 4 ≤ 8 → same span
-            reg("far", 1000, ModbusDataType::U16, ModbusWordOrder::HiLo), // new span
+            reg("b", 1, ModbusDataType::F32, ModbusWordOrder::HiLo),
+            reg("c", 7, ModbusDataType::U16, ModbusWordOrder::HiLo),
+            reg("far", 1000, ModbusDataType::U16, ModbusWordOrder::HiLo),
         ];
         let spans = plan_spans(&chans);
         assert_eq!(spans.len(), 2, "{spans:?}");
         assert_eq!(spans[0].start, 0);
-        assert_eq!(spans[0].count, 8); // 0..=7
+        assert_eq!(spans[0].count, 8);
         assert_eq!(spans[1].start, 1000);
         assert_eq!(spans[1].count, 1);
     }
 
     #[test]
     fn spans_plan_without_overflow_at_top_of_address_space() {
-        // Registers densely packed near the top of the 16-bit address space
-        // (gaps ≤ MAX_SPAN_GAP) used to overflow `span.start + span.count +
-        // MAX_SPAN_GAP` (u16): debug builds panicked, release wrapped and
-        // mis-merged. With saturating adds the plan is computed cleanly.
         let chans = vec![
             reg("a", 65500, ModbusDataType::U16, ModbusWordOrder::HiLo),
             reg("b", 65507, ModbusDataType::U16, ModbusWordOrder::HiLo),
             reg("c", 65535, ModbusDataType::U16, ModbusWordOrder::HiLo),
         ];
-        let spans = plan_spans(&chans); // must not panic
-                                        // 65500 and 65507 are within MAX_SPAN_GAP → one span; 65535 is a
-                                        // 28-register gap away → its own span.
+        let spans = plan_spans(&chans);
         assert_eq!(spans.len(), 2, "{spans:?}");
         assert_eq!(spans[0].start, 65500);
         assert_eq!(spans[1].start, 65535);
     }
 
     #[test]
-    fn f32_decodes_both_word_orders() {
+    fn f32_decodes_all_four_word_and_byte_orders() {
         let bits = 12.7f32.to_bits();
         let (hi, lo) = ((bits >> 16) as u16, bits as u16);
         let abcd = reg("x", 0, ModbusDataType::F32, ModbusWordOrder::HiLo);
         let cdab = reg("x", 0, ModbusDataType::F32, ModbusWordOrder::LoHi);
+        let badc = reg("x", 0, ModbusDataType::F32, ModbusWordOrder::ByteSwapHiLo);
+        let dcba = reg("x", 0, ModbusDataType::F32, ModbusWordOrder::ByteSwapLoHi);
+
         assert_eq!(decode_regs(&abcd, &[hi, lo]), ChannelValue::Real(12.7));
         assert_eq!(decode_regs(&cdab, &[lo, hi]), ChannelValue::Real(12.7));
-        // encode is the inverse
-        assert_eq!(encode_regs(&abcd, ChannelValue::Real(12.7)), vec![hi, lo]);
-        assert_eq!(encode_regs(&cdab, ChannelValue::Real(12.7)), vec![lo, hi]);
+        assert_eq!(
+            decode_regs(&badc, &[hi.swap_bytes(), lo.swap_bytes()]),
+            ChannelValue::Real(12.7)
+        );
+        assert_eq!(
+            decode_regs(&dcba, &[lo.swap_bytes(), hi.swap_bytes()]),
+            ChannelValue::Real(12.7)
+        );
+
+        assert_eq!(
+            encode_regs(&abcd, ChannelValue::Real(12.7)).unwrap(),
+            vec![hi, lo]
+        );
+        assert_eq!(
+            encode_regs(&cdab, ChannelValue::Real(12.7)).unwrap(),
+            vec![lo, hi]
+        );
+        assert_eq!(
+            encode_regs(&badc, ChannelValue::Real(12.7)).unwrap(),
+            vec![hi.swap_bytes(), lo.swap_bytes()]
+        );
+        assert_eq!(
+            encode_regs(&dcba, ChannelValue::Real(12.7)).unwrap(),
+            vec![lo.swap_bytes(), hi.swap_bytes()]
+        );
     }
 
     #[test]
@@ -1233,16 +2285,81 @@ mod tests {
     }
 
     #[test]
-    fn u32_decodes_word_orders() {
+    fn u32_decodes_word_orders_and_preserves_large_unsigned_values() {
         let ch = reg("tot", 0, ModbusDataType::U32, ModbusWordOrder::LoHi);
-        // value 0x0001_0002 stored lo-hi: [0x0002, 0x0001]
         assert_eq!(
             decode_regs(&ch, &[0x0002, 0x0001]),
-            ChannelValue::I32(0x0001_0002)
+            ChannelValue::U32(0x0001_0002)
         );
+        // Above i32::MAX (3_000_000_000 = 0xB2D0_5E00) must stay positive!
+        let large = decode_regs(&ch, &[0x5E00, 0xB2D0]);
+        assert_eq!(large, ChannelValue::U32(3_000_000_000));
+        assert_eq!(large.to_f64(), 3_000_000_000.0);
     }
 
-    // ---- reconnect backoff state machine ---------------------------------
+    #[test]
+    fn encode_regs_saturates_instead_of_wrapping_and_rejects_nan() {
+        let u16_ch = reg("ao", 0, ModbusDataType::U16, ModbusWordOrder::HiLo);
+        // Negative PID output must clamp to 0 — NEVER wrap to 65535 (full open!).
+        assert_eq!(
+            encode_regs(&u16_ch, ChannelValue::I32(-1)).unwrap(),
+            vec![0]
+        );
+        assert_eq!(
+            encode_regs(&u16_ch, ChannelValue::Real(-5.5)).unwrap(),
+            vec![0]
+        );
+        assert_eq!(
+            encode_regs(&u16_ch, ChannelValue::I32(90_000)).unwrap(),
+            vec![u16::MAX]
+        );
+
+        let i16_ch = reg("signed", 0, ModbusDataType::I16, ModbusWordOrder::HiLo);
+        assert_eq!(
+            encode_regs(&i16_ch, ChannelValue::I32(40_000)).unwrap(),
+            vec![i16::MAX as u16]
+        );
+        assert_eq!(
+            encode_regs(&i16_ch, ChannelValue::I32(-40_000)).unwrap(),
+            vec![i16::MIN as u16]
+        );
+
+        let f32_ch = reg("f", 0, ModbusDataType::F32, ModbusWordOrder::HiLo);
+        assert!(encode_regs(&f32_ch, ChannelValue::Real(f32::NAN)).is_err());
+        assert!(encode_regs(&f32_ch, ChannelValue::Real(f32::INFINITY)).is_err());
+    }
+
+    #[test]
+    fn linear_scaling_converts_and_clamps_both_directions() {
+        // NX6 analog channel: 0..32000 raw counts ↔ 0.0..10.0 V
+        let mut ch = reg("valve_v", 193, ModbusDataType::U16, ModbusWordOrder::HiLo);
+        ch.scale = Some(ModbusScaling {
+            raw_min: 0.0,
+            raw_max: 32000.0,
+            eng_min: 0.0,
+            eng_max: 10.0,
+            clamp: true,
+        });
+        assert_eq!(decode_regs(&ch, &[16000]), ChannelValue::Real(5.0));
+        assert_eq!(
+            encode_regs(&ch, ChannelValue::Real(5.0)).unwrap(),
+            vec![16000]
+        );
+        // Over-range clamped cleanly to 10.0 V (32000 counts) and 0.0 V (0 counts).
+        assert_eq!(
+            encode_regs(&ch, ChannelValue::Real(12.5)).unwrap(),
+            vec![32000]
+        );
+        assert_eq!(encode_regs(&ch, ChannelValue::Real(-2.0)).unwrap(), vec![0]);
+    }
+
+    #[test]
+    fn bit_extraction_decodes_individual_bits_of_holding_register() {
+        let mut ch = reg("di_3", 0, ModbusDataType::U16, ModbusWordOrder::HiLo);
+        ch.bit = Some(3);
+        assert_eq!(decode_regs(&ch, &[0b0000_1000]), ChannelValue::Bool(true));
+        assert_eq!(decode_regs(&ch, &[0b0000_0111]), ChannelValue::Bool(false));
+    }
 
     #[test]
     fn backoff_doubles_to_cap_and_resets() {
@@ -1267,34 +2384,21 @@ mod tests {
 
     #[test]
     fn config_timing_helpers_apply_defaults_and_overrides() {
-        let mut cfg = ModbusConfig {
-            transport: ModbusTransport::Tcp(project::ModbusTcpParams {
-                host: "127.0.0.1".into(),
-                port: 502,
-            }),
-            slave_id: 1,
-            poll_interval_ms: 100,
-            timeout_ms: None,
-            reconnect_backoff_ms: None,
-            channels: vec![],
-        };
+        let mut cfg = base_cfg(502, vec![]);
         assert_eq!(request_timeout(&cfg), Duration::from_millis(1_000));
         assert_eq!(initial_backoff(&cfg), Duration::from_millis(1_000));
         cfg.timeout_ms = Some(250);
         cfg.reconnect_backoff_ms = Some(50);
         assert_eq!(request_timeout(&cfg), Duration::from_millis(250));
         assert_eq!(initial_backoff(&cfg), Duration::from_millis(50));
-        // Degenerate values are clamped to something usable.
         cfg.timeout_ms = Some(0);
         cfg.reconnect_backoff_ms = Some(0);
         assert_eq!(request_timeout(&cfg), Duration::from_millis(1));
         assert_eq!(initial_backoff(&cfg), Duration::from_millis(10));
     }
 
-    /// Facade wired to a hand-held command receiver — lets tests observe
-    /// exactly which writes reach the (absent) poll task.
-    fn dedupe_device(queue_cap: usize) -> (ModbusDevice, mpsc::Receiver<Cmd>) {
-        let (cmd_tx, cmd_rx) = mpsc::channel(queue_cap);
+    fn mailbox_device() -> ModbusDevice {
+        let (ctrl_tx, _ctrl_rx) = mpsc::channel(4);
         let mut channels = HashMap::new();
         for ch in [
             reg("ao1", 193, ModbusDataType::U16, ModbusWordOrder::HiLo),
@@ -1302,6 +2406,9 @@ mod tests {
         ] {
             channels.insert(ch.name.clone(), ch);
         }
+        let mut db_ch = reg("ao_db", 195, ModbusDataType::F32, ModbusWordOrder::HiLo);
+        db_ch.deadband = Some(0.5);
+        channels.insert(db_ch.name.clone(), db_ch);
         channels.insert(
             "ai1".into(),
             ModbusChannel {
@@ -1311,43 +2418,43 @@ mod tests {
                 data_type: ModbusDataType::U16,
                 word_order: ModbusWordOrder::HiLo,
                 access: Default::default(),
+                scale: None,
+                bit: None,
+                deadband: None,
+                failsafe: None,
             },
         );
-        (
-            ModbusDevice {
-                name: "test".into(),
-                channels,
-                mirror: Arc::new(RwLock::new(HashMap::new())),
-                healthy: Arc::new(AtomicBool::new(true)),
-                outputs_inhibited: Arc::new(AtomicBool::new(false)),
-                last_written: Arc::new(Mutex::new(HashMap::new())),
-                cmd_tx,
-                task: None,
-            },
-            cmd_rx,
-        )
+        let mut ro = reg("ro_hr", 65, ModbusDataType::U16, ModbusWordOrder::HiLo);
+        ro.access = ModbusAccess::Read;
+        channels.insert(ro.name.clone(), ro);
+        ModbusDevice {
+            name: "test".into(),
+            channels,
+            mirror: Arc::new(RwLock::new(HashMap::new())),
+            healthy: Arc::new(AtomicBool::new(true)),
+            outputs_inhibited: Arc::new(AtomicBool::new(false)),
+            pending: Arc::new(Mutex::new(PendingState::default())),
+            write_notify: Arc::new(Notify::new()),
+            diag: Arc::new(Mutex::new(DiagState::default())),
+            ctrl_tx,
+            task: None,
+        }
     }
 
-    /// A device document that declares one channel name twice cannot be read
-    /// unambiguously, so `connect` refuses it — and refuses it BEFORE opening
-    /// the transport, which is what the unroutable address here proves: a
-    /// config error must not need a working link to be reported.
     #[tokio::test]
     async fn duplicate_channel_names_are_refused_before_the_socket_is_opened() {
-        let cfg = ModbusConfig {
-            transport: ModbusTransport::Tcp(ModbusTcpParams {
-                host: "203.0.113.1".into(), // TEST-NET-3: guaranteed unroutable
-                port: 502,
-            }),
-            slave_id: 1,
-            poll_interval_ms: 100,
-            timeout_ms: Some(30_000),
-            reconnect_backoff_ms: None,
-            channels: vec![
+        let mut cfg = base_cfg(
+            502,
+            vec![
                 reg("flow", 10, ModbusDataType::U16, ModbusWordOrder::HiLo),
                 reg("flow", 99, ModbusDataType::U16, ModbusWordOrder::HiLo),
             ],
-        };
+        );
+        cfg.transport = ModbusTransport::Tcp(ModbusTcpParams {
+            host: "203.0.113.1".into(),
+            port: 502,
+        });
+        cfg.timeout_ms = Some(30_000);
         let started = std::time::Instant::now();
         let msg = match ModbusDevice::connect("plc".into(), &cfg).await {
             Err(e) => e.to_string(),
@@ -1362,99 +2469,165 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_on_change_skips_unchanged_values() {
-        let (mut dev, mut rx) = dedupe_device(8);
-        dev.write_channel("ao1", ChannelValue::I32(5))
+    async fn latest_value_wins_coalescing_eliminates_fifo_lag_and_float_jitter() {
+        let mut dev = mailbox_device();
+        // Rapid closed-loop updates on ao1 must coalesce to ONLY the latest
+        // value (100) with zero queue-full errors.
+        for i in 1..=100 {
+            dev.write_channel("ao1", ChannelValue::I32(i))
+                .await
+                .unwrap();
+        }
+        // Fractional float jitter that encodes to the identical U16 word 100
+        // must be dedup-skipped without touching dirty or coalesced_writes.
+        dev.write_channel("ao1", ChannelValue::Real(100.1))
             .await
             .unwrap();
-        dev.write_channel("ao1", ChannelValue::I32(5))
+        dev.write_channel("ao1", ChannelValue::Real(100.2))
             .await
-            .unwrap(); // dedup
-        dev.write_channel("ao1", ChannelValue::I32(6))
-            .await
-            .unwrap(); // change
-        dev.write_channel("ao2", ChannelValue::I32(5))
-            .await
-            .unwrap(); // other channel
-        let mut queued = Vec::new();
-        while let Ok(Cmd::Write { channel, value, .. }) = rx.try_recv() {
-            queued.push((channel.name, value));
+            .unwrap();
+        {
+            let p = dev.pending.lock().unwrap();
+            assert_eq!(p.dirty.len(), 1);
+            assert_eq!(p.dirty["ao1"].wire, WireValue::Regs(vec![100]));
+            assert_eq!(p.coalesced_writes, 99);
         }
-        assert_eq!(
-            queued,
-            vec![
-                ("ao1".to_string(), ChannelValue::I32(5)),
-                ("ao1".to_string(), ChannelValue::I32(6)),
-                ("ao2".to_string(), ChannelValue::I32(5)),
-            ]
-        );
+    }
+
+    #[tokio::test]
+    async fn deadband_suppresses_sub_threshold_analog_chatter() {
+        let mut dev = mailbox_device();
+        dev.write_channel("ao_db", ChannelValue::Real(10.0))
+            .await
+            .unwrap();
+        // Drain dirty to simulate wire send.
+        dev.pending.lock().unwrap().dirty.clear();
+        // 0.2 < 0.5 deadband -> suppressed!
+        dev.write_channel("ao_db", ChannelValue::Real(10.2))
+            .await
+            .unwrap();
+        assert!(dev.pending.lock().unwrap().dirty.is_empty());
+        // 0.6 >= 0.5 deadband -> queued!
+        dev.write_channel("ao_db", ChannelValue::Real(10.6))
+            .await
+            .unwrap();
+        assert!(dev.pending.lock().unwrap().dirty.contains_key("ao_db"));
     }
 
     #[tokio::test]
     async fn evicted_entry_gets_rewritten() {
-        let (mut dev, mut rx) = dedupe_device(8);
+        let mut dev = mailbox_device();
         dev.write_channel("ao1", ChannelValue::I32(5))
             .await
             .unwrap();
-        // The poll task evicts the entry when the wire write fails —
-        // simulate that, then the same value must queue again.
-        dev.last_written.lock().unwrap().remove("ao1");
+        dev.pending.lock().unwrap().dirty.clear();
+        dev.pending.lock().unwrap().last_written.remove("ao1");
         dev.write_channel("ao1", ChannelValue::I32(5))
             .await
             .unwrap();
-        let mut n = 0;
-        while rx.try_recv().is_ok() {
-            n += 1;
-        }
-        assert_eq!(n, 2, "same value must re-queue after eviction");
+        assert!(dev.pending.lock().unwrap().dirty.contains_key("ao1"));
     }
 
     #[tokio::test]
-    async fn full_queue_errors_and_evicts_so_retry_works() {
-        let (mut dev, mut rx) = dedupe_device(1);
-        dev.write_channel("ao1", ChannelValue::I32(1))
-            .await
-            .unwrap(); // fills queue
-        assert!(
-            dev.write_channel("ao2", ChannelValue::I32(2))
-                .await
-                .is_err(),
-            "full queue must surface an error"
-        );
-        assert!(rx.try_recv().is_ok()); // drain the queued ao1 write
-                                        // The failed ao2 write was evicted from the cache, so the retry of
-                                        // the SAME value must not be dedup-skipped.
-        dev.write_channel("ao2", ChannelValue::I32(2))
-            .await
-            .unwrap();
-        match rx.try_recv() {
-            Ok(Cmd::Write { channel, value, .. }) => {
-                assert_eq!(channel.name, "ao2");
-                assert_eq!(value, ChannelValue::I32(2));
-            }
-            _ => panic!("expected the retried ao2 write to be queued"),
-        }
-    }
-
-    #[tokio::test]
-    async fn readonly_kind_rejected_without_queueing_or_caching() {
-        let (mut dev, mut rx) = dedupe_device(8);
+    async fn readonly_kind_and_access_read_rejected_up_front() {
+        let mut dev = mailbox_device();
         assert!(dev
             .write_channel("ai1", ChannelValue::I32(1))
             .await
             .is_err());
-        assert!(rx.try_recv().is_err(), "nothing may be queued");
-        assert!(
-            dev.last_written.lock().unwrap().is_empty(),
-            "nothing may be cached"
+        assert!(dev
+            .write_channel("ro_hr", ChannelValue::I32(1))
+            .await
+            .is_err());
+        let p = dev.pending.lock().unwrap();
+        assert!(p.dirty.is_empty());
+        assert!(p.last_written.is_empty());
+    }
+
+    #[tokio::test]
+    async fn virtual_diagnostic_channels_and_probe_work_end_to_end() {
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let slave = crate::DemoSlave::new();
+        {
+            let regs = slave.holding_registers();
+            let mut r = regs.lock().unwrap();
+            r[10] = 16000;
+            r[11] = 0b0000_0100; // bit 2 high
+        }
+        let s = slave.clone();
+        tokio::spawn(async move {
+            let _ = crate::run_demo_slave(format!("127.0.0.1:{port}").parse().unwrap(), s).await;
+        });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let mut scaled = reg("valve_v", 10, ModbusDataType::U16, ModbusWordOrder::HiLo);
+        scaled.scale = Some(ModbusScaling {
+            raw_min: 0.0,
+            raw_max: 32000.0,
+            eng_min: 0.0,
+            eng_max: 10.0,
+            clamp: true,
+        });
+        scaled.failsafe = Some(ModbusFailsafe::Value { value: 2.0 });
+        let mut bit_ch = reg("pump_bit", 11, ModbusDataType::U16, ModbusWordOrder::HiLo);
+        bit_ch.bit = Some(2);
+        let mut hold_ch = reg("keep_me", 12, ModbusDataType::U16, ModbusWordOrder::HiLo);
+        hold_ch.failsafe = Some(ModbusFailsafe::Hold);
+
+        let cfg = base_cfg(port, vec![scaled, bit_ch, hold_ch]);
+        let probe_res = probe_modbus(&cfg, &ModbusProbeRequest::default()).await;
+        assert!(probe_res.ok, "{probe_res:?}");
+        assert_eq!(probe_res.channels.len(), 3);
+        assert_eq!(probe_res.channels[0].decoded, "5.0000");
+        assert_eq!(probe_res.channels[1].decoded, "TRUE");
+
+        let mut dev = ModbusDevice::connect("cl".into(), &cfg).await.unwrap();
+        assert_eq!(
+            dev.read_channel("_healthy").await.unwrap(),
+            ChannelValue::Bool(true)
         );
+        assert!(matches!(
+            dev.read_channel("_poll_age_ms").await.unwrap(),
+            ChannelValue::I32(ms) if ms < 5_000
+        ));
+        assert_eq!(
+            dev.read_channel("valve_v").await.unwrap(),
+            ChannelValue::Real(5.0)
+        );
+        assert_eq!(
+            dev.read_channel("pump_bit").await.unwrap(),
+            ChannelValue::Bool(true)
+        );
+
+        // Write to keep_me, then trip failsafe -> valve_v goes to 2.0 V (6400),
+        // pump_bit clears bit 2, keep_me holds its value!
+        dev.write_channel("keep_me", ChannelValue::U16(999))
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while slave.holding_registers().lock().unwrap()[12] != 999 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        dev.enter_failsafe().await.unwrap();
+        {
+            let regs = slave.holding_registers();
+            let r = regs.lock().unwrap();
+            assert_eq!(r[10], 6400, "custom failsafe Value(2.0V) -> 6400 counts");
+            assert_eq!(r[11], 0, "bit 2 cleared by failsafe");
+            assert_eq!(r[12], 999, "Hold failsafe preserves last value");
+        }
+        let diag = dev.modbus_diagnostics().unwrap();
+        assert!(diag.poll_count >= 1);
+        assert!(diag.connected);
+        dev.shutdown().await.unwrap();
     }
 }
 
-/// The real `poll_task` dies by panic (here: the shared mirror lock is
-/// poisoned, so its next refresh hits `.expect("mirror poisoned")`). The
-/// device must then report unhealthy: `is_healthy` only reads an
-/// `AtomicBool` that the dead task alone used to write.
+/// The real `poll_task` dies by panic (mirror lock poisoned): `is_healthy` must
+/// flip `false` via `PollTaskGuard`.
 #[cfg(test)]
 mod poll_task_death {
     use super::*;
@@ -1481,6 +2654,10 @@ mod poll_task_death {
             poll_interval_ms: 20,
             timeout_ms: None,
             reconnect_backoff_ms: None,
+            inter_frame_delay_ms: None,
+            max_span_gap: None,
+            unhealthy_after_failures: None,
+            output_refresh_ms: None,
             channels: vec![ModbusChannel {
                 name: "pump".into(),
                 kind: ModbusChannelKind::Coil,
@@ -1488,12 +2665,15 @@ mod poll_task_death {
                 data_type: Default::default(),
                 word_order: Default::default(),
                 access: Default::default(),
+                scale: None,
+                bit: None,
+                deadband: None,
+                failsafe: None,
             }],
         };
         let mut dev = ModbusDevice::connect("m".into(), &cfg).await.unwrap();
         assert!(dev.is_healthy(), "precondition: healthy after connect");
 
-        // Kill the REAL poll task through its own code path.
         let mirror = dev.mirror.clone();
         let _ = std::thread::spawn(move || {
             let _held = mirror.write().unwrap();
@@ -1508,18 +2688,13 @@ mod poll_task_death {
             dev.task.as_ref().unwrap().is_finished(),
             "precondition: the real poll task must have died"
         );
-        // Give a (hypothetical) health mechanism several poll periods.
         tokio::time::sleep(Duration::from_millis(300)).await;
 
-        let write = dev.write_channel("pump", ChannelValue::Bool(true)).await;
+        let _ = dev.write_channel("pump", ChannelValue::Bool(true)).await;
         let failsafe = dev.enter_failsafe().await;
-        eprintln!(
-            "poll task dead. is_healthy={} | write -> {write:?} | enter_failsafe -> {failsafe:?}",
-            dev.is_healthy()
-        );
         assert!(
             !dev.is_healthy(),
-            "the poll task is dead (write: {write:?}, failsafe: {failsafe:?}) yet is_healthy() is still true"
+            "the poll task is dead (failsafe: {failsafe:?}) yet is_healthy() is still true"
         );
     }
 }

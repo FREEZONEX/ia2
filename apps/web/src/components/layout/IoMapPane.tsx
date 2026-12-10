@@ -1,9 +1,10 @@
 import { Table } from "@/components/ui/table"
-import { Plus, Save, Trash2 } from "@/components/ui/icons"
-import { useEffect, useMemo, useState } from "react"
+import { Plus, Save, Settings, Trash2 } from "@/components/ui/icons"
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react"
 
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { NumberCell } from "@/components/ui/number-cell"
 import { EmptyState } from "@/components/ui/empty-state"
 import { PaneHeader } from "@/components/ui/pane-header"
 import {
@@ -13,63 +14,74 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
-import { fetchPouVariables, fetchDemoSlaveSnapshot, fetchIomap } from "@/lib/api"
+import { fetchIomap, fetchProjectVariables } from "@/lib/api"
+import { snapshotVariable } from "@/lib/hmi-binding"
 import { DocumentReloadButton, useDocumentDraft } from "@/lib/use-document-draft"
+import { cn } from "@/lib/utils"
+import { useLastSnapshot } from "@/state/live-feed"
 import { useRuntime } from "@/state/runtime"
-import type { DemoSlaveSnapshot } from "@/types/generated/DemoSlaveSnapshot"
 import type { Direction } from "@/types/generated/Direction"
 import type { Mapping } from "@/types/generated/Mapping"
+import type { VarSnapshot } from "@/types/generated/VarSnapshot"
 import type { VariableInfo } from "@/types/generated/VariableInfo"
-
-const SLAVE_POLL_MS = 500
 
 export function IoMapPane() {
   const { project, iomap, isRunning, saveIomap } = useRuntime()
+  const lastSnapshot = useLastSnapshot()
   const { draft, setDraft, dirty, conflict, reload } = useDocumentDraft(iomap, project?.name ?? "")
   const [saving, setSaving] = useState(false)
   const [vars, setVars] = useState<Record<string, VariableInfo[]>>({})
-  const [slave, setSlave] = useState<DemoSlaveSnapshot | null>(null)
+  const [expandedRow, setExpandedRow] = useState<number | null>(null)
 
-  // Pre-fetch variables for every POU so the variable column has datalist
-  // suggestions ready without per-row latency.
+  // Single HTTP call fetches every variable across the project's own POUs.
   useEffect(() => {
     if (!project) return
     let cancelled = false
-    Promise.all(
-      project.pous.map((p) =>
-        fetchPouVariables(p.path)
-          .then((vs) => [p.path, vs] as const)
-          .catch(() => [p.path, [] as VariableInfo[]] as const),
-      ),
-    ).then((entries) => {
-      if (!cancelled) setVars(Object.fromEntries(entries))
-    })
+    fetchProjectVariables(project.name)
+      .then((res) => {
+        if (cancelled) return
+        const grouped: Record<string, VariableInfo[]> = {}
+        for (const v of res.variables) {
+          if (v.file_path.startsWith("lib/")) continue
+          const arr = grouped[v.file_path] ?? (grouped[v.file_path] = [])
+          arr.push({ name: v.name, type_name: v.type_name, direction: v.direction })
+        }
+        setVars(grouped)
+      })
+      .catch(() => {})
     return () => {
       cancelled = true
     }
   }, [project])
 
-  // Live-poll the demo slave while the program runs.
+  const applications = useMemo(
+    () => project?.pous.filter((p) => !p.path.startsWith("lib/")).map((p) => p.path) ?? [],
+    [project],
+  )
+
+  const handleSave = useCallback(async () => {
+    if (saving || !dirty) return
+    setSaving(true)
+    try {
+      await saveIomap(draft)
+    } catch {
+      /* provider displays the error */
+    } finally {
+      setSaving(false)
+    }
+  }, [saving, dirty, saveIomap, draft])
+
   useEffect(() => {
-    if (!isRunning) {
-      setSlave(null)
-      return
+    const onKey = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "s") return
+      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return
+      if ((event.target as Element | null)?.closest?.('[aria-label="Monitor"]')) return
+      event.preventDefault()
+      if (dirty) void handleSave()
     }
-    let cancelled = false
-    const tick = () => {
-      fetchDemoSlaveSnapshot()
-        .then((s) => {
-          if (!cancelled) setSlave(s)
-        })
-        .catch(() => {})
-    }
-    tick()
-    const handle = window.setInterval(tick, SLAVE_POLL_MS)
-    return () => {
-      cancelled = true
-      window.clearInterval(handle)
-    }
-  }, [isRunning])
+    window.addEventListener("keydown", onKey, true)
+    return () => window.removeEventListener("keydown", onKey, true)
+  }, [dirty, handleSave])
 
   const set = (idx: number, patch: Partial<Mapping>) => {
     const next = draft.mappings.map((m, i) =>
@@ -84,7 +96,7 @@ export function IoMapPane() {
       mappings: [
         ...draft.mappings,
         {
-          application: project?.pous[0]?.path ?? "",
+          application: applications[0] ?? "",
           variable: "",
           direction: "output",
           device: project?.devices[0]?.name ?? "",
@@ -95,6 +107,8 @@ export function IoMapPane() {
   }
 
   const remove = (idx: number) => {
+    if (expandedRow === idx) setExpandedRow(null)
+    else if (expandedRow != null && expandedRow > idx) setExpandedRow(expandedRow - 1)
     setDraft({ ...draft, mappings: draft.mappings.filter((_, i) => i !== idx) })
   }
 
@@ -110,11 +124,7 @@ export function IoMapPane() {
             <Button size="sm" variant="outline" onClick={add}>
               <Plus className="size-4" /> Add mapping
             </Button>
-            <Button size="sm" disabled={!dirty || saving} aria-busy={saving} onClick={async () => {
-              if (saving) return
-              setSaving(true)
-              try { await saveIomap(draft) } catch { /* provider displays the error */ } finally { setSaving(false) }
-            }}>
+            <Button size="sm" disabled={!dirty || saving} aria-busy={saving} onClick={() => void handleSave()}>
               <Save className="size-4" /> {saving ? "Saving…" : "Save changes"}
             </Button>
           </>
@@ -122,10 +132,18 @@ export function IoMapPane() {
       />
       <div className="min-h-0 flex-1 overflow-auto px-4 pb-6 md:px-6">
         {draft.mappings.length === 0 ? (
-          <EmptyState title="No variable bindings" description="Add a mapping, then choose a program variable and the device channel it reads or writes." actions={<Button size="sm" onClick={add}><Plus className="size-4" /> Add mapping</Button>} />
+          <EmptyState
+            title="No variable bindings"
+            description="Add a mapping, then choose a program variable and the device channel it reads or writes."
+            actions={
+              <Button size="sm" onClick={add}>
+                <Plus className="size-4" /> Add mapping
+              </Button>
+            }
+          />
         ) : (
           <div className="min-w-0 overflow-x-auto">
-            <Table className="ia2-table w-full min-w-[640px]">
+            <Table className="ia2-table w-full min-w-[740px]">
               <thead className="text-xs text-muted-foreground">
                 <tr className="border-b border-border">
                   <th className="px-2 py-1.5 text-left">Application</th>
@@ -134,24 +152,30 @@ export function IoMapPane() {
                   <th className="px-2 py-1.5 text-left">Device</th>
                   <th className="px-2 py-1.5 text-left">Channel</th>
                   <th className="px-2 py-1.5 text-left">Current</th>
+                  <th className="px-2 py-1.5 text-left">Meta</th>
                   <th className="px-2 py-1.5"></th>
                 </tr>
               </thead>
               <tbody>
-                {draft.mappings.map((m, i) => (
-                  <MappingRow
-                    key={i}
-                    mapping={m}
-                    appVars={vars[m.application] ?? []}
-                    channelNames={channelsOf(project, m.device)}
-                    liveValue={currentValue(m, project, slave)}
-                    applications={project?.pous.map((p) => p.path) ?? []}
-                    devices={project?.devices.map((d) => d.name) ?? []}
-                    isRunning={isRunning}
-                    onChange={(patch) => set(i, patch)}
-                    onRemove={() => remove(i)}
-                  />
-                ))}
+                {draft.mappings.map((m, i) => {
+                  const expanded = expandedRow === i
+                  return (
+                    <MappingRow
+                      key={i}
+                      mapping={m}
+                      appVars={vars[m.application] ?? []}
+                      channelNames={channelsOf(project, m.device)}
+                      live={liveMappingValue(m, lastSnapshot)}
+                      applications={applications}
+                      devices={project?.devices.map((d) => d.name) ?? []}
+                      isRunning={isRunning}
+                      expanded={expanded}
+                      onToggleExpand={() => setExpandedRow(expanded ? null : i)}
+                      onChange={(patch) => set(i, patch)}
+                      onRemove={() => remove(i)}
+                    />
+                  )
+                })}
               </tbody>
             </Table>
           </div>
@@ -165,24 +189,27 @@ function MappingRow({
   mapping,
   appVars,
   channelNames,
-  liveValue,
+  live,
   applications,
   devices,
   isRunning,
+  expanded,
+  onToggleExpand,
   onChange,
   onRemove,
 }: {
   mapping: Mapping
   appVars: VariableInfo[]
   channelNames: string[]
-  liveValue: string | null
+  live: { value: string; stale: boolean } | null
   applications: string[]
   devices: string[]
   isRunning: boolean
+  expanded: boolean
+  onToggleExpand: () => void
   onChange: (patch: Partial<Mapping>) => void
   onRemove: () => void
 }) {
-  // Memoize the datalist IDs so they're stable across renders.
   const varListId = useMemo(
     () => `vars-${mapping.application || "_"}`,
     [mapping.application],
@@ -191,105 +218,193 @@ function MappingRow({
     () => `chs-${mapping.device || "_"}`,
     [mapping.device],
   )
+  const hasMeta =
+    Boolean(mapping.unit) ||
+    mapping.min != null ||
+    mapping.max != null ||
+    Boolean(mapping.description)
 
   return (
-    <tr className="border-b border-border last:border-0">
-      <td className="px-2 py-1.5">
-        <Select
-          value={mapping.application}
-          onValueChange={(v) => onChange({ application: v })}
-        >
-          <SelectTrigger className="h-8 w-44">
-            <SelectValue placeholder="(none)" />
-          </SelectTrigger>
-          <SelectContent>
-            {applications.map((a) => (
-              <SelectItem key={a} value={a}>
-                {a}
-              </SelectItem>
+    <Fragment>
+      <tr className="border-b border-border last:border-0">
+        <td className="px-2 py-1.5">
+          <Select
+            value={mapping.application}
+            onValueChange={(v) => onChange({ application: v })}
+          >
+            <SelectTrigger className="h-8 w-40">
+              <SelectValue placeholder="(none)" />
+            </SelectTrigger>
+            <SelectContent>
+              {applications.map((a) => (
+                <SelectItem key={a} value={a}>
+                  {a}
+                </SelectItem>
+              ))}
+              {mapping.application && !applications.includes(mapping.application) && (
+                <SelectItem value={mapping.application}>{mapping.application}</SelectItem>
+              )}
+            </SelectContent>
+          </Select>
+        </td>
+        <td className="px-2 py-1.5">
+          <Input
+            list={varListId}
+            value={mapping.variable}
+            onChange={(e) => onChange({ variable: e.target.value })}
+            className="h-8 w-40 font-mono"
+            placeholder="counter"
+          />
+          <datalist id={varListId}>
+            {appVars.map((v) => (
+              <option key={v.name} value={v.name}>
+                {v.type_name} · {v.direction}
+              </option>
             ))}
-          </SelectContent>
-        </Select>
-      </td>
-      <td className="px-2 py-1.5">
-        <Input
-          list={varListId}
-          value={mapping.variable}
-          onChange={(e) => onChange({ variable: e.target.value })}
-          className="h-8 w-40"
-          placeholder="counter"
-        />
-        <datalist id={varListId}>
-          {appVars.map((v) => (
-            <option key={v.name} value={v.name}>
-              {v.type_name} · {v.direction}
-            </option>
-          ))}
-        </datalist>
-      </td>
-      <td className="px-2 py-1.5">
-        <Select
-          value={mapping.direction}
-          onValueChange={(v) => onChange({ direction: v as Direction })}
-        >
-          <SelectTrigger className="h-8 w-32">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="input">input (bus → var)</SelectItem>
-            <SelectItem value="output">output (var → bus)</SelectItem>
-          </SelectContent>
-        </Select>
-      </td>
-      <td className="px-2 py-1.5">
-        <Select
-          value={mapping.device}
-          onValueChange={(v) => onChange({ device: v })}
-        >
-          <SelectTrigger className="h-8 w-40">
-            <SelectValue placeholder="(none)" />
-          </SelectTrigger>
-          <SelectContent>
-            {devices.map((d) => (
-              <SelectItem key={d} value={d}>
-                {d}
-              </SelectItem>
+          </datalist>
+        </td>
+        <td className="px-2 py-1.5">
+          <Select
+            value={mapping.direction}
+            onValueChange={(v) => onChange({ direction: v as Direction })}
+          >
+            <SelectTrigger className="h-8 w-36">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="input">input (bus → var)</SelectItem>
+              <SelectItem value="output">output (var → bus)</SelectItem>
+            </SelectContent>
+          </Select>
+        </td>
+        <td className="px-2 py-1.5">
+          <Select
+            value={mapping.device}
+            onValueChange={(v) => onChange({ device: v })}
+          >
+            <SelectTrigger className="h-8 w-36">
+              <SelectValue placeholder="(none)" />
+            </SelectTrigger>
+            <SelectContent>
+              {devices.map((d) => (
+                <SelectItem key={d} value={d}>
+                  {d}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </td>
+        <td className="px-2 py-1.5">
+          <Input
+            list={chListId}
+            value={mapping.channel}
+            onChange={(e) => onChange({ channel: e.target.value })}
+            className="h-8 w-40 font-mono"
+            placeholder="ch_0"
+          />
+          <datalist id={chListId}>
+            {channelNames.map((c) => (
+              <option key={c} value={c} />
             ))}
-          </SelectContent>
-        </Select>
-      </td>
-      <td className="px-2 py-1.5">
-        <Input
-          list={chListId}
-          value={mapping.channel}
-          onChange={(e) => onChange({ channel: e.target.value })}
-          className="h-8 w-40"
-          placeholder="coil_0"
-        />
-        <datalist id={chListId}>
-          {channelNames.map((c) => (
-            <option key={c} value={c} />
-          ))}
-        </datalist>
-      </td>
-      <td className="px-2 py-1.5 font-mono tabular-nums text-[13px]">
-        {isRunning ? (
-          liveValue ?? <span className="text-muted-foreground">—</span>
-        ) : (
-          <span className="text-muted-foreground/60">·</span>
-        )}
-      </td>
-      <td className="px-2 py-1.5 text-right">
-        <button
-          type="button"
-          onClick={onRemove}
-          className="inline-flex size-7 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent/40 hover:text-destructive"
-          title="Remove"
-        >
-          <Trash2 className="size-3.5" />
-        </button>
-      </td>
-    </tr>
+          </datalist>
+        </td>
+        <td className="px-2 py-1.5 font-mono tabular-nums text-[13px]">
+          {isRunning ? (
+            live ? (
+              <span className={cn(live.stale && "text-warn")}>
+                {live.value}
+                {mapping.unit ? ` ${mapping.unit}` : ""}
+                {live.stale && <span className="ml-1 font-sans text-[11px]">Stale</span>}
+              </span>
+            ) : (
+              <span className="text-muted-foreground">—</span>
+            )
+          ) : (
+            <span className="text-muted-foreground/60">·</span>
+          )}
+        </td>
+        <td className="px-2 py-1.5">
+          <button
+            type="button"
+            onClick={onToggleExpand}
+            className={cn(
+              "inline-flex h-8 items-center gap-1 rounded border px-2 font-mono text-xs transition-colors",
+              hasMeta || expanded
+                ? "border-foreground/30 bg-accent text-foreground"
+                : "border-border text-muted-foreground hover:bg-accent/50 hover:text-foreground",
+            )}
+            title="Edit engineering unit, range (min/max), and HMI label"
+          >
+            <Settings className="size-3" />
+            {mapping.unit || (hasMeta ? "Meta" : "Edit")}
+          </button>
+        </td>
+        <td className="px-2 py-1.5 text-right">
+          <button
+            type="button"
+            onClick={onRemove}
+            className="inline-flex size-7 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent/40 hover:text-destructive"
+            title="Remove"
+          >
+            <Trash2 className="size-3.5" />
+          </button>
+        </td>
+      </tr>
+      {expanded && (
+        <tr className="border-b border-border bg-secondary/25">
+          <td colSpan={8} className="px-4 py-3">
+            <div className="flex flex-wrap items-end gap-3 text-xs">
+              <div className="space-y-1">
+                <span className="block text-muted-foreground">Description (HMI label)</span>
+                <Input
+                  value={mapping.description ?? ""}
+                  onChange={(e) =>
+                    onChange({ description: e.target.value || undefined })
+                  }
+                  placeholder="e.g. Tank level"
+                  className="h-7 w-56 text-xs"
+                />
+              </div>
+              <div className="space-y-1">
+                <span className="block text-muted-foreground">Unit</span>
+                <Input
+                  value={mapping.unit ?? ""}
+                  onChange={(e) => onChange({ unit: e.target.value || undefined })}
+                  placeholder="%, °C, bar, RPM"
+                  className="h-7 w-24 font-mono text-xs"
+                />
+              </div>
+              <div className="space-y-1">
+                <span className="block text-muted-foreground">Min</span>
+                <NumberCell
+                  value={mapping.min ?? 0}
+                  onChange={(n) => onChange({ min: n })}
+                  className="h-7 w-24 font-mono text-xs"
+                />
+              </div>
+              <div className="space-y-1">
+                <span className="block text-muted-foreground">Max</span>
+                <NumberCell
+                  value={mapping.max ?? 100}
+                  onChange={(n) => onChange({ max: n })}
+                  className="h-7 w-24 font-mono text-xs"
+                />
+              </div>
+              {(mapping.min != null || mapping.max != null) && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="h-7 text-xs"
+                  onClick={() => onChange({ min: undefined, max: undefined })}
+                >
+                  Clear range
+                </Button>
+              )}
+            </div>
+          </td>
+        </tr>
+      )}
+    </Fragment>
   )
 }
 
@@ -299,43 +414,27 @@ function channelsOf(
 ): string[] {
   const device = project?.devices.find((d) => d.name === deviceName)
   if (!device) return []
-  // Every protocol variant carries a `channels` list with `name`s —
-  // no per-protocol casing (an earlier version listed protocols and
-  // silently returned [] for OPC UA devices).
-  return device.channels.map((c) => c.name)
+  const names = device.channels.map((c) => c.name)
+  // Modbus exposes built-in virtual link-health channels for closed-loop safety logic.
+  if (device.protocol === "modbus") {
+    names.push("_healthy", "_poll_age_ms")
+  }
+  return names
 }
 
-/** Resolve a mapping's current bus value from the demo slave snapshot. */
-function currentValue(
+/** Resolve a mapping's live value directly from the runtime VarSnapshot so
+ *  ALL protocols (Modbus TCP/RTU, EtherCAT, OPC UA, CANopen) show live values. */
+function liveMappingValue(
   mapping: Mapping,
-  project: ReturnType<typeof useRuntime>["project"],
-  slave: DemoSlaveSnapshot | null,
-): string | null {
-  if (!slave || !project) return null
-  const device = project.devices.find((d) => d.name === mapping.device)
-  // EtherCAT sim-mode buffer lives inside the runtime thread and isn't
-  // peekable like the demo Modbus slave, so leave the "Current" column
-  // empty for ethercat channels rather than showing stale/zero values.
-  if (!device || device.protocol !== "modbus") return null
-  const channel = device.channels.find((c) => c.name === mapping.channel)
-  if (!channel) return null
-  const addr = channel.address
-  switch (channel.kind) {
-    case "coil":
-      return slave.coils[addr] !== undefined
-        ? slave.coils[addr]
-          ? "TRUE"
-          : "FALSE"
-        : null
-    case "discrete_input":
-      return slave.discrete_inputs[addr] !== undefined
-        ? slave.discrete_inputs[addr]
-          ? "TRUE"
-          : "FALSE"
-        : null
-    case "holding_register":
-      return slave.holding_registers[addr]?.toString() ?? null
-    case "input_register":
-      return slave.input_registers[addr]?.toString() ?? null
-  }
+  snapshot: VarSnapshot | null,
+): { value: string; stale: boolean } | null {
+  if (!snapshot || !mapping.variable) return null
+  const qualified = mapping.application
+    ? `${mapping.application}.${mapping.variable}`
+    : mapping.variable
+  const found =
+    snapshotVariable(snapshot, qualified) ??
+    snapshotVariable(snapshot, mapping.variable)
+  if (!found) return null
+  return { value: found.value, stale: found.input?.stale === true }
 }

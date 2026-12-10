@@ -14,10 +14,35 @@ pub mod realtime;
 pub mod sdo;
 
 use async_trait::async_trait;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use ts_rs::TS;
 
 pub use health::{HealthTracker, HealthTransition};
+
+/// Live Modbus transport diagnostics surfaced on `DeviceHealth` so operators
+/// and agents can observe closed-loop polling RTT, overruns, coalesced writes,
+/// and protocol/transport errors without grepping logs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ModbusDiagnostics {
+    pub connected: bool,
+    pub span_count: u16,
+    pub poll_count: u64,
+    pub poll_overruns: u64,
+    pub last_poll_ms: u32,
+    pub avg_rtt_ms: f32,
+    pub max_rtt_ms: u32,
+    pub last_good_age_ms: u64,
+    pub write_count: u64,
+    pub coalesced_writes: u64,
+    pub transport_errors: u64,
+    pub protocol_errors: u64,
+    pub consecutive_failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_error: Option<String>,
+}
 
 /// One field value crossing the adapter boundary.
 ///
@@ -44,10 +69,12 @@ pub enum ChannelValue {
     /// An **unsigned** integer up to 16 bits (U8/USINT, U16/UINT, BYTE,
     /// WORD). Never a signed value: see the type-level note above.
     U16(u16),
+    /// An **unsigned** 32-bit integer (U32/UDINT/DWORD totalizers and
+    /// counters). Preserves values ≥ 2^31 without sign-flipping when
+    /// converted to `f32`/`f64` for `REAL`/`LREAL` variables.
+    U32(u32),
     /// A **signed** integer up to 32 bits — the lane for every signed
-    /// field regardless of its width on the wire (I8, I16, I32), and the
-    /// carrier for unsigned 32-bit fields, whose bit pattern round-trips
-    /// even though the numeric view may be negative.
+    /// field regardless of its width on the wire (I8, I16, I32).
     I32(i32),
     /// IEEE-754 single — analog values (OPC UA Float tags, EtherCAT REAL
     /// PDOs, scaled 4-20 mA). Carried as a real float so fractional
@@ -67,6 +94,7 @@ impl ChannelValue {
         match self {
             Self::Bool(b) => b as i32,
             Self::U16(v) => v as i32,
+            Self::U32(v) => v as i32,
             Self::I32(v) => v,
             Self::Real(f) => f as i32,
             Self::F64(f) => f as i32,
@@ -78,6 +106,7 @@ impl ChannelValue {
         match self {
             Self::Bool(b) => b as i32 as f32,
             Self::U16(v) => v as f32,
+            Self::U32(v) => v as f32,
             Self::I32(v) => v as f32,
             Self::Real(f) => f,
             Self::F64(f) => f as f32,
@@ -90,6 +119,7 @@ impl ChannelValue {
         match self {
             Self::Bool(b) => b as i32 as f64,
             Self::U16(v) => v as f64,
+            Self::U32(v) => v as f64,
             Self::I32(v) => v as f64,
             Self::Real(f) => f as f64,
             Self::F64(f) => f,
@@ -150,6 +180,10 @@ pub trait IoDevice: Send {
         None
     }
     fn cycle_status(&self) -> Option<cycle::CycleStatus> {
+        None
+    }
+    /// Live Modbus polling / write / error diagnostics (Modbus adapters only).
+    fn modbus_diagnostics(&self) -> Option<ModbusDiagnostics> {
         None
     }
     async fn begin_cycle(&mut self) -> Result<(), IoError> {

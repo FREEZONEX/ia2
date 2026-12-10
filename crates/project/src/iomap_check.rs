@@ -229,6 +229,24 @@ fn check_channel(index: usize, mapping: &Mapping, device: &Device, issues: &mut 
 
     match &device.config {
         ProtocolConfig::Modbus(cfg) => {
+            // Virtual diagnostic channels let PLC closed-loop logic (e.g.
+            // FB_PID.track) react to link health and freshness directly in ST.
+            if matches!(mapping.channel.as_str(), "_healthy" | "_poll_age_ms") {
+                if mapping.direction == Direction::Output {
+                    issues.push(error(
+                        index,
+                        format!(
+                            "mapping '{app}.{var}': virtual diagnostic channel '{ch}' on Modbus \
+                             device '{dev}' is read-only; use Direction::Input",
+                            app = mapping.application,
+                            var = mapping.variable,
+                            ch = mapping.channel,
+                            dev = mapping.device
+                        ),
+                    ));
+                }
+                return;
+            }
             let Some(ch) = cfg.channels.iter().find(|c| c.name == mapping.channel) else {
                 unknown_channel(issues);
                 return;
@@ -597,6 +615,10 @@ mod tests {
             data_type: ModbusDataType::U16,
             word_order: ModbusWordOrder::HiLo,
             access: Default::default(),
+            scale: None,
+            bit: None,
+            deadband: None,
+            failsafe: None,
         };
         // A measurement the coupler maps into a HOLDING register — the
         // shape behind the access field (writable kind, read-only truth).
@@ -615,6 +637,10 @@ mod tests {
                 poll_interval_ms: 100,
                 timeout_ms: None,
                 reconnect_backoff_ms: None,
+                inter_frame_delay_ms: None,
+                max_span_gap: None,
+                unhealthy_after_failures: None,
+                output_refresh_ms: None,
                 channels: vec![
                     ch("coil_pump", ModbusChannelKind::Coil, 0),
                     ch("di_estop", ModbusChannelKind::DiscreteInput, 0),

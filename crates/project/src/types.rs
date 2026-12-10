@@ -355,6 +355,28 @@ pub struct ModbusConfig {
     /// `None` = adapter default (1000 ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconnect_backoff_ms: Option<u32>,
+    /// Turnaround settle delay in milliseconds inserted between consecutive
+    /// Modbus requests (primarily for slower half-duplex RS-485 RTU slaves).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub inter_frame_delay_ms: Option<u32>,
+    /// Maximum address gap bridged into a single bulk-read span. `None` uses
+    /// the adapter default (8); `Some(0)` disables gap bridging for strict
+    /// slaves that reject reads across unmapped registers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub max_span_gap: Option<u16>,
+    /// Consecutive failed polls before the device flips unhealthy. `None` = 3;
+    /// set `1` for fastest closed-loop fault detection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub unhealthy_after_failures: Option<u32>,
+    /// Periodic output refresh interval in milliseconds. When set, active
+    /// writable outputs are re-pushed on this cadence even if unchanged so a
+    /// silently power-cycled slave recovers commanded outputs automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub output_refresh_ms: Option<u32>,
     #[serde(default)]
     pub channels: Vec<ModbusChannel>,
 }
@@ -381,6 +403,14 @@ impl<'de> Deserialize<'de> for ModbusConfig {
                 #[serde(default)]
                 reconnect_backoff_ms: Option<u32>,
                 #[serde(default)]
+                inter_frame_delay_ms: Option<u32>,
+                #[serde(default)]
+                max_span_gap: Option<u16>,
+                #[serde(default)]
+                unhealthy_after_failures: Option<u32>,
+                #[serde(default)]
+                output_refresh_ms: Option<u32>,
+                #[serde(default)]
                 channels: Vec<ModbusChannel>,
             },
             // Legacy: TCP fields at the top level, no `transport`.
@@ -396,6 +426,14 @@ impl<'de> Deserialize<'de> for ModbusConfig {
                 #[serde(default)]
                 reconnect_backoff_ms: Option<u32>,
                 #[serde(default)]
+                inter_frame_delay_ms: Option<u32>,
+                #[serde(default)]
+                max_span_gap: Option<u16>,
+                #[serde(default)]
+                unhealthy_after_failures: Option<u32>,
+                #[serde(default)]
+                output_refresh_ms: Option<u32>,
+                #[serde(default)]
                 channels: Vec<ModbusChannel>,
             },
         }
@@ -407,6 +445,10 @@ impl<'de> Deserialize<'de> for ModbusConfig {
                 poll_interval_ms,
                 timeout_ms,
                 reconnect_backoff_ms,
+                inter_frame_delay_ms,
+                max_span_gap,
+                unhealthy_after_failures,
+                output_refresh_ms,
                 channels,
             } => Self {
                 transport,
@@ -414,6 +456,10 @@ impl<'de> Deserialize<'de> for ModbusConfig {
                 poll_interval_ms,
                 timeout_ms,
                 reconnect_backoff_ms,
+                inter_frame_delay_ms,
+                max_span_gap,
+                unhealthy_after_failures,
+                output_refresh_ms,
                 channels,
             },
             Compat::Old {
@@ -423,6 +469,10 @@ impl<'de> Deserialize<'de> for ModbusConfig {
                 poll_interval_ms,
                 timeout_ms,
                 reconnect_backoff_ms,
+                inter_frame_delay_ms,
+                max_span_gap,
+                unhealthy_after_failures,
+                output_refresh_ms,
                 channels,
             } => Self {
                 transport: ModbusTransport::Tcp(ModbusTcpParams { host, port }),
@@ -430,6 +480,10 @@ impl<'de> Deserialize<'de> for ModbusConfig {
                 poll_interval_ms,
                 timeout_ms,
                 reconnect_backoff_ms,
+                inter_frame_delay_ms,
+                max_span_gap,
+                unhealthy_after_failures,
+                output_refresh_ms,
                 channels,
             },
         })
@@ -506,8 +560,10 @@ pub struct ModbusRs485 {
     #[serde(default = "default_true")]
     pub rts_on_send: bool,
     /// Keep the receiver enabled during transmit (`SER_RS485_RX_DURING_TX`).
-    /// 2-wire adapters echo the master's own bytes; enable so the stack can
-    /// see/skip the echo rather than the kernel muting RX.
+    /// Leave `false` (default) for standard 2-wire RS-485: `tokio-modbus` RTU
+    /// does not strip echoed TX bytes, so enabling this on an echoing dongle
+    /// causes frame parse errors. Set `true` only on 4-wire or non-echoing
+    /// transceivers that require RX left active.
     #[serde(default)]
     pub rx_during_tx: bool,
     /// RTS settle delay *before* the frame, in milliseconds (driver enable).
@@ -571,6 +627,58 @@ pub struct ModbusChannel {
     /// from the shutdown/trip failsafe sweep.
     #[serde(default)]
     pub access: ModbusAccess,
+    /// Optional linear engineering scaling (`raw_min..raw_max` ↔
+    /// `eng_min..eng_max`) applied transparently at the adapter boundary so
+    /// PLC closed-loop logic works directly in engineering units (V, %, bar,
+    /// °C) while raw counts stay on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub scale: Option<ModbusScaling>,
+    /// Optional bit index (`0..=15`) within a 16-bit Holding/Input register.
+    /// Reads extract `(word >> bit) & 1` as `BOOL`; writes perform a masked
+    /// read-modify-write against the register's shadow word so independent
+    /// `BOOL` outputs can share a packed DO/control word.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub bit: Option<u8>,
+    /// Minimum numeric delta required before re-writing an analog output on
+    /// the wire (suppresses sub-deadband PID chatter on serial links).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub deadband: Option<f64>,
+    /// Safe-value behaviour on stop/watchdog trip for `access = "write"`
+    /// channels. `None` = legacy `zero` (backward compatible).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub failsafe: Option<ModbusFailsafe>,
+}
+
+/// Linear raw ↔ engineering unit scaling for a Modbus analog channel.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ModbusScaling {
+    pub raw_min: f64,
+    pub raw_max: f64,
+    pub eng_min: f64,
+    pub eng_max: f64,
+    /// Clamp outputs to `[raw_min, raw_max]` (and inputs to `[eng_min, eng_max]`).
+    #[serde(default = "default_true")]
+    pub clamp: bool,
+}
+
+/// Per-channel safe-value policy for writable Modbus channels.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ModbusFailsafe {
+    /// Write 0 (the default when `failsafe` is omitted).
+    Zero,
+    /// Write a specific engineering (or raw, if unscaled) safe value — e.g.,
+    /// 4 mA = 6400 counts, a fail-open cooling valve at 100%, or a VFD stop
+    /// controlword.
+    Value { value: f64 },
+    /// Leave the last-written value untouched during failsafe sweep.
+    Hold,
 }
 
 /// Modbus write permission. The default is `write` — the OPPOSITE of
@@ -615,9 +723,15 @@ impl ModbusDataType {
 #[ts(export)]
 #[serde(rename_all = "snake_case")]
 pub enum ModbusWordOrder {
+    /// Big-endian word and byte order ("ABCD", Modbus default).
     #[default]
     HiLo,
+    /// Word-swapped ("CDAB", common on Asian instruments / PLCs).
     LoHi,
+    /// Byte-swapped within each 16-bit word ("BADC").
+    ByteSwapHiLo,
+    /// Full little-endian ("DCBA").
+    ByteSwapLoHi,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, TS)]

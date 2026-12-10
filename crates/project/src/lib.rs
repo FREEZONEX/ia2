@@ -73,11 +73,12 @@ pub use types::{
     EthercatBringup, EthercatChannel, EthercatConfig, EthercatDataType, EthercatDcSync,
     EthercatGear, EthercatPdoDirection, EthercatSdoInit, EthercatSlave, GearMaster, IoMap, Mapping,
     ModbusAccess, ModbusChannel, ModbusChannelKind, ModbusConfig, ModbusDataBits, ModbusDataType,
-    ModbusParity, ModbusRs485, ModbusRtuParams, ModbusStopBits, ModbusTcpParams, ModbusTransport,
-    ModbusWordOrder, MqttNorthbound, NorthboundConfig, OpcuaAccess, OpcuaAuth, OpcuaChannel,
-    OpcuaConfig, OpcuaDataType, Pou, PouDecl, PouFile, PouFileSource, PouLanguage, PouType,
-    ProgramInstance, ProjectListing, ProjectManifest, ProjectTree, ProjectTreeSkeleton, Protocol,
-    ProtocolConfig, Task, Tasks, WriteGovernance, WriteMode, WriteRule, ETHERCAT_SIM_NIC,
+    ModbusFailsafe, ModbusParity, ModbusRs485, ModbusRtuParams, ModbusScaling, ModbusStopBits,
+    ModbusTcpParams, ModbusTransport, ModbusWordOrder, MqttNorthbound, NorthboundConfig,
+    OpcuaAccess, OpcuaAuth, OpcuaChannel, OpcuaConfig, OpcuaDataType, Pou, PouDecl, PouFile,
+    PouFileSource, PouLanguage, PouType, ProgramInstance, ProjectListing, ProjectManifest,
+    ProjectTree, ProjectTreeSkeleton, Protocol, ProtocolConfig, Task, Tasks, WriteGovernance,
+    WriteMode, WriteRule, ETHERCAT_SIM_NIC,
 };
 pub use types::{SupervisionAction, SupervisionConfig};
 

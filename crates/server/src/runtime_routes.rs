@@ -163,6 +163,14 @@ pub struct RuntimeStatus {
     /// Both `None` when nothing is running.
     pub scan_overruns: Option<u64>,
     pub consecutive_scan_overruns: Option<u32>,
+    /// Execution time of the most recent scan tick in µs (`None` when stopped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_scan_us: Option<u64>,
+    /// Peak observed scan tick duration in µs since program start (`None` when stopped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub max_scan_us: Option<u64>,
     /// Scan count from the most recent snapshot; 0 before the first one.
     pub scan_count: u64,
     /// Timestamp_us of the most recent snapshot, or 0.
@@ -201,27 +209,66 @@ pub async fn runtime_status(
 ) -> Json<RuntimeStatus> {
     let running = state.program.lock().is_some();
     // Project-scoped fields: pulled from whichever project the
-    // header (or active fallback) names. None if no project matched.
-    let (project_name, programs, devices) = {
-        let guard = state.projects.lock();
-        let store = match project.as_deref() {
-            Some(name) => guard.get(name),
-            None => guard.active(),
-        };
-        match store {
-            Some(store) => {
-                let tasks = store.read_tasks().ok().flatten().unwrap_or_default();
-                let programs = tasks.programs.iter().map(|p| p.instance.clone()).collect();
-                let devices = store
-                    .list_devices()
-                    .map(|ds| ds.iter().map(|d| d.name.clone()).collect())
-                    .unwrap_or_default();
-                (Some(store.name().to_string()), programs, devices)
+    // header (or active fallback) names. Cached by (tasks.toml mtime,
+    // devices/ mtime) + invalidated on mutations so 1 Hz status polling
+    // avoids re-reading and parsing every TOML file on disk.
+    let (project_name, programs, devices) =
+        {
+            let guard = state.projects.lock();
+            let store = match project.as_deref() {
+                Some(name) => guard.get(name),
+                None => guard.active(),
+            };
+            match store {
+                Some(store) => {
+                    let name = store.name().to_string();
+                    let root = store.root();
+                    let tasks_mtime = std::fs::metadata(root.join("tasks.toml"))
+                        .and_then(|m| m.modified())
+                        .ok();
+                    let devices_mtime = std::fs::metadata(root.join("devices"))
+                        .and_then(|m| m.modified())
+                        .ok();
+                    let cached = state.status_meta_cache.lock().get(&name).and_then(
+                        |(tm, dm, progs, devs)| {
+                            (*tm == tasks_mtime && *dm == devices_mtime)
+                                .then(|| (progs.clone(), devs.clone()))
+                        },
+                    );
+                    let (programs, devices) = match cached {
+                        Some(hit) => hit,
+                        None => {
+                            let tasks = store.read_tasks().ok().flatten().unwrap_or_default();
+                            let programs: Vec<String> =
+                                tasks.programs.iter().map(|p| p.instance.clone()).collect();
+                            let devices: Vec<String> = store
+                                .list_devices()
+                                .map(|ds| ds.iter().map(|d| d.name.clone()).collect())
+                                .unwrap_or_default();
+                            state.status_meta_cache.lock().insert(
+                                name.clone(),
+                                (
+                                    tasks_mtime,
+                                    devices_mtime,
+                                    programs.clone(),
+                                    devices.clone(),
+                                ),
+                            );
+                            (programs, devices)
+                        }
+                    };
+                    (Some(name), programs, devices)
+                }
+                None => (None, vec![], vec![]),
             }
-            None => (None, vec![], vec![]),
+        };
+    let (scan_count, last_snapshot_us) = {
+        let snap = state.last_snapshot.lock();
+        match snap.as_ref() {
+            Some(s) => (s.scan_count, s.timestamp_us),
+            None => (0, 0),
         }
     };
-    let snap = state.last_snapshot.lock().clone();
     let last_error = state.last_error.lock().clone();
     let running_info = state.running_info.lock().clone();
     // Mode + forces come from the live ProgramHandle, when there is
@@ -237,6 +284,8 @@ pub async fn runtime_status(
         scan_period_ms,
         scan_overruns,
         consecutive_scan_overruns,
+        last_scan_us,
+        max_scan_us,
     ) = {
         let guard = state.program.lock();
         match guard.as_ref() {
@@ -250,8 +299,22 @@ pub async fn runtime_status(
                 Some(rp.handle.scan_period_ms()),
                 Some(rp.handle.scan_overruns()),
                 Some(rp.handle.consecutive_scan_overruns()),
+                Some(rp.handle.last_scan_us()),
+                Some(rp.handle.max_scan_us()),
             ),
-            None => (None, vec![], vec![], false, None, None, None, None, None),
+            None => (
+                None,
+                vec![],
+                vec![],
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
         }
     };
     let retain = project_name
@@ -271,8 +334,10 @@ pub async fn runtime_status(
         scan_period_ms,
         scan_overruns,
         consecutive_scan_overruns,
-        scan_count: snap.as_ref().map(|s| s.scan_count).unwrap_or(0),
-        last_snapshot_us: snap.as_ref().map(|s| s.timestamp_us).unwrap_or(0),
+        last_scan_us,
+        max_scan_us,
+        scan_count,
+        last_snapshot_us,
         last_error,
         running_info,
         mode,
@@ -546,6 +611,36 @@ pub async fn edge_runtime_route(
         .map(|Json(v)| v)
         .unwrap_or_else(|| serde_json::json!({}));
     let result = crate::edges::proxy_edge_runtime_op(&edge, &op, &payload, origin.as_deref()).await;
+    edge_proxy_response(result)
+}
+
+/// Proxy an alarm acknowledgement (`POST /alarms/{id}/ack`) to a deployed
+/// edge runtime over ssh. The alarm id is percent-encoded before it enters
+/// the remote curl URL so ids containing `:` (like `device:plc1`) stay both
+/// intact and shell-safe.
+pub async fn edge_alarm_ack_route(
+    State(state): State<AppState>,
+    project: ProjectName,
+    headers: axum::http::HeaderMap,
+    AxumPath((name, id)): AxumPath<(String, String)>,
+) -> Result<axum::response::Response, ApiError> {
+    if id.is_empty() {
+        return Err(ApiError::BadRequest("alarm id must not be empty".into()));
+    }
+    let origin = origin_of(&headers);
+    state.maybe_attribute_external(origin.as_deref(), format!("ack alarm {id} on edge {name}"));
+    let edge = crate::routes::with_project(&state, &project, |store| {
+        store.read_edge(&name).map_err(Into::into)
+    })?;
+    let encoded_id =
+        percent_encoding::utf8_percent_encode(&id, percent_encoding::NON_ALPHANUMERIC).to_string();
+    let result = crate::edges::proxy_edge_runtime_op(
+        &edge,
+        &format!("alarms/{encoded_id}/ack"),
+        &serde_json::json!({}),
+        origin.as_deref(),
+    )
+    .await;
     edge_proxy_response(result)
 }
 

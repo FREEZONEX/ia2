@@ -266,6 +266,11 @@ async fn main() -> anyhow::Result<()> {
             "/api/devices/{name}/opcua-browse",
             post(routes::opcua_browse_device),
         )
+        // Live-probe a Modbus TCP/RTU device (connection test, RTT, raw hex + word-order decode).
+        .route(
+            "/api/devices/{name}/modbus-probe",
+            post(routes::modbus_probe_device),
+        )
         // Edges (deploy targets)
         .route("/api/edges", post(routes::create_edge))
         .route("/api/edges/folders", post(routes::create_edge_folder))
@@ -299,6 +304,10 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/api/edges/{name}/runtime/{op}",
             post(runtime_routes::edge_runtime_route),
+        )
+        .route(
+            "/api/edges/{name}/runtime/alarms/{id}/ack",
+            post(runtime_routes::edge_alarm_ack_route),
         )
         .route("/api/edges/{name}/deploy", post(routes::deploy_edge_route))
         .route("/api/edges/{name}/attach", post(routes::attach_edge_route))

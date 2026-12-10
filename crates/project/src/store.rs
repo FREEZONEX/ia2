@@ -1687,12 +1687,16 @@ fn default_config_for(protocol: Protocol) -> ProtocolConfig {
         Protocol::Modbus => ProtocolConfig::Modbus(ModbusConfig {
             transport: crate::types::ModbusTransport::Tcp(crate::types::ModbusTcpParams {
                 host: "127.0.0.1".into(),
-                port: 502,
+                port: 5502,
             }),
             slave_id: 1,
             poll_interval_ms: 100,
             timeout_ms: None,
             reconnect_backoff_ms: None,
+            inter_frame_delay_ms: None,
+            max_span_gap: None,
+            unhealthy_after_failures: None,
+            output_refresh_ms: None,
             channels: vec![],
         }),
         Protocol::Ethercat => ProtocolConfig::Ethercat(crate::types::EthercatConfig {

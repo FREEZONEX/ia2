@@ -111,7 +111,7 @@ export function NewDeviceDialog(props: Props) {
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="modbus">Modbus TCP</SelectItem>
+                <SelectItem value="modbus">Modbus (TCP / RTU)</SelectItem>
                 <SelectItem value="ethercat">EtherCAT</SelectItem>
                 <SelectItem value="opcua">OPC UA (client)</SelectItem>
                 <SelectItem value="canopen">CANopen</SelectItem>

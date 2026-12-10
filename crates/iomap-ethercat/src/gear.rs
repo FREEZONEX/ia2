@@ -82,6 +82,7 @@ impl GearShared {
                 }
             }
             ChannelValue::U16(v) => v as f64,
+            ChannelValue::U32(v) => v as f64,
             ChannelValue::I32(v) => v as f64,
             ChannelValue::Real(v) => v as f64,
             ChannelValue::F64(v) => v,

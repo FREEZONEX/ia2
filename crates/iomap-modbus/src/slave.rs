@@ -12,7 +12,7 @@ use tokio_modbus::prelude::*;
 use tokio_modbus::server::tcp::{accept_tcp_connection, Server};
 use tokio_modbus::server::Service;
 
-const ADDR_SPACE: usize = 256;
+const ADDR_SPACE: usize = 1024;
 
 #[derive(Clone, Default)]
 pub struct DemoSlave {

@@ -107,6 +107,10 @@ async fn link_loss_flips_unhealthy_and_reconnect_recovers() {
         // fits in test time. Exercises the configurable fields too.
         timeout_ms: Some(250),
         reconnect_backoff_ms: Some(100),
+        inter_frame_delay_ms: None,
+        max_span_gap: None,
+        unhealthy_after_failures: None,
+        output_refresh_ms: None,
         channels: vec![
             ModbusChannel {
                 name: "temp".into(),
@@ -115,6 +119,10 @@ async fn link_loss_flips_unhealthy_and_reconnect_recovers() {
                 data_type: ModbusDataType::U16,
                 word_order: ModbusWordOrder::HiLo,
                 access: Default::default(),
+                scale: None,
+                bit: None,
+                deadband: None,
+                failsafe: None,
             },
             ModbusChannel {
                 name: "sp".into(),
@@ -123,6 +131,10 @@ async fn link_loss_flips_unhealthy_and_reconnect_recovers() {
                 data_type: ModbusDataType::U16,
                 word_order: ModbusWordOrder::HiLo,
                 access: Default::default(),
+                scale: None,
+                bit: None,
+                deadband: None,
+                failsafe: None,
             },
         ],
     };

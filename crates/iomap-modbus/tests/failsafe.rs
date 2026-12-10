@@ -54,6 +54,10 @@ fn config_with_mixed_channels(port: u16) -> ModbusConfig {
         poll_interval_ms: 100,
         timeout_ms: None,
         reconnect_backoff_ms: None,
+        inter_frame_delay_ms: None,
+        max_span_gap: None,
+        unhealthy_after_failures: None,
+        output_refresh_ms: None,
         channels: vec![
             ModbusChannel {
                 name: "pump".into(),
@@ -62,6 +66,10 @@ fn config_with_mixed_channels(port: u16) -> ModbusConfig {
                 data_type: Default::default(),
                 word_order: Default::default(),
                 access: Default::default(),
+                scale: None,
+                bit: None,
+                deadband: None,
+                failsafe: None,
             },
             ModbusChannel {
                 name: "valve".into(),
@@ -70,6 +78,10 @@ fn config_with_mixed_channels(port: u16) -> ModbusConfig {
                 data_type: Default::default(),
                 word_order: Default::default(),
                 access: Default::default(),
+                scale: None,
+                bit: None,
+                deadband: None,
+                failsafe: None,
             },
             ModbusChannel {
                 name: "speed_setpoint".into(),
@@ -78,6 +90,10 @@ fn config_with_mixed_channels(port: u16) -> ModbusConfig {
                 data_type: Default::default(),
                 word_order: Default::default(),
                 access: Default::default(),
+                scale: None,
+                bit: None,
+                deadband: None,
+                failsafe: None,
             },
             ModbusChannel {
                 name: "estop_in".into(),
@@ -86,6 +102,10 @@ fn config_with_mixed_channels(port: u16) -> ModbusConfig {
                 data_type: Default::default(),
                 word_order: Default::default(),
                 access: Default::default(),
+                scale: None,
+                bit: None,
+                deadband: None,
+                failsafe: None,
             },
             ModbusChannel {
                 name: "temp_in".into(),
@@ -94,6 +114,10 @@ fn config_with_mixed_channels(port: u16) -> ModbusConfig {
                 data_type: Default::default(),
                 word_order: Default::default(),
                 access: Default::default(),
+                scale: None,
+                bit: None,
+                deadband: None,
+                failsafe: None,
             },
             // The NX6 shape: a MEASUREMENT the coupler maps into a
             // holding register. Writable kind, read-only truth — the
@@ -105,6 +129,10 @@ fn config_with_mixed_channels(port: u16) -> ModbusConfig {
                 data_type: Default::default(),
                 word_order: Default::default(),
                 access: ModbusAccess::Read,
+                scale: None,
+                bit: None,
+                deadband: None,
+                failsafe: None,
             },
         ],
     }
@@ -277,6 +305,10 @@ async fn faulting_slave(
             data_type: Default::default(),
             word_order: Default::default(),
             access: ModbusAccess::Write,
+            scale: None,
+            bit: None,
+            deadband: None,
+            failsafe: None,
         })
         .collect();
     let device = ModbusDevice::connect("fault-injection".into(), &cfg)

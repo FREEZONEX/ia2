@@ -507,6 +507,13 @@ pub async fn close_project(
     // project is open. After resolving, stop the runtime if it
     // belongs to that project.
     let target = resolve_project_name(&state, &project)?;
+    // Capture ownership BEFORE stop_program_of() removes `state.program` so
+    // we actually clear the closed project's runtime caches and retain handle.
+    let was_running_for_target = state
+        .program
+        .lock()
+        .as_ref()
+        .is_some_and(|rp| rp.project_name == target);
     stop_program_of(&state, &target);
     // Tear down any ssh tunnels attached to this project's edges.
     state.attachments.detach_all_for_project(&target);
@@ -515,17 +522,13 @@ pub async fn close_project(
         return Err(ApiError::NoProject);
     }
     state.operation_controls.lock().remove(&target);
+    state.retain_controls.lock().remove(&target);
+    state.status_meta_cache.lock().remove(&target);
     save_open_projects(&state);
     // Wipe runtime caches if the program we stopped belonged to this
-    // project — otherwise leave them so the other window can still
-    // see its own values.
-    let running_for_target = state
-        .program
-        .lock()
-        .as_ref()
-        .map(|rp| rp.project_name.clone())
-        == Some(target.clone());
-    if running_for_target {
+    // project (or if nothing else is running now) — otherwise leave them
+    // so another open project window can keep seeing its own live values.
+    if was_running_for_target || state.program.lock().is_none() {
         *state.last_snapshot.lock() = None;
         *state.last_error.lock() = None;
         *state.running_info.lock() = None;
@@ -1178,6 +1181,132 @@ pub async fn opcua_browse_device(
             })
             .collect(),
     ))
+}
+
+#[derive(Debug, Default, Deserialize, TS)]
+#[ts(export)]
+pub struct ModbusProbeApiRequest {
+    /// Optional ad-hoc register/coil probe. When omitted, probes all channels
+    /// declared on the device (or a benign 1-register read at 0 if empty).
+    #[serde(default)]
+    #[ts(optional)]
+    pub kind: Option<project::ModbusChannelKind>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub address: Option<u16>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub count: Option<u16>,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct ModbusProbeApiDecodings {
+    pub u16: u16,
+    pub i16: i16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub u32_hi_lo: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub u32_lo_hi: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub f32_hi_lo: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub f32_lo_hi: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub f32_byte_swap_hi_lo: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub f32_byte_swap_lo_hi: Option<f32>,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct ModbusProbeApiChannel {
+    pub name: String,
+    pub kind: project::ModbusChannelKind,
+    pub address: u16,
+    pub raw_hex: String,
+    pub decoded: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub decodings: Option<ModbusProbeApiDecodings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct ModbusProbeApiResponse {
+    pub ok: bool,
+    pub rtt_ms: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error: Option<String>,
+    pub channels: Vec<ModbusProbeApiChannel>,
+}
+
+/// Live-probe a Modbus TCP or RTU device: connects with the device's own
+/// transport/slave_id/timeout config, measures RTT, and reads either an
+/// ad-hoc register range or all configured channels (returning raw hex plus
+/// decoded values across all 4 word/byte orders).
+pub async fn modbus_probe_device(
+    State(state): State<AppState>,
+    project: ProjectName,
+    AxumPath(name): AxumPath<String>,
+    body: Option<Json<ModbusProbeApiRequest>>,
+) -> Result<Json<ModbusProbeApiResponse>, ApiError> {
+    let config = with_project(&state, &project, |store| {
+        let device = store.read_device(&name)?;
+        match device.config {
+            ProtocolConfig::Modbus(c) => Ok(c),
+            _ => Err(ApiError::BadRequest(format!(
+                "device '{name}' is not a Modbus device"
+            ))),
+        }
+    })?;
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let res = iomap_modbus::probe_modbus(
+        &config,
+        &iomap_modbus::ModbusProbeRequest {
+            kind: req.kind,
+            address: req.address,
+            count: req.count,
+        },
+    )
+    .await;
+    Ok(Json(ModbusProbeApiResponse {
+        ok: res.ok,
+        rtt_ms: res.rtt_ms,
+        error: res.error,
+        channels: res
+            .channels
+            .into_iter()
+            .map(|c| ModbusProbeApiChannel {
+                name: c.name,
+                kind: c.kind,
+                address: c.address,
+                raw_hex: c.raw_hex,
+                decoded: c.decoded,
+                decodings: c.decodings.map(|d| ModbusProbeApiDecodings {
+                    u16: d.u16,
+                    i16: d.i16,
+                    u32_hi_lo: d.u32_hi_lo,
+                    u32_lo_hi: d.u32_lo_hi,
+                    f32_hi_lo: d.f32_hi_lo,
+                    f32_lo_hi: d.f32_lo_hi,
+                    f32_byte_swap_hi_lo: d.f32_byte_swap_hi_lo,
+                    f32_byte_swap_lo_hi: d.f32_byte_swap_lo_hi,
+                }),
+                error: c.error,
+            })
+            .collect(),
+    }))
 }
 
 pub async fn delete_device(
@@ -1842,7 +1971,11 @@ pub async fn symbols(
         Some("sfc") => PouLanguage::Sfc,
         _ => PouLanguage::St,
     };
-    Json(ironplc_bridge::extract_symbols(&body, language))
+    let syms =
+        tokio::task::spawn_blocking(move || ironplc_bridge::extract_symbols(&body, language))
+            .await
+            .unwrap_or_default();
+    Json(syms)
 }
 
 pub async fn check(
@@ -2168,25 +2301,36 @@ pub async fn validate_project(
         // variables, read-only write targets, dangling nav targets. A
         // screen that no longer parses is itself a finding — screens are
         // plain files a human can break by hand.
-        for slug in store.list_hmis()? {
-            match store.read_hmi(&slug) {
-                Ok(doc) => {
-                    for issue in crate::hmi_routes::check_hmi_doc(store, &doc)? {
-                        let code = if issue.severity == "error" {
-                            "hmi-validate"
-                        } else {
-                            "hmi-validate-warning"
-                        };
-                        let message = match issue.node_id.as_deref() {
-                            Some(n) => format!("hmi '{slug}' [{n}]: {}", issue.message),
-                            None => format!("hmi '{slug}': {}", issue.message),
-                        };
-                        let mut d = diag(code, message);
-                        d.severity = issue.severity;
-                        out.push(d);
+        // Compute the project variable index & screen set ONCE across all HMI
+        // screens instead of reparsing every POU per screen.
+        let hmi_slugs = store.list_hmis()?;
+        if !hmi_slugs.is_empty() {
+            let known_vars = crate::hmi_routes::project_variable_directions(store)?;
+            let screen_set: std::collections::HashSet<String> = hmi_slugs.iter().cloned().collect();
+            for slug in hmi_slugs {
+                match store.read_hmi(&slug) {
+                    Ok(doc) => {
+                        for issue in crate::hmi_routes::check_hmi_doc_with_index(
+                            &doc,
+                            &known_vars,
+                            &screen_set,
+                        ) {
+                            let code = if issue.severity == "error" {
+                                "hmi-validate"
+                            } else {
+                                "hmi-validate-warning"
+                            };
+                            let message = match issue.node_id.as_deref() {
+                                Some(n) => format!("hmi '{slug}' [{n}]: {}", issue.message),
+                                None => format!("hmi '{slug}': {}", issue.message),
+                            };
+                            let mut d = diag(code, message);
+                            d.severity = issue.severity;
+                            out.push(d);
+                        }
                     }
+                    Err(e) => out.push(diag("hmi-validate", e.to_string())),
                 }
-                Err(e) => out.push(diag("hmi-validate", e.to_string())),
             }
         }
         Ok(out)
@@ -2593,7 +2737,7 @@ fn launch_run(
     info: Option<RunningInfo>,
 ) {
     let mut rx = handle.subscribe();
-    let event_tx = state.event_tx.clone();
+    let snapshot_event_tx = state.snapshot_event_tx.clone();
     let last_snapshot_cache = state.last_snapshot.clone();
     let historian = state.historian.clone();
     let alarm_engine = state.alarms.clone();
@@ -2619,9 +2763,12 @@ fn launch_run(
                         alarm_engine
                             .lock()
                             .note_snapshot(&snap, ironplc_bridge::monitor::wall_now_us());
-                        *last_snapshot_cache.lock() =
-                            Some(snap.clone());
-                        let _ = event_tx.send(AppEvent::Snapshot(snap));
+                        if snapshot_event_tx.receiver_count() > 0 {
+                            *last_snapshot_cache.lock() = Some(snap.clone());
+                            let _ = snapshot_event_tx.send(snap);
+                        } else {
+                            *last_snapshot_cache.lock() = Some(snap);
+                        }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -2703,6 +2850,7 @@ pub async fn events(
     // snapshot lands in the live stream (a duplicate AgentActivity just
     // repaints identical state; missing one would leave the UI wrong).
     let rx = state.event_tx.subscribe();
+    let snap_rx = state.snapshot_event_tx.subscribe();
     // Replay current agent-activity on connect. The stream is delta-only
     // and agent state has no REST read endpoint, so a reconnecting UI
     // would otherwise miss an in-progress takeover session until the
@@ -2712,10 +2860,18 @@ pub async fn events(
         .json_data(AppEvent::AgentActivity(state.current_agent_activity()))
         .ok()
         .map(Ok);
-    let live = TokioStreamExt::filter_map(BroadcastStream::new(rx), |res| match res {
+    let structural = TokioStreamExt::filter_map(BroadcastStream::new(rx), |res| match res {
         Ok(event) => Event::default().json_data(&event).ok().map(Ok),
         Err(_) => None,
     });
+    let snapshots = TokioStreamExt::filter_map(BroadcastStream::new(snap_rx), |res| match res {
+        Ok(snap) => Event::default()
+            .json_data(AppEvent::Snapshot(snap))
+            .ok()
+            .map(Ok),
+        Err(_) => None,
+    });
+    let live = futures_util::stream::select(structural, snapshots);
     let stream = FuturesStreamExt::chain(tokio_stream::iter(initial), live);
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
@@ -3680,6 +3836,10 @@ mod run_handover_tests {
                 poll_interval_ms: 20,
                 timeout_ms: Some(HOLD.as_millis() as u32),
                 reconnect_backoff_ms: None,
+                inter_frame_delay_ms: None,
+                max_span_gap: None,
+                unhealthy_after_failures: None,
+                output_refresh_ms: None,
                 // The adapter's connect-time seed read has to ask something
                 // of the silent slave, or it connects at once.
                 channels: vec![project::ModbusChannel {
@@ -3689,6 +3849,10 @@ mod run_handover_tests {
                     data_type: Default::default(),
                     word_order: Default::default(),
                     access: Default::default(),
+                    scale: None,
+                    bit: None,
+                    deadband: None,
+                    failsafe: None,
                 }],
             }),
         }

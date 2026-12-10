@@ -40,6 +40,10 @@ fn ch(
         data_type,
         word_order,
         access: Default::default(),
+        scale: None,
+        bit: None,
+        deadband: None,
+        failsafe: None,
     }
 }
 
@@ -71,6 +75,10 @@ async fn bulk_poll_decodes_sparse_layout_and_32bit_types() {
         poll_interval_ms: 50,
         timeout_ms: None,
         reconnect_backoff_ms: None,
+        inter_frame_delay_ms: None,
+        max_span_gap: None,
+        unhealthy_after_failures: None,
+        output_refresh_ms: None,
         channels: vec![
             ch(
                 "plain",

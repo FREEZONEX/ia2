@@ -128,6 +128,9 @@ pub fn validate_devices(devices: &[Device]) -> Vec<DeviceIssue> {
                 ),
             });
         }
+        if let ProtocolConfig::Modbus(cfg) = &device.config {
+            validate_modbus_device(&device.name, cfg, &mut issues);
+        }
         if let ProtocolConfig::Ethercat(cfg) = &device.config {
             if !is_ethercat_sim_nic(&cfg.nic) {
                 for ch in &cfg.channels {
@@ -145,14 +148,190 @@ pub fn validate_devices(devices: &[Device]) -> Vec<DeviceIssue> {
             }
         }
     }
+    // Check for two Modbus RTU devices opening the same serial port —
+    // independent adapters cannot share a half-duplex UART without collisions.
+    let mut rtu_ports: HashMap<&str, Vec<&str>> = HashMap::new();
+    for device in devices {
+        if let ProtocolConfig::Modbus(cfg) = &device.config {
+            if let crate::types::ModbusTransport::Rtu(rtu) = &cfg.transport {
+                let port = rtu.serial_device.trim();
+                if !port.is_empty() {
+                    rtu_ports
+                        .entry(port)
+                        .or_default()
+                        .push(device.name.as_str());
+                }
+            }
+        }
+    }
+    for (port, owners) in rtu_ports {
+        if owners.len() > 1 {
+            let list = owners.join(", ");
+            for owner in owners {
+                issues.push(DeviceIssue {
+                    device: owner.into(),
+                    channel: String::new(),
+                    message: format!(
+                        "serial port '{port}' is configured on multiple Modbus RTU devices ({list}) — \
+                         independent adapters would collide on the half-duplex RS-485 bus"
+                    ),
+                });
+            }
+        }
+    }
     issues
 }
 
+fn validate_modbus_device(
+    device_name: &str,
+    cfg: &crate::types::ModbusConfig,
+    issues: &mut Vec<DeviceIssue>,
+) {
+    use crate::types::{ModbusChannelKind, ModbusTransport};
+    if cfg.slave_id == 0 || cfg.slave_id > 247 {
+        issues.push(DeviceIssue {
+            device: device_name.into(),
+            channel: String::new(),
+            message: format!(
+                "slave_id={} is outside unicast Modbus range 1..=247",
+                cfg.slave_id
+            ),
+        });
+    }
+    if cfg.timeout_ms == Some(0) {
+        issues.push(DeviceIssue {
+            device: device_name.into(),
+            channel: String::new(),
+            message: "timeout_ms must be at least 1 ms".into(),
+        });
+    }
+    match &cfg.transport {
+        ModbusTransport::Tcp(tcp) => {
+            if tcp.host.trim().is_empty() {
+                issues.push(DeviceIssue {
+                    device: device_name.into(),
+                    channel: String::new(),
+                    message: "TCP host must not be empty".into(),
+                });
+            }
+        }
+        ModbusTransport::Rtu(rtu) => {
+            if rtu.serial_device.trim().is_empty() {
+                issues.push(DeviceIssue {
+                    device: device_name.into(),
+                    channel: String::new(),
+                    message: "RTU serial_device must not be empty".into(),
+                });
+            }
+            if rtu.baud_rate == 0 {
+                issues.push(DeviceIssue {
+                    device: device_name.into(),
+                    channel: String::new(),
+                    message: "RTU baud_rate must be > 0".into(),
+                });
+            }
+        }
+    }
+    for ch in &cfg.channels {
+        if ch.name == "_healthy" || ch.name == "_poll_age_ms" {
+            issues.push(DeviceIssue {
+                device: device_name.into(),
+                channel: ch.name.clone(),
+                message: format!(
+                    "channel name '{}' is reserved for virtual Modbus diagnostics",
+                    ch.name
+                ),
+            });
+        }
+        let reg_len = match ch.kind {
+            ModbusChannelKind::Coil | ModbusChannelKind::DiscreteInput => 1,
+            ModbusChannelKind::HoldingRegister | ModbusChannelKind::InputRegister => {
+                ch.data_type.register_len()
+            }
+        };
+        if reg_len > 1 && ch.address.checked_add(reg_len - 1).is_none() {
+            issues.push(DeviceIssue {
+                device: device_name.into(),
+                channel: ch.name.clone(),
+                message: format!(
+                    "channel '{}' is {reg_len} registers wide at address {} and overflows 65535",
+                    ch.name, ch.address
+                ),
+            });
+        }
+        if let Some(bit) = ch.bit {
+            if bit > 15 {
+                issues.push(DeviceIssue {
+                    device: device_name.into(),
+                    channel: ch.name.clone(),
+                    message: format!("channel '{}' bit={bit} is outside 0..=15", ch.name),
+                });
+            }
+            if matches!(
+                ch.kind,
+                ModbusChannelKind::Coil | ModbusChannelKind::DiscreteInput
+            ) || reg_len > 1
+            {
+                issues.push(DeviceIssue {
+                    device: device_name.into(),
+                    channel: ch.name.clone(),
+                    message: format!(
+                        "channel '{}' sets bit={bit}, which is only valid on 16-bit HoldingRegister/InputRegister channels",
+                        ch.name
+                    ),
+                });
+            }
+        }
+        if let Some(scale) = ch.scale {
+            if !scale.raw_min.is_finite()
+                || !scale.raw_max.is_finite()
+                || !scale.eng_min.is_finite()
+                || !scale.eng_max.is_finite()
+                || (scale.raw_max - scale.raw_min).abs() < f64::EPSILON
+            {
+                issues.push(DeviceIssue {
+                    device: device_name.into(),
+                    channel: ch.name.clone(),
+                    message: format!(
+                        "channel '{}' has invalid scaling (values must be finite and raw_min != raw_max)",
+                        ch.name
+                    ),
+                });
+            }
+        }
+        if let Some(db) = ch.deadband {
+            if !db.is_finite() || db < 0.0 {
+                issues.push(DeviceIssue {
+                    device: device_name.into(),
+                    channel: ch.name.clone(),
+                    message: format!(
+                        "channel '{}' has invalid deadband ({db}); must be finite and >= 0",
+                        ch.name
+                    ),
+                });
+            }
+        }
+    }
+}
+
 /// Channels carrying a `failsafe` the adapter's sweep will never write.
-/// Modbus has no per-channel failsafe (it zeroes every writable output) and
-/// EtherCAT's failsafe is the whole-image zero, so neither can produce this.
+/// EtherCAT's failsafe is the whole-image zero, so it cannot produce this.
 fn unwritable_failsafes(config: &ProtocolConfig) -> Vec<(String, &'static str)> {
     match config {
+        ProtocolConfig::Modbus(c) => c
+            .channels
+            .iter()
+            .filter(|ch| {
+                ch.failsafe.is_some()
+                    && (ch.access != crate::types::ModbusAccess::Write
+                        || matches!(
+                            ch.kind,
+                            crate::types::ModbusChannelKind::DiscreteInput
+                                | crate::types::ModbusChannelKind::InputRegister
+                        ))
+            })
+            .map(|ch| (ch.name.clone(), "read"))
+            .collect(),
         ProtocolConfig::Opcua(c) => c
             .channels
             .iter()
@@ -165,7 +344,7 @@ fn unwritable_failsafes(config: &ProtocolConfig) -> Vec<(String, &'static str)> 
             .filter(|ch| ch.failsafe.is_some() && ch.access != CanopenAccess::Write)
             .map(|ch| (ch.name.clone(), "read"))
             .collect(),
-        ProtocolConfig::Modbus(_) | ProtocolConfig::Ethercat(_) => Vec::new(),
+        ProtocolConfig::Ethercat(_) => Vec::new(),
     }
 }
 
@@ -192,6 +371,10 @@ mod tests {
                 poll_interval_ms: 100,
                 timeout_ms: None,
                 reconnect_backoff_ms: None,
+                inter_frame_delay_ms: None,
+                max_span_gap: None,
+                unhealthy_after_failures: None,
+                output_refresh_ms: None,
                 channels,
             }),
         }
@@ -205,6 +388,10 @@ mod tests {
             data_type: ModbusDataType::U16,
             word_order: ModbusWordOrder::HiLo,
             access: ModbusAccess::Read,
+            scale: None,
+            bit: None,
+            deadband: None,
+            failsafe: None,
         }
     }
 

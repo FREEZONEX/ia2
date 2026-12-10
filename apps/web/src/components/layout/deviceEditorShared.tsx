@@ -1,5 +1,5 @@
 import { Link2, Save, X } from "@/components/ui/icons"
-import { useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 
 import { Button } from "@/components/ui/button"
 import { EnumSelect } from "@/components/ui/enum-select"
@@ -70,7 +70,7 @@ export function DeviceSaveBar({
 }) {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const save = async () => {
+  const save = useCallback(async () => {
     if (saving || !dirty) return
     setSaving(true)
     setError(null)
@@ -81,7 +81,19 @@ export function DeviceSaveBar({
     } finally {
       setSaving(false)
     }
-  }
+  }, [saving, dirty, onSave])
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "s") return
+      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return
+      if ((event.target as Element | null)?.closest?.('[aria-label="Monitor"]')) return
+      event.preventDefault()
+      if (dirty) void save()
+    }
+    window.addEventListener("keydown", onKey, true)
+    return () => window.removeEventListener("keydown", onKey, true)
+  }, [dirty, save])
   return (
     <>
       <PaneHeader

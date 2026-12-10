@@ -927,14 +927,22 @@ export async function hmiOps(
 
 export async function generateHmi(
   path: string,
-  opts?: { force?: boolean; title?: string },
+  opts?: { force?: boolean; title?: string; project?: string },
 ): Promise<HmiDoc> {
+  const { project, ...body } = opts ?? {}
   return jsonOrThrow(
-    await apiFetch(`/api/hmi/${encodeURIComponent(path)}/generate`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(opts ?? {}),
-    }),
+    await apiFetch(
+      `/api/hmi/${encodeURIComponent(path)}/generate`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(project ? projectHeaders(project) : {}),
+        },
+        body: JSON.stringify(body),
+      },
+      project,
+    ),
     "POST /api/hmi/{path}/generate",
   )
 }
@@ -978,4 +986,22 @@ export async function fetchEngineeringHistory(scope: EngineeringScope, signal?: 
 export async function refreshEngineeringState(scope: EngineeringScope, target: import("@/types/generated/EngineeringTarget").EngineeringTarget, signal?: AbortSignal): Promise<import("@/types/generated/EngineeringRefresh").EngineeringRefresh> {
   const path = `${engineeringPath(scope)}/refresh`
   return jsonOrThrow(await apiFetch(path, { method: "POST", headers: engineeringHeaders(scope), body: JSON.stringify(target), signal }), `POST ${path}`)
+}
+
+export async function fetchServerHealth(): Promise<import("@/types/generated/HealthStatus").HealthStatus> {
+  return jsonOrThrow(await apiFetch(`/api/health`), "GET /api/health")
+}
+
+export async function probeModbusDevice(
+  name: string,
+  req: import("@/types/generated/ModbusProbeApiRequest").ModbusProbeApiRequest = {},
+): Promise<import("@/types/generated/ModbusProbeApiResponse").ModbusProbeApiResponse> {
+  return jsonOrThrow(
+    await apiFetch(`/api/devices/${encodeURIComponent(name)}/modbus-probe`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(req),
+    }),
+    "POST /api/devices/{name}/modbus-probe",
+  )
 }
