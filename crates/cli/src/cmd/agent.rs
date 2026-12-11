@@ -33,11 +33,12 @@ pub(crate) fn cmd_agent(client: &Client, cmd: AgentCmd) -> Result<i32> {
 
 fn cmd_agent_run(client: &Client, label: &str, cmd: Vec<String>) -> Result<i32> {
     use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Condvar, Mutex};
 
     if cmd.is_empty() {
-        anyhow::bail!("cs agent run: expected a command after `--`");
+        return Err(crate::http::UsageError::wrap(anyhow::anyhow!(
+            "cs agent run: expected a command after `--`"
+        )));
     }
 
     let id = session_id().to_string();
@@ -45,13 +46,19 @@ fn cmd_agent_run(client: &Client, label: &str, cmd: Vec<String>) -> Result<i32> 
 
     // Background heartbeat keeper. Every second, refresh the session's
     // last_heartbeat so the server-side watchdog (SESSION_TTL = 30 s)
-    // doesn't age us out mid-execution.
-    let stop = Arc::new(AtomicBool::new(false));
+    // doesn't age us out mid-execution. A Condvar wakes the thread promptly
+    // on exit instead of stalling up to 1 second in thread::sleep.
+    let stop = Arc::new((Mutex::new(false), Condvar::new()));
     let stop_for_keeper = stop.clone();
     let server_owned = client.server.clone();
     let id_for_keeper = id.clone();
     let keeper = std::thread::spawn(move || {
-        while !stop_for_keeper.load(Ordering::Relaxed) {
+        let (lock, cvar) = &*stop_for_keeper;
+        loop {
+            let stopped = *lock.lock().unwrap_or_else(|e| e.into_inner());
+            if stopped {
+                break;
+            }
             // Best-effort — short timeout, swallow errors. A failed
             // heartbeat only matters after SESSION_TTL of failures
             // in a row.
@@ -62,7 +69,11 @@ fn cmd_agent_run(client: &Client, label: &str, cmd: Vec<String>) -> Result<i32> 
                     "command": null,
                     "session": id_for_keeper,
                 }));
-            std::thread::sleep(std::time::Duration::from_secs(1));
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard {
+                break;
+            }
+            let _ = cvar.wait_timeout(guard, std::time::Duration::from_secs(1));
         }
     });
 
@@ -77,12 +88,20 @@ fn cmd_agent_run(client: &Client, label: &str, cmd: Vec<String>) -> Result<i32> 
         .stderr(Stdio::inherit());
     let status = child.status();
 
-    // Cleanup: stop the keeper, then close the session — even if the
-    // inner command crashed or could not be spawned (for example, bash
-    // is not installed on a Windows workstation), so the overlay clears.
-    stop.store(true, Ordering::Relaxed);
+    // Cleanup: wake and join the keeper immediately, then close the session
+    // with a short timeout so an unreachable server never stalls exit.
+    {
+        let (lock, cvar) = &*stop;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_all();
+    }
     let _ = keeper.join();
-    let _ = client.post("/api/agent/session/end", &serde_json::json!({ "id": id }));
+    let _ = client.request(
+        "POST",
+        "/api/agent/session/end",
+        crate::http::Body::Json(&serde_json::json!({ "id": id })),
+        Some(std::time::Duration::from_secs(2)),
+    );
 
     Ok(status
         .with_context(|| format!("spawning `{}`", cmd[0]))?

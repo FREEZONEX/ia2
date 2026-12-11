@@ -37,7 +37,20 @@ struct ActiveAttachment {
     /// is what tears down the tunnel when the entry is removed/replaced.
     #[allow(dead_code)]
     child: Child,
+    /// Background drainer for `ssh`'s stderr pipe so long-lived tunnels never
+    /// stall when ssh logs warnings or keep-alive messages.
+    stderr_drain: Option<tokio::task::JoinHandle<()>>,
 }
+
+impl Drop for ActiveAttachment {
+    fn drop(&mut self) {
+        if let Some(h) = self.stderr_drain.take() {
+            h.abort();
+        }
+    }
+}
+
+type AttachLockMap = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
 
 #[derive(Default)]
 pub struct AttachmentRegistry {
@@ -47,11 +60,22 @@ pub struct AttachmentRegistry {
     /// Child, which (because the runtime spawned it with
     /// `kill_on_drop(true)`) terminates the ssh tunnel cleanly.
     by_key: Mutex<HashMap<(String, String), ActiveAttachment>>,
+    /// Per-(project, edge) async mutex serializing concurrent `attach_edge`
+    /// calls so two overlapping attaches cannot leak an orphan ssh process.
+    attach_locks: Mutex<AttachLockMap>,
 }
 
 impl AttachmentRegistry {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    fn key_lock(&self, project_name: &str, edge_name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.attach_locks.lock();
+        locks
+            .entry((project_name.to_string(), edge_name.to_string()))
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     pub fn current_port(&self, project_name: &str, edge_name: &str) -> Option<u16> {
@@ -69,10 +93,21 @@ impl AttachmentRegistry {
         guard.get(&key).map(|a| a.local_port)
     }
 
-    pub fn insert(&self, project_name: String, edge_name: String, local_port: u16, child: Child) {
+    pub fn insert(
+        &self,
+        project_name: String,
+        edge_name: String,
+        local_port: u16,
+        child: Child,
+        stderr_drain: Option<tokio::task::JoinHandle<()>>,
+    ) {
         self.by_key.lock().insert(
             (project_name, edge_name),
-            ActiveAttachment { local_port, child },
+            ActiveAttachment {
+                local_port,
+                child,
+                stderr_drain,
+            },
         );
     }
 
@@ -91,6 +126,15 @@ impl AttachmentRegistry {
     pub fn detach_all_for_project(&self, project_name: &str) {
         let mut guard = self.by_key.lock();
         guard.retain(|(p, _), _| p != project_name);
+        self.attach_locks
+            .lock()
+            .retain(|(p, _), _| p != project_name);
+    }
+
+    /// Drop every tunnel across all projects (called during server shutdown).
+    pub fn detach_all(&self) {
+        self.by_key.lock().clear();
+        self.attach_locks.lock().clear();
     }
 }
 
@@ -193,13 +237,22 @@ impl ServiceState {
     }
 }
 
+/// Hard outer timeout on short ssh+curl / systemd control hops so a wedged
+/// remote shell or half-open TCP link cannot block an HTTP handler forever.
+const SSH_CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Hard outer timeout on the remote deploy transfer + restart script.
+const SSH_DEPLOY_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Ask systemd on the edge about the runtime unit (one ssh round-trip).
 /// `systemctl show` prints empty values for an unknown unit and still exits
 /// 0, so we parse defensively and never error on "no such unit".
 async fn query_service(edge: &Edge) -> ServiceState {
     let cmd =
         format!("systemctl show {EDGE_UNIT} -p ActiveState -p ExecStart --no-pager 2>/dev/null");
-    let Ok(out) = ssh_cmd(edge).arg(cmd).output().await else {
+    let Ok(Ok(out)) =
+        tokio::time::timeout(SSH_CONTROL_TIMEOUT, ssh_cmd(edge).arg(cmd).output()).await
+    else {
         return ServiceState::default();
     };
     let text = String::from_utf8_lossy(&out.stdout);
@@ -233,20 +286,65 @@ enum CurlOutcome {
     SshFailed(String),
 }
 
-async fn run_ssh_curl(edge: &Edge, remote_cmd: &str) -> CurlOutcome {
-    let out = match ssh_cmd(edge).arg(remote_cmd).output().await {
-        Ok(o) => o,
+async fn run_ssh_curl(edge: &Edge, remote_cmd: &str, stdin_body: Option<&[u8]>) -> CurlOutcome {
+    let mut cmd = ssh_cmd(edge);
+    cmd.arg(remote_cmd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if stdin_body.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
         Err(e) => return CurlOutcome::SshFailed(format!("spawn ssh: {e}")),
+    };
+    if let Some(payload) = stdin_body {
+        if let Some(mut stdin) = child.stdin.take() {
+            let owned = payload.to_vec();
+            tokio::spawn(async move {
+                let _ = stdin.write_all(&owned).await;
+                let _ = stdin.shutdown().await;
+            });
+        }
+    }
+    let out = match tokio::time::timeout(SSH_CONTROL_TIMEOUT, child.wait_with_output()).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return CurlOutcome::SshFailed(format!("ssh wait: {e}")),
+        Err(_) => {
+            return CurlOutcome::SshFailed(format!(
+                "ssh command timed out after {} s",
+                SSH_CONTROL_TIMEOUT.as_secs()
+            ))
+        }
     };
     if out.status.success() {
         return CurlOutcome::Body(String::from_utf8_lossy(&out.stdout).into_owned());
     }
-    // ssh uses exit 255 for its own connect/auth failures; any other code is
-    // the remote curl's (e.g. 7 = connection refused → nothing on that port).
-    if out.status.code() == Some(255) {
-        CurlOutcome::SshFailed(first_line(&String::from_utf8_lossy(&out.stderr)).to_string())
-    } else {
+    let code = out.status.code();
+    let stderr_first = first_line(&String::from_utf8_lossy(&out.stderr)).to_string();
+    // curl exit 7 = Failed to connect() to host or proxy → nothing listening on that port.
+    // Any other non-zero exit (ssh 255, curl 28 timeout, 127 curl missing, etc.) is reported
+    // explicitly rather than mislabelled as "not listening".
+    if code == Some(7) {
         CurlOutcome::NotListening
+    } else if code == Some(255) {
+        CurlOutcome::SshFailed(stderr_first)
+    } else if !stderr_first.is_empty() {
+        CurlOutcome::SshFailed(format!(
+            "remote command exited {} ({stderr_first})",
+            code.unwrap_or(-1)
+        ))
+    } else if code == Some(28) {
+        CurlOutcome::SshFailed("remote curl timed out waiting for edge runtime".into())
+    } else if code == Some(127) {
+        CurlOutcome::SshFailed("remote `curl` binary not found on edge host".into())
+    } else {
+        CurlOutcome::SshFailed(format!(
+            "remote curl exited with code {}",
+            code.unwrap_or(-1)
+        ))
     }
 }
 
@@ -259,7 +357,15 @@ async fn edge_runtime_curl(
     edge: &Edge,
     make_cmd: impl Fn(u16) -> String,
 ) -> Result<String, String> {
-    match run_ssh_curl(edge, &make_cmd(edge.runtime_port)).await {
+    edge_runtime_curl_with_stdin(edge, make_cmd, None).await
+}
+
+async fn edge_runtime_curl_with_stdin(
+    edge: &Edge,
+    make_cmd: impl Fn(u16) -> String,
+    stdin_body: Option<&[u8]>,
+) -> Result<String, String> {
+    match run_ssh_curl(edge, &make_cmd(edge.runtime_port), stdin_body).await {
         CurlOutcome::Body(b) => return Ok(b),
         CurlOutcome::SshFailed(e) => return Err(format!("ssh to {} failed: {e}", edge.host)),
         CurlOutcome::NotListening => {} // fall through to the source of truth
@@ -280,15 +386,18 @@ async fn edge_runtime_curl(
     }
     match svc.bind_port {
         // Active, but on a different port than configured — recover via the real one.
-        Some(p) if p != edge.runtime_port => match run_ssh_curl(edge, &make_cmd(p)).await {
-            CurlOutcome::Body(b) => Ok(b),
-            _ => Err(format!(
-                "'{EDGE_UNIT}' is active on {host} bound to :{p}, but the edge config has \
-                 runtime_port={cfg} and neither answers — reconcile runtime_port with the unit",
-                host = edge.host,
-                cfg = edge.runtime_port,
-            )),
-        },
+        Some(p) if p != edge.runtime_port => {
+            match run_ssh_curl(edge, &make_cmd(p), stdin_body).await {
+                CurlOutcome::Body(b) => Ok(b),
+                CurlOutcome::SshFailed(e) => Err(format!("ssh to {} failed: {e}", edge.host)),
+                CurlOutcome::NotListening => Err(format!(
+                    "'{EDGE_UNIT}' is active on {host} bound to :{p}, but the edge config has \
+                     runtime_port={cfg} and neither answers — reconcile runtime_port with the unit",
+                    host = edge.host,
+                    cfg = edge.runtime_port,
+                )),
+            }
+        }
         _ => Err(format!(
             "'{EDGE_UNIT}' is active on {host} but not answering on :{} — health endpoint may be down",
             edge.runtime_port,
@@ -416,7 +525,8 @@ pub async fn fetch_edge_json(
     path_and_query: &str,
 ) -> Result<serde_json::Value, String> {
     let body = edge_runtime_curl(edge, |port| {
-        format!("curl --silent --max-time 4 'http://127.0.0.1:{port}{path_and_query}'")
+        let url = sh_squote(&format!("http://127.0.0.1:{port}{path_and_query}"));
+        format!("curl --silent --max-time 4 {url}")
     })
     .await?;
     serde_json::from_str::<serde_json::Value>(&body).map_err(|e| {
@@ -457,15 +567,20 @@ pub async fn proxy_edge_runtime_op(
     body: &serde_json::Value,
     origin: Option<&str>,
 ) -> Result<serde_json::Value, EdgeRuntimeError> {
-    let body_str = body.to_string().replace('\'', r"'\''");
+    let payload = body.to_string().into_bytes();
     let origin_header = origin_header_arg(origin);
-    let resp = edge_runtime_curl(edge, |port| {
-        format!(
-            "curl --silent --max-time 4 -w '\\n%{{http_code}}' -X POST \
-             -H 'Content-Type: application/json' \
-             {origin_header}-d '{body_str}' http://127.0.0.1:{port}/{path}"
-        )
-    })
+    let resp = edge_runtime_curl_with_stdin(
+        edge,
+        |port| {
+            let url = sh_squote(&format!("http://127.0.0.1:{port}/{path}"));
+            format!(
+                "curl --silent --max-time 4 -w '\\n%{{http_code}}' -X POST \
+                 -H 'Content-Type: application/json' \
+                 {origin_header}--data-binary @- {url}"
+            )
+        },
+        Some(&payload),
+    )
     .await
     .map_err(EdgeRuntimeError::Transport)?;
     parse_edge_runtime_response(&resp)
@@ -675,12 +790,23 @@ pub async fn deploy_to_edge(
         }
         None => None,
     };
-    tar.stdout(Stdio::piped()).stderr(Stdio::piped());
+    tar.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     let mut tar_child = tar.spawn().map_err(|e| DeployError::Pack(e.to_string()))?;
     let mut tar_stdout = tar_child
         .stdout
         .take()
         .ok_or_else(|| DeployError::Pack("tar stdout missing".into()))?;
+    // Drain tar stderr concurrently so a verbose local tar never deadlocks on
+    // a full OS pipe buffer while streaming stdout into ssh.
+    let tar_stderr_task = tar_child.stderr.take().map(|err| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = err.take(64 * 1024).read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
 
     // ---- ssh remote script ----
     let project_basename = project_dir
@@ -706,21 +832,43 @@ pub async fn deploy_to_edge(
         .spawn()?;
     let mut ssh_stdin = ssh.stdin.take().expect("ssh stdin");
 
-    // Stream tar → ssh stdin while we wait. The pump's result is
-    // awaited below — a broken stream must fail the deploy, not be
-    // discovered later as a half-written version on the edge.
-    let pump = tokio::spawn(async move {
+    // Stream tar → ssh stdin while we wait. Abort the pump on drop so an early
+    // timeout or cancellation never leaves a detached copy task behind.
+    struct AbortOnDrop(Option<tokio::task::JoinHandle<io::Result<u64>>>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            if let Some(h) = self.0.take() {
+                h.abort();
+            }
+        }
+    }
+    let mut pump = AbortOnDrop(Some(tokio::spawn(async move {
         let res = tokio::io::copy(&mut tar_stdout, &mut ssh_stdin).await;
         let _ = ssh_stdin.shutdown().await;
         res
-    });
+    })));
 
-    let out = ssh.wait_with_output().await?;
-    let pump_result = pump.await;
+    let out = match tokio::time::timeout(SSH_DEPLOY_TIMEOUT, ssh.wait_with_output()).await {
+        Ok(res) => res?,
+        Err(_) => {
+            return Err(DeployError::Ssh(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "remote deploy script timed out after {} s",
+                    SSH_DEPLOY_TIMEOUT.as_secs()
+                ),
+            )));
+        }
+    };
+    let pump_result = pump.0.take().expect("pump handle").await;
     let tar_status = tar_child
         .wait()
         .await
         .map_err(|e| DeployError::Pack(format!("waiting for tar: {e}")))?;
+    let tar_stderr = match tar_stderr_task {
+        Some(h) => h.await.unwrap_or_default(),
+        None => String::new(),
+    };
 
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = strip_pax_keyword_warnings(&String::from_utf8_lossy(&out.stderr));
@@ -748,8 +896,14 @@ pub async fn deploy_to_edge(
     // ssh. `set -euo pipefail` on the remote catches most truncations,
     // but not a tar that dies exactly on an entry boundary.
     if !tar_status.success() {
+        let detail = first_line(&tar_stderr);
         return Err(DeployError::Pack(format!(
-            "local tar exited with {tar_status} — the uploaded archive was incomplete"
+            "local tar exited with {tar_status} — the uploaded archive was incomplete{}",
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {detail}")
+            }
         )));
     }
     match pump_result {
@@ -1236,12 +1390,13 @@ fn remote_deploy_script(
     web_basename: Option<&str>,
 ) -> String {
     let bin_swap = match binary_basename {
-        Some(name) => {
+        Some(name) if name != "runtime" => {
             let bin = sh_squote(name);
             format!(
                 "if [ -f \"$DEST/\"{bin} ]; then\n  chmod +x \"$DEST/\"{bin}\n  mv \"$DEST/\"{bin} \"$DEST/runtime\"\nfi\n",
             )
         }
+        Some(_) => "if [ -f \"$DEST/runtime\" ]; then\n  chmod +x \"$DEST/runtime\"\nfi\n".into(),
         None => String::new(),
     };
     // Normalise the bundled web assets (whatever their local dir was
@@ -1273,6 +1428,13 @@ echo "PREV=$PREV"
 TS=$(date -u +%Y-%m-%dT%H-%M-%SZ)
 mkdir -p "$INSTALL_DIR/versions"
 DEST=$(mktemp -d "$INSTALL_DIR/versions/$TS.XXXXXX")
+SWAPPED=0
+cleanup_staged() {{
+  if [ "$SWAPPED" -eq 0 ] && [ -n "${{DEST:-}}" ] && [ -d "$DEST" ]; then
+    rm -rf -- "$DEST"
+  fi
+}}
+trap cleanup_staged EXIT
 # Match the old version-directory traversal permissions; the service may
 # run as a different account from the SSH deployer.
 chmod 755 "$DEST"
@@ -1298,10 +1460,12 @@ if [ ! -x "$DEST/runtime" ]; then
   exit 2
 fi
 # Atomic symlink swap: rename(2) over an existing symlink is atomic on
-# every Linux filesystem worth using.
-TMPLINK="$INSTALL_DIR/.current.new"
+# every Linux filesystem worth using. PID-suffixed temp link prevents
+# races between concurrent deploys.
+TMPLINK="$INSTALL_DIR/.current.new.$$"
 ln -sfn "$DEST" "$TMPLINK"
 mv -Tf "$TMPLINK" "$INSTALL_DIR/current"
+SWAPPED=1
 echo "VERSION=$TS"
 # Reload the unit if systemd is available; tolerate environments without
 # systemd (handy in containers / tests). A FAILED restart fails the
@@ -1362,6 +1526,9 @@ pub async fn attach_edge(
     edge: &Edge,
     registry: &AttachmentRegistry,
 ) -> io::Result<AttachInfo> {
+    let key_lock = registry.key_lock(project_name, &edge.name);
+    let _guard = key_lock.lock().await;
+
     // Pick an ephemeral local port by binding briefly then releasing it
     // back to the OS — ssh will grab it a moment later. The race window
     // stays (nothing reserves the port in between), but `forward_options`
@@ -1422,11 +1589,25 @@ pub async fn attach_edge(
         )));
     }
 
+    // Drain ssh stderr continuously while attached so long-running tunnels
+    // never block on a full stderr pipe buffer.
+    let stderr_drain = child.stderr.take().map(|mut stderr| {
+        tokio::spawn(async move {
+            let mut discard = [0u8; 4096];
+            while let Ok(n) = stderr.read(&mut discard).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        })
+    });
+
     registry.insert(
         project_name.to_string(),
         edge.name.clone(),
         local_port,
         child,
+        stderr_drain,
     );
     Ok(AttachInfo { local_port })
 }
@@ -1466,7 +1647,7 @@ pub fn ssh_cmd(edge: &Edge) -> Command {
     } else {
         format!("{}@{}", edge.ssh_user, edge.host)
     };
-    c.arg(target);
+    c.arg("--").arg(target);
     c
 }
 
@@ -1486,9 +1667,10 @@ fn forward_options(local_port: u16, runtime_port: u16) -> [String; 4] {
         "-o".into(),
         "ExitOnForwardFailure=yes".into(),
         "-L".into(),
-        // Remote side is the edge's loopback: the runtime never binds a
-        // routable address, so the tunnel is the only way in.
-        format!("{local_port}:127.0.0.1:{runtime_port}"),
+        // Pin BOTH the local listener and the remote target to loopback so
+        // `GatewayPorts yes` in ~/.ssh/config cannot expose an unauthenticated
+        // edge runtime to the LAN.
+        format!("127.0.0.1:{local_port}:127.0.0.1:{runtime_port}"),
     ]
 }
 
@@ -1529,8 +1711,8 @@ mod tests {
         assert_eq!(opts[1], "ExitOnForwardFailure=yes");
         assert_eq!(opts[2], "-L");
         assert_eq!(
-            opts[3], "45000:127.0.0.1:13001",
-            "the remote end is the edge's loopback — the runtime binds nothing routable"
+            opts[3], "127.0.0.1:45000:127.0.0.1:13001",
+            "both local and remote ends stay pinned to loopback"
         );
     }
 

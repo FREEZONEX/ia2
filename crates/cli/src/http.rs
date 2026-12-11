@@ -298,7 +298,7 @@ pub(crate) fn read_if_match(argument: &str) -> Result<String> {
 }
 
 pub(crate) fn write_etag_file(path: &std::path::Path, etag: &str) -> std::io::Result<()> {
-    std::fs::write(path, format!("{etag}\n"))
+    project::write_atomic(path, format!("{etag}\n"))
 }
 
 /// Read + parse a JSON body from a file path or stdin (`-`).

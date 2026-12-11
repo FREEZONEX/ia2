@@ -187,7 +187,15 @@ async fn enforce(State(policy): State<Arc<Policy>>, request: Request, next: Next
         request.uri().authority().map(|a| a.as_str()),
     );
     let mut response = match verdict {
-        Verdict::Pass => next.run(request).await,
+        Verdict::Pass => {
+            let mut response = next.run(request).await;
+            if !policy.allowed.is_empty() || !policy.loopback_reads.is_empty() {
+                response
+                    .headers_mut()
+                    .append(header::VARY, HeaderValue::from_static("origin"));
+            }
+            response
+        }
         Verdict::CrossOrigin(origin) => {
             let mut response = next.run(request).await;
             add_cors_headers(response.headers_mut(), &origin);
@@ -201,11 +209,17 @@ async fn enforce(State(policy): State<Arc<Policy>>, request: Request, next: Next
                 %reason,
                 "request refused by the browser-access guard"
             );
-            (
+            let mut response = (
                 StatusCode::FORBIDDEN,
                 format!("request refused: {reason}\n"),
             )
-                .into_response()
+                .into_response();
+            if !policy.allowed.is_empty() || !policy.loopback_reads.is_empty() {
+                response
+                    .headers_mut()
+                    .append(header::VARY, HeaderValue::from_static("origin"));
+            }
+            response
         }
     };
     // A cache must not reuse an answer for a different browser context.
@@ -329,7 +343,8 @@ fn without_origin(policy: &Policy, method: &Method, path: &str, headers: &Header
                 matches!((values.next(), values.next()), (Some(value), None) if value == expected)
             };
             let document_path = policy.document_paths.contains(&path)
-                || policy.document_prefixes.iter().any(|p| path.starts_with(p));
+                || (!path_has_traversal(path)
+                    && policy.document_prefixes.iter().any(|p| path.starts_with(p)));
             if (method == Method::GET || method == Method::HEAD)
                 && document_path
                 && one_header_is("sec-fetch-mode", "navigate")
@@ -365,8 +380,17 @@ fn preflight_response(origin: &HeaderValue, request: &HeaderMap) -> Response {
     if let Some(method) = request.get(header::ACCESS_CONTROL_REQUEST_METHOD) {
         headers.insert(header::ACCESS_CONTROL_ALLOW_METHODS, method.clone());
     }
-    if let Some(requested) = request.get(header::ACCESS_CONTROL_REQUEST_HEADERS) {
-        headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, requested.clone());
+    let requested_headers: Vec<&str> = request
+        .get_all(header::ACCESS_CONTROL_REQUEST_HEADERS)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !requested_headers.is_empty() {
+        if let Ok(joined) = HeaderValue::from_str(&requested_headers.join(", ")) {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, joined);
+        }
     }
     headers.insert(
         header::ACCESS_CONTROL_MAX_AGE,
@@ -379,6 +403,19 @@ fn preflight_response(origin: &HeaderValue, request: &HeaderMap) -> Response {
         ),
     );
     response
+}
+
+/// True when `path` contains dot-segment traversal or percent-encoded slash/dot
+/// escapes that could smuggle a non-document path under a document prefix.
+fn path_has_traversal(path: &str) -> bool {
+    if path.contains('\\') {
+        return true;
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        return true;
+    }
+    path.split('/').any(|seg| seg == ".." || seg == ".")
 }
 
 /// A header value, bounded and with anything unusual replaced, for a message.

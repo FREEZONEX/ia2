@@ -425,6 +425,10 @@ pub enum HmiOp {
     },
 }
 
+/// Maximum allowed HMI group nesting depth to guard against recursive stack
+/// exhaustion on crafted documents.
+pub const MAX_HMI_DEPTH: usize = 32;
+
 /// Apply a batch atomically: any failing op rejects the whole batch and
 /// leaves `doc` untouched. Returns the ids the batch created or modified —
 /// the server forwards them over SSE so the canvas knows which elements to
@@ -434,6 +438,11 @@ pub fn apply_hmi_ops(doc: &mut HmiDoc, ops: &[HmiOp]) -> Result<Vec<String>, Str
     let mut touched = Vec::new();
     for (i, op) in ops.iter().enumerate() {
         apply_one(&mut work, op, &mut touched).map_err(|e| format!("op #{i}: {e}"))?;
+    }
+    if max_depth(&work.root, 0) > MAX_HMI_DEPTH {
+        return Err(format!(
+            "HMI group nesting exceeds maximum depth ({MAX_HMI_DEPTH})"
+        ));
     }
     *doc = work;
     Ok(touched)
@@ -552,47 +561,100 @@ fn merge_shallow(base: &mut serde_json::Value, patch: &serde_json::Value) {
 }
 
 pub fn find_node<'a>(root: &'a HmiNode, id: &str) -> Option<&'a HmiNode> {
+    find_node_bounded(root, id, 0)
+}
+
+fn find_node_bounded<'a>(root: &'a HmiNode, id: &str, depth: usize) -> Option<&'a HmiNode> {
     if root.id == id {
         return Some(root);
     }
+    if depth >= MAX_HMI_DEPTH {
+        return None;
+    }
     if let HmiNodeKind::Group { children, .. } = &root.kind {
-        children.iter().find_map(|c| find_node(c, id))
+        children
+            .iter()
+            .find_map(|c| find_node_bounded(c, id, depth + 1))
     } else {
         None
     }
 }
 
 fn find_node_mut<'a>(root: &'a mut HmiNode, id: &str) -> Option<&'a mut HmiNode> {
+    find_node_mut_bounded(root, id, 0)
+}
+
+fn find_node_mut_bounded<'a>(
+    root: &'a mut HmiNode,
+    id: &str,
+    depth: usize,
+) -> Option<&'a mut HmiNode> {
     if root.id == id {
         return Some(root);
     }
+    if depth >= MAX_HMI_DEPTH {
+        return None;
+    }
     if let HmiNodeKind::Group { children, .. } = &mut root.kind {
-        children.iter_mut().find_map(|c| find_node_mut(c, id))
+        children
+            .iter_mut()
+            .find_map(|c| find_node_mut_bounded(c, id, depth + 1))
     } else {
         None
     }
 }
 
 fn remove_node(root: &mut HmiNode, id: &str) -> bool {
+    remove_node_bounded(root, id, 0)
+}
+
+fn remove_node_bounded(root: &mut HmiNode, id: &str, depth: usize) -> bool {
+    if depth >= MAX_HMI_DEPTH {
+        return false;
+    }
     if let HmiNodeKind::Group { children, .. } = &mut root.kind {
         if let Some(pos) = children.iter().position(|c| c.id == id) {
             children.remove(pos);
             return true;
         }
-        children.iter_mut().any(|c| remove_node(c, id))
+        children
+            .iter_mut()
+            .any(|c| remove_node_bounded(c, id, depth + 1))
     } else {
         false
     }
 }
 
 fn collect_ids(node: &HmiNode) -> Vec<String> {
-    let mut out = vec![node.id.clone()];
+    let mut out = Vec::new();
+    collect_ids_bounded(node, 0, &mut out);
+    out
+}
+
+fn collect_ids_bounded(node: &HmiNode, depth: usize, out: &mut Vec<String>) {
+    out.push(node.id.clone());
+    if depth >= MAX_HMI_DEPTH {
+        return;
+    }
     if let HmiNodeKind::Group { children, .. } = &node.kind {
         for c in children {
-            out.extend(collect_ids(c));
+            collect_ids_bounded(c, depth + 1, out);
         }
     }
-    out
+}
+
+fn max_depth(node: &HmiNode, depth: usize) -> usize {
+    if depth > MAX_HMI_DEPTH {
+        return depth;
+    }
+    match &node.kind {
+        HmiNodeKind::Group { children, .. } => children
+            .iter()
+            .map(|c| max_depth(c, depth + 1))
+            .max()
+            .unwrap_or(depth),
+        _ => depth,
+    }
 }
 
 /// Every variable a document references (bindings, actions, trend series)
@@ -651,12 +713,18 @@ pub fn hmi_nav_targets(doc: &HmiDoc) -> Vec<(String, String)> {
 }
 
 fn walk(node: &HmiNode, f: &mut impl FnMut(&HmiNode)) {
-    f(node);
-    if let HmiNodeKind::Group { children, .. } = &node.kind {
-        for c in children {
-            walk(c, f);
+    fn inner(node: &HmiNode, depth: usize, f: &mut impl FnMut(&HmiNode)) {
+        f(node);
+        if depth >= MAX_HMI_DEPTH {
+            return;
+        }
+        if let HmiNodeKind::Group { children, .. } = &node.kind {
+            for c in children {
+                inner(c, depth + 1, f);
+            }
         }
     }
+    inner(node, 0, f);
 }
 
 /// One structural finding. `severity` mirrors CheckDiagnostic's vocabulary
@@ -722,6 +790,21 @@ pub fn validate_hmi(doc: &HmiDoc) -> Vec<HmiIssue> {
     let mut issues = Vec::new();
     if !matches!(doc.root.kind, HmiNodeKind::Group { .. }) {
         issues.push(err(Some(&doc.root.id), "root node must be a group"));
+    }
+    if doc.grid.w == 0 || doc.grid.h == 0 || doc.grid.snap == 0 {
+        issues.push(err(
+            None,
+            format!(
+                "grid dimensions and snap must be > 0 (got {}x{}, snap={})",
+                doc.grid.w, doc.grid.h, doc.grid.snap
+            ),
+        ));
+    }
+    if max_depth(&doc.root, 0) > MAX_HMI_DEPTH {
+        issues.push(err(
+            Some(&doc.root.id),
+            format!("group nesting exceeds maximum depth ({MAX_HMI_DEPTH})"),
+        ));
     }
     if doc.title.trim().is_empty() {
         issues.push(warn(None, "screen has no title"));
@@ -795,22 +878,29 @@ pub fn validate_hmi(doc: &HmiDoc) -> Vec<HmiIssue> {
             ));
         }
         for (gesture, a) in &n.action {
-            if let HmiAction::SetValue {
-                min: Some(lo),
-                max: Some(hi),
-                ..
-            }
-            | HmiAction::Increment {
-                min: Some(lo),
-                max: Some(hi),
-                ..
-            } = a
-            {
-                if lo > hi {
+            if let HmiAction::Write { value, .. } = a {
+                if !value.is_finite() {
                     issues.push(err(
                         Some(&n.id),
-                        format!("action '{gesture}': min {lo} > max {hi}"),
+                        format!("action '{gesture}': write value must be finite"),
                     ));
+                }
+            }
+            if let HmiAction::SetValue { min, max, .. } | HmiAction::Increment { min, max, .. } = a
+            {
+                if min.is_some_and(|v| !v.is_finite()) || max.is_some_and(|v| !v.is_finite()) {
+                    issues.push(err(
+                        Some(&n.id),
+                        format!("action '{gesture}': min/max bounds must be finite"),
+                    ));
+                }
+                if let (Some(lo), Some(hi)) = (min, max) {
+                    if lo > hi {
+                        issues.push(err(
+                            Some(&n.id),
+                            format!("action '{gesture}': min {lo} > max {hi}"),
+                        ));
+                    }
                 }
             }
             if let HmiAction::Increment { step, .. } = a {
@@ -822,10 +912,15 @@ pub fn validate_hmi(doc: &HmiDoc) -> Vec<HmiIssue> {
                 }
             }
             if let HmiAction::Pulse { ms, .. } = a {
-                // The runtime holds the value high for the whole window
-                // (the reset is server-side by contract) — a multi-second
-                // "pulse" is almost always a mis-modelled toggle.
-                if *ms > 10_000 {
+                if *ms == 0 {
+                    issues.push(err(
+                        Some(&n.id),
+                        format!("action '{gesture}': pulse duration ms must be > 0"),
+                    ));
+                } else if *ms > 10_000 {
+                    // The runtime holds the value high for the whole window
+                    // (the reset is server-side by contract) — a multi-second
+                    // "pulse" is almost always a mis-modelled toggle.
                     issues.push(warn(
                         Some(&n.id),
                         format!(
@@ -843,6 +938,15 @@ pub fn validate_hmi(doc: &HmiDoc) -> Vec<HmiIssue> {
                     issues.push(err(
                         Some(&n.id),
                         format!("bind '{prop}': map entry #{i} has empty out"),
+                    ));
+                }
+                if entry.eq.is_some_and(|v| !v.is_finite())
+                    || entry.min.is_some_and(|v| !v.is_finite())
+                    || entry.max.is_some_and(|v| !v.is_finite())
+                {
+                    issues.push(err(
+                        Some(&n.id),
+                        format!("bind '{prop}': map entry #{i} thresholds must be finite"),
                     ));
                 }
                 if let (Some(lo), Some(hi)) = (entry.min, entry.max) {
@@ -1451,5 +1555,70 @@ mod tests {
         .unwrap();
         let vars: Vec<String> = hmi_variables(&doc).into_iter().map(|(_, v)| v).collect();
         assert_eq!(vars, vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn validates_zero_grid_pulse_and_excessive_nesting_depth() {
+        let mut doc = empty_hmi("Bad");
+        doc.grid = HmiGrid {
+            w: 0,
+            h: 800,
+            snap: 0,
+        };
+        let mut btn = node("b", HmiNodeKind::Button { label: "Go".into() });
+        btn.action.insert(
+            "tap".into(),
+            HmiAction::Pulse {
+                variable: "cmd".into(),
+                ms: 0,
+                confirm: true,
+            },
+        );
+        apply_hmi_ops(
+            &mut doc,
+            &[HmiOp::AddNode {
+                parent: None,
+                node: btn,
+                index: None,
+            }],
+        )
+        .unwrap();
+        let issues = validate_hmi(&doc);
+        assert!(issues.iter().any(|i| i.message.contains("grid dimensions")));
+        assert!(issues.iter().any(|i| i.message.contains("pulse duration")));
+
+        // Nesting beyond MAX_HMI_DEPTH must be rejected by apply_hmi_ops.
+        let mut deep = empty_hmi("Deep");
+        let mut parent = "root".to_string();
+        for i in 0..MAX_HMI_DEPTH {
+            let id = format!("g{i}");
+            let g = node(
+                &id,
+                HmiNodeKind::Group {
+                    layout: HmiLayout::Absolute,
+                    gap: 0,
+                    children: vec![],
+                },
+            );
+            apply_hmi_ops(
+                &mut deep,
+                &[HmiOp::AddNode {
+                    parent: Some(parent.clone()),
+                    node: g,
+                    index: None,
+                }],
+            )
+            .unwrap();
+            parent = id;
+        }
+        let overflow = apply_hmi_ops(
+            &mut deep,
+            &[HmiOp::AddNode {
+                parent: Some(parent),
+                node: node("leaf", HmiNodeKind::Alarmbar {}),
+                index: None,
+            }],
+        );
+        assert!(overflow.is_err());
     }
 }

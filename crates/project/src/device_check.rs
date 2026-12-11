@@ -105,6 +105,15 @@ pub fn validate_devices(devices: &[Device]) -> Vec<DeviceIssue> {
             }
         }
         let names = device.config.channel_names();
+        for (idx, name) in names.iter().enumerate() {
+            if name.trim().is_empty() {
+                issues.push(DeviceIssue {
+                    device: device.name.clone(),
+                    channel: String::new(),
+                    message: format!("channel #{idx} has an empty name"),
+                });
+            }
+        }
         for dup in duplicate_channel_names(names.iter().map(String::as_str)) {
             let count = names.iter().filter(|n| **n == dup).count();
             issues.push(DeviceIssue {
@@ -132,20 +141,13 @@ pub fn validate_devices(devices: &[Device]) -> Vec<DeviceIssue> {
             validate_modbus_device(&device.name, cfg, &mut issues);
         }
         if let ProtocolConfig::Ethercat(cfg) = &device.config {
-            if !is_ethercat_sim_nic(&cfg.nic) {
-                for ch in &cfg.channels {
-                    if let Some(problem) = pdi_bit_offset_problem(ch.pdi_bit_offset) {
-                        issues.push(DeviceIssue {
-                            device: device.name.clone(),
-                            channel: ch.name.clone(),
-                            message: format!(
-                                "channel '{}': {problem} - a real-bus connect refuses this channel",
-                                ch.name
-                            ),
-                        });
-                    }
-                }
-            }
+            validate_ethercat_device(&device.name, cfg, &mut issues);
+        }
+        if let ProtocolConfig::Opcua(cfg) = &device.config {
+            validate_opcua_device(&device.name, cfg, &mut issues);
+        }
+        if let ProtocolConfig::Canopen(cfg) = &device.config {
+            validate_canopen_device(&device.name, cfg, &mut issues);
         }
     }
     // Check for two Modbus RTU devices opening the same serial port —
@@ -196,6 +198,13 @@ fn validate_modbus_device(
                 "slave_id={} is outside unicast Modbus range 1..=247",
                 cfg.slave_id
             ),
+        });
+    }
+    if cfg.poll_interval_ms == 0 {
+        issues.push(DeviceIssue {
+            device: device_name.into(),
+            channel: String::new(),
+            message: "poll_interval_ms must be at least 1 ms".into(),
         });
     }
     if cfg.timeout_ms == Some(0) {
@@ -309,6 +318,177 @@ fn validate_modbus_device(
                         ch.name
                     ),
                 });
+            }
+        }
+        if let Some(crate::types::ModbusFailsafe::Value { value }) = ch.failsafe {
+            if !value.is_finite() {
+                issues.push(DeviceIssue {
+                    device: device_name.into(),
+                    channel: ch.name.clone(),
+                    message: format!(
+                        "channel '{}' has non-finite failsafe value ({value})",
+                        ch.name
+                    ),
+                });
+            }
+        }
+    }
+}
+
+fn validate_ethercat_device(
+    device_name: &str,
+    cfg: &crate::types::EthercatConfig,
+    issues: &mut Vec<DeviceIssue>,
+) {
+    if cfg.cycle_us == 0 {
+        issues.push(DeviceIssue {
+            device: device_name.into(),
+            channel: String::new(),
+            message: "cycle_us must be at least 1 µs".into(),
+        });
+    }
+    for ch in &cfg.channels {
+        if ch.bit_length == 0 {
+            issues.push(DeviceIssue {
+                device: device_name.into(),
+                channel: ch.name.clone(),
+                message: format!("channel '{}' bit_length must be > 0", ch.name),
+            });
+        }
+        if !is_ethercat_sim_nic(&cfg.nic) {
+            if let Some(problem) = pdi_bit_offset_problem(ch.pdi_bit_offset) {
+                issues.push(DeviceIssue {
+                    device: device_name.into(),
+                    channel: ch.name.clone(),
+                    message: format!(
+                        "channel '{}': {problem} - a real-bus connect refuses this channel",
+                        ch.name
+                    ),
+                });
+            }
+        }
+    }
+}
+
+fn validate_opcua_device(
+    device_name: &str,
+    cfg: &crate::types::OpcuaConfig,
+    issues: &mut Vec<DeviceIssue>,
+) {
+    if cfg.endpoint_url.trim().is_empty() {
+        issues.push(DeviceIssue {
+            device: device_name.into(),
+            channel: String::new(),
+            message: "OPC UA endpoint_url must not be empty".into(),
+        });
+    }
+    if cfg.poll_interval_ms == 0 {
+        issues.push(DeviceIssue {
+            device: device_name.into(),
+            channel: String::new(),
+            message: "poll_interval_ms must be at least 1 ms".into(),
+        });
+    }
+    for ch in &cfg.channels {
+        if ch.node_id.trim().is_empty() {
+            issues.push(DeviceIssue {
+                device: device_name.into(),
+                channel: ch.name.clone(),
+                message: format!("channel '{}' node_id must not be empty", ch.name),
+            });
+        }
+        if let Some(val) = ch.failsafe {
+            if !val.is_finite() {
+                issues.push(DeviceIssue {
+                    device: device_name.into(),
+                    channel: ch.name.clone(),
+                    message: format!(
+                        "channel '{}' has non-finite failsafe value ({val})",
+                        ch.name
+                    ),
+                });
+            }
+        }
+    }
+}
+
+fn canopen_type_byte_len(dt: crate::types::CanopenDataType) -> usize {
+    use crate::types::CanopenDataType as T;
+    match dt {
+        T::Bool | T::I8 | T::U8 => 1,
+        T::I16 | T::U16 => 2,
+        T::I32 | T::U32 | T::F32 => 4,
+    }
+}
+
+fn validate_canopen_device(
+    device_name: &str,
+    cfg: &crate::types::CanopenConfig,
+    issues: &mut Vec<DeviceIssue>,
+) {
+    use crate::types::CanopenTransport;
+    if cfg.interface.trim().is_empty() {
+        issues.push(DeviceIssue {
+            device: device_name.into(),
+            channel: String::new(),
+            message: "CANopen interface must not be empty".into(),
+        });
+    }
+    if cfg.node_id == 0 || cfg.node_id > 127 {
+        issues.push(DeviceIssue {
+            device: device_name.into(),
+            channel: String::new(),
+            message: format!(
+                "node_id={} is outside valid CANopen range 1..=127",
+                cfg.node_id
+            ),
+        });
+    }
+    if cfg.poll_interval_ms == 0 {
+        issues.push(DeviceIssue {
+            device: device_name.into(),
+            channel: String::new(),
+            message: "poll_interval_ms must be at least 1 ms".into(),
+        });
+    }
+    for ch in &cfg.channels {
+        if let Some(val) = ch.failsafe {
+            if !val.is_finite() {
+                issues.push(DeviceIssue {
+                    device: device_name.into(),
+                    channel: ch.name.clone(),
+                    message: format!(
+                        "channel '{}' has non-finite failsafe value ({val})",
+                        ch.name
+                    ),
+                });
+            }
+        }
+        match ch.transport {
+            CanopenTransport::Sdo => {}
+            CanopenTransport::Tpdo { slot, byte_offset }
+            | CanopenTransport::Rpdo { slot, byte_offset } => {
+                if !(1..=4).contains(&slot) {
+                    issues.push(DeviceIssue {
+                        device: device_name.into(),
+                        channel: ch.name.clone(),
+                        message: format!(
+                            "channel '{}' PDO slot={slot} is outside valid range 1..=4",
+                            ch.name
+                        ),
+                    });
+                }
+                let end = usize::from(byte_offset) + canopen_type_byte_len(ch.data_type);
+                if end > 8 {
+                    issues.push(DeviceIssue {
+                        device: device_name.into(),
+                        channel: ch.name.clone(),
+                        message: format!(
+                            "channel '{}' PDO payload bytes {}..{end} exceed 8-byte CAN frame",
+                            ch.name, byte_offset
+                        ),
+                    });
+                }
             }
         }
     }

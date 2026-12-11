@@ -139,7 +139,7 @@ async fn main() -> anyhow::Result<()> {
             // library/ to ~/.local/share/ia2/library so a server
             // started from any CWD still has the registry. Without
             // this, `cs library import` 404s after a standard install.
-            let home = std::env::var_os("HOME").map(PathBuf::from)?;
+            let home = project::home_dir()?;
             let installed = home.join(".local/share/ia2/library");
             installed.is_dir().then_some(installed)
         });
@@ -502,6 +502,7 @@ async fn main() -> anyhow::Result<()> {
             .as_deref(),
     );
 
+    let state_for_shutdown = state.clone();
     // Same-origin requests only (plus any `--allow-origin`), and loopback
     // `Host` names only when bound to loopback: see `guard.rs`. The panic
     // catcher sits inside the guard so the 500 it produces still carries the
@@ -525,8 +526,49 @@ async fn main() -> anyhow::Result<()> {
     // overlay. Cheap (one mutex peek + maybe one broadcast send).
     tokio::spawn(agent_watchdog(state_for_watchdog));
 
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    // Cleanly stop any running PLC program (running its failsafe sweep) and
+    // terminate all active SSH edge tunnels before process exit.
+    tracing::info!("server shutting down — stopping active program and edge tunnels");
+    if let Some(rp) = state_for_shutdown.program.lock().take() {
+        rp.handle.stop();
+        state_for_shutdown.retire(rp.handle);
+    }
+    if let Err(busy) = state_for_shutdown
+        .wait_until_drained(std::time::Duration::from_secs(5))
+        .await
+    {
+        tracing::warn!(
+            busy,
+            "timed out waiting for PLC program teardown during shutdown"
+        );
+    }
+    state_for_shutdown.attachments.detach_all();
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                let _ = sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
 
 /// Trailing edge of the agent-activity flag. Runs forever; cheap; the

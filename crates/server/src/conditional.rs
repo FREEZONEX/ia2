@@ -103,30 +103,44 @@ pub fn require_match(path: &Path, headers: &HeaderMap) -> Result<(), ApiError> {
 
 pub fn check(path: &Path, headers: &HeaderMap) -> Result<(), ApiError> {
     let (current, exists) = version(path)?;
-    if let Some(value) = headers.get(header::IF_MATCH) {
-        let text = value
-            .to_str()
-            .map_err(|_| ApiError::BadRequest("invalid If-Match".into()))?;
+    let if_match_values: Vec<&str> = headers
+        .get_all(header::IF_MATCH)
+        .iter()
+        .map(|v| {
+            v.to_str()
+                .map_err(|_| ApiError::BadRequest("invalid If-Match".into()))
+        })
+        .collect::<Result<_, _>>()?;
+    if !if_match_values.is_empty() {
         // Strong comparison only: weak validators must never authorize writes.
-        let matches = if text.trim() == "*" {
-            exists
-        } else {
-            text.split(',').any(|v| v.trim() == current)
-        };
+        let matches = if_match_values.iter().any(|text| {
+            if text.trim() == "*" {
+                exists
+            } else {
+                text.split(',').any(|v| v.trim() == current)
+            }
+        });
         if !matches {
             return Err(ApiError::PreconditionFailed);
         }
     }
-    if let Some(value) = headers.get(header::IF_NONE_MATCH) {
-        let text = value
-            .to_str()
-            .map_err(|_| ApiError::BadRequest("invalid If-None-Match".into()))?;
-        let matches = if text.trim() == "*" {
-            exists
-        } else {
-            text.split(',')
-                .any(|v| v.trim().strip_prefix("W/").unwrap_or(v.trim()) == current)
-        };
+    let if_none_match_values: Vec<&str> = headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .map(|v| {
+            v.to_str()
+                .map_err(|_| ApiError::BadRequest("invalid If-None-Match".into()))
+        })
+        .collect::<Result<_, _>>()?;
+    if !if_none_match_values.is_empty() {
+        let matches = if_none_match_values.iter().any(|text| {
+            if text.trim() == "*" {
+                exists
+            } else {
+                text.split(',')
+                    .any(|v| v.trim().strip_prefix("W/").unwrap_or(v.trim()) == current)
+            }
+        });
         if matches {
             return Err(ApiError::PreconditionFailed);
         }

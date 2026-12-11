@@ -82,12 +82,6 @@ fn write_atomic_with(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?
         .to_string_lossy()
         .into_owned();
-    let tmp = dir.join(format!(
-        ".{name}.{}.{}.tmp",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -96,8 +90,26 @@ fn write_atomic_with(
         options.mode(0o600);
     }
     // Only clean up a temporary we created, never a pre-existing file or
-    // symlink at this name. In particular, do not truncate through a link.
-    let mut file = options.open(&tmp)?;
+    // symlink at this name. Retry on AlreadyExists in case a stale `.tmp`
+    // from a prior recycled PID happens to share the sequence number.
+    let (tmp, mut file) = {
+        let mut attempt = 0u32;
+        loop {
+            let candidate = dir.join(format!(
+                ".{name}.{}.{}.tmp",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            match options.open(&candidate) {
+                Ok(file) => break (candidate, file),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 64 => {
+                    attempt += 1;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    };
     let written = (|| {
         stage(WriteStage::Write)?;
         file.write_all(contents)?;

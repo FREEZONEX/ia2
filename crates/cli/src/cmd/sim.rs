@@ -240,7 +240,7 @@ pub(crate) fn cmd_sim_run(client: &Client, args: &SimArgs<'_>, json: bool) -> Re
     }
 
     // Start the program (unless the caller is attaching to a run they
-    // already started).
+    // already started). Guard cleanup so even an infra error stops the run.
     if !args.no_run {
         let body = match args.program {
             Some(p) => serde_json::json!({ "kind": "isolated", "program": p }),
@@ -249,25 +249,40 @@ pub(crate) fn cmd_sim_run(client: &Client, args: &SimArgs<'_>, json: bool) -> Re
         client.post("/api/run", &body)?;
     }
 
+    struct StopOnDrop<'a> {
+        client: &'a Client,
+        active: bool,
+    }
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            if self.active {
+                let _ = self.client.post("/api/stop", &serde_json::json!({}));
+            }
+        }
+    }
+    let _stop_guard = StopOnDrop {
+        client,
+        active: !args.keep_running && !args.no_run,
+    };
+
     let started = std::time::Instant::now();
     let mut failures: Vec<String> = Vec::new();
 
     for (i, step) in scenario.steps.iter().enumerate() {
         let n = i + 1;
-        let outcome = run_step(client, step, n, &mut trace);
-        match outcome {
+        match run_step(client, step, n, &mut trace) {
             Ok(desc) => eprintln!("  ✓ step {n}: {desc}"),
-            Err(msg) => {
+            Err(StepError::Assertion(msg)) => {
                 eprintln!("  ✗ step {n}: {msg}");
                 failures.push(format!("step {n}: {msg}"));
                 break; // later steps depend on earlier state — stop here
             }
+            Err(StepError::Fatal(err)) => {
+                return Err(err.context(format!("step {n}")));
+            }
         }
     }
-
-    if !args.keep_running && !args.no_run {
-        let _ = client.post("/api/stop", &serde_json::json!({}));
-    }
+    drop(_stop_guard);
 
     let passed = failures.is_empty();
     if json {
@@ -293,13 +308,20 @@ pub(crate) fn cmd_sim_run(client: &Client, args: &SimArgs<'_>, json: bool) -> Re
     Ok(if passed { 0 } else { 1 })
 }
 
-/// One step. Ok(human description) / Err(failure message).
+enum StepError {
+    /// A scenario expectation failed (exit code 1).
+    Assertion(String),
+    /// An API, transport, usage, or trace-I/O error (propagates exit code 2/3).
+    Fatal(anyhow::Error),
+}
+
+/// One step. Ok(human description) / Err(StepError).
 fn run_step(
     client: &Client,
     step: &Step,
     n: usize,
     trace: &mut Option<std::fs::File>,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<String, StepError> {
     if let Some(ms) = step.wait_ms {
         std::thread::sleep(std::time::Duration::from_millis(ms));
         return Ok(format!("wait {ms}ms"));
@@ -307,13 +329,15 @@ fn run_step(
     if let Some(set) = &step.set {
         let raw = toml_value_string(&set.value);
         let encoded = super::runtime::parse_value(client, &set.var, &raw)
-            .map_err(|e| format!("set {}: {e:#}", set.var))?;
+            .with_context(|| format!("set {}", set.var))
+            .map_err(StepError::Fatal)?;
         client
             .post(
                 &format!("/api/runtime/variables/{}", url_encode(&set.var)),
                 &serde_json::json!({ "value": encoded }),
             )
-            .map_err(|e| format!("set {}: {e:#}", set.var))?;
+            .with_context(|| format!("set {}", set.var))
+            .map_err(StepError::Fatal)?;
         return Ok(format!("set {} := {raw}", set.var));
     }
     if let Some(exp) = &step.expect {
@@ -321,7 +345,8 @@ fn run_step(
         let mut last: Option<f64> = None;
         loop {
             let val = read_var(client, &exp.var, trace, n)
-                .map_err(|e| format!("expect {}: {e:#}", exp.var))?;
+                .with_context(|| format!("expect {}", exp.var))
+                .map_err(StepError::Fatal)?;
             if let Some(v) = val {
                 last = Some(v);
                 if exp.op.eval(v, exp.value) {
@@ -335,33 +360,15 @@ fn run_step(
             if std::time::Instant::now() >= deadline {
                 let observed = match last {
                     Some(v) => v.to_string(),
-                    None => {
-                        let available = snapshot_var_names(client);
-                        if available.is_empty() {
-                            "nothing (variable absent from snapshot)".into()
-                        } else {
-                            let shown: Vec<&str> =
-                                available.iter().take(12).map(String::as_str).collect();
-                            let more = if available.len() > 12 {
-                                format!(", … (+{} more)", available.len() - 12)
-                            } else {
-                                String::new()
-                            };
-                            format!(
-                                "nothing (variable absent from snapshot; available: {}{})",
-                                shown.join(", "),
-                                more
-                            )
-                        }
-                    }
+                    None => describe_absent_var(client),
                 };
-                return Err(format!(
+                return Err(StepError::Assertion(format!(
                     "expected {} {} within {}ms — last observed {}",
                     exp.var,
                     exp.op.describe(exp.value),
                     exp.within_ms,
                     observed,
-                ));
+                )));
             }
             std::thread::sleep(std::time::Duration::from_millis(POLL_MS));
         }
@@ -369,20 +376,31 @@ fn run_step(
     if let Some(never) = &step.expect_never {
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_millis(never.during_ms);
+        let mut observed_any = false;
         loop {
             let val = read_var(client, &never.var, trace, n)
-                .map_err(|e| format!("expect_never {}: {e:#}", never.var))?;
+                .with_context(|| format!("expect_never {}", never.var))
+                .map_err(StepError::Fatal)?;
             if let Some(v) = val {
+                observed_any = true;
                 if never.op.eval(v, never.value) {
-                    return Err(format!(
+                    return Err(StepError::Assertion(format!(
                         "{} {} observed (value {v}) inside the {}ms window",
                         never.var,
                         never.op.describe(never.value),
                         never.during_ms,
-                    ));
+                    )));
                 }
             }
             if std::time::Instant::now() >= deadline {
+                if !observed_any {
+                    return Err(StepError::Assertion(format!(
+                        "expect_never {} never observed any sample during {}ms — {}",
+                        never.var,
+                        never.during_ms,
+                        describe_absent_var(client),
+                    )));
+                }
                 return Ok(format!(
                     "{} never {} for {}ms",
                     never.var,
@@ -400,7 +418,8 @@ fn run_step(
         loop {
             let states = client
                 .get("/api/runtime/alarms")
-                .map_err(|e| format!("expect_alarm {}: {e:#}", alarm.id))?;
+                .with_context(|| format!("expect_alarm {}", alarm.id))
+                .map_err(StepError::Fatal)?;
             let found = states
                 .as_array()
                 .and_then(|a| {
@@ -419,7 +438,7 @@ fn run_step(
                 }
             }
             if std::time::Instant::now() >= deadline {
-                return Err(format!(
+                return Err(StepError::Assertion(format!(
                     "alarm {} did not become {} within {}ms{}",
                     alarm.id,
                     if alarm.active { "active" } else { "inactive" },
@@ -429,7 +448,7 @@ fn run_step(
                     } else {
                         " (id not defined in alarms.toml?)"
                     },
-                ));
+                )));
             }
             std::thread::sleep(std::time::Duration::from_millis(POLL_MS));
         }
@@ -441,7 +460,8 @@ fn run_step(
         }
         client
             .post("/api/runtime/inject-scan-stall", &body)
-            .map_err(|e| format!("inject: {e:#}"))?;
+            .context("inject")
+            .map_err(StepError::Fatal)?;
         return Ok(format!(
             "inject scan stall {}ms x {}",
             inj.scan_stall_ms,
@@ -451,10 +471,11 @@ fn run_step(
         ));
     }
     if let Some(wd) = &step.expect_watchdog {
-        let read_tripped = || -> std::result::Result<bool, String> {
+        let read_tripped = || -> std::result::Result<bool, StepError> {
             let status = client
                 .get("/api/runtime/status")
-                .map_err(|e| format!("expect_watchdog: {e:#}"))?;
+                .context("expect_watchdog")
+                .map_err(StepError::Fatal)?;
             // A missing field must FAIL, not read as `false`. Against a
             // runtime that predates the latch, `unwrap_or(false)` turned
             // `tripped = false` into a hollow pass: the negative control
@@ -463,11 +484,13 @@ fn run_step(
                 .get("watchdog_tripped")
                 .and_then(|v| v.as_bool())
                 .ok_or_else(|| {
-                    "expect_watchdog: /api/runtime/status carries no boolean \
-                     `watchdog_tripped` — this runtime predates the watchdog \
-                     latch, so the step cannot be evaluated (upgrade the \
-                     runtime, or drop the step)"
-                        .to_string()
+                    StepError::Assertion(
+                        "expect_watchdog: /api/runtime/status carries no boolean \
+                         `watchdog_tripped` — this runtime predates the watchdog \
+                         latch, so the step cannot be evaluated (upgrade the \
+                         runtime, or drop the step)"
+                            .to_string(),
+                    )
                 })?;
             // Nothing running ⇒ the latch means nothing. Without this a
             // scenario whose program never started still "passed" its
@@ -477,10 +500,12 @@ fn run_step(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if !running {
-                return Err("expect_watchdog: no program is running — the \
-                            watchdog state is not meaningful (did the program \
-                            fail to start?)"
-                    .to_string());
+                return Err(StepError::Assertion(
+                    "expect_watchdog: no program is running — the \
+                     watchdog state is not meaningful (did the program \
+                     fail to start?)"
+                        .to_string(),
+                ));
             }
             Ok(tripped)
         };
@@ -498,11 +523,11 @@ fn run_step(
             loop {
                 let now = read_tripped()?;
                 if now != wd.tripped {
-                    return Err(format!(
+                    return Err(StepError::Assertion(format!(
                         "watchdog became {} inside the {during_ms}ms window (required: stays {})",
                         word(now),
                         word(wd.tripped),
-                    ));
+                    )));
                 }
                 if std::time::Instant::now() >= deadline {
                     return Ok(format!("watchdog {} for {during_ms}ms", word(wd.tripped)));
@@ -519,10 +544,10 @@ fn run_step(
                 return Ok(format!("watchdog {}", word(wd.tripped)));
             }
             if std::time::Instant::now() >= deadline {
-                return Err(format!(
+                return Err(StepError::Assertion(format!(
                     "watchdog_tripped stayed {last} for {within_ms}ms (expected {})",
                     wd.tripped
-                ));
+                )));
             }
             std::thread::sleep(std::time::Duration::from_millis(POLL_MS));
         }
@@ -533,19 +558,28 @@ fn run_step(
         loop {
             let status = client
                 .get("/api/runtime/status")
-                .map_err(|e| format!("expect_fault: {e:#}"))?;
+                .context("expect_fault")
+                .map_err(StepError::Fatal)?;
             let running = status
                 .get("running")
                 .and_then(|v| v.as_bool())
-                .ok_or_else(|| "expect_fault: status carries no boolean running".to_string())?;
+                .ok_or_else(|| {
+                    StepError::Assertion("expect_fault: status carries no boolean running".into())
+                })?;
             let error = match status.get("last_error") {
                 Some(serde_json::Value::Null) => None,
                 Some(serde_json::Value::String(s)) => Some(s.as_str()),
-                _ => return Err("expect_fault: status carries no string/null last_error".into()),
+                _ => {
+                    return Err(StepError::Assertion(
+                        "expect_fault: status carries no string/null last_error".into(),
+                    ))
+                }
             };
             if let Some(file) = trace {
                 let line = serde_json::json!({"step": n, "status": status});
-                writeln!(file, "{line}").map_err(|e| format!("trace: {e}"))?;
+                writeln!(file, "{line}")
+                    .context("writing trace file")
+                    .map_err(StepError::Fatal)?;
             }
             if !running && error.is_some_and(|message| message.contains(&expected.contains)) {
                 return Ok(format!(
@@ -554,12 +588,34 @@ fn run_step(
                 ));
             }
             if std::time::Instant::now() >= deadline {
-                return Err(format!("expected stopped runtime with fault containing {:?}; running={running}, last_error={error:?}", expected.contains));
+                return Err(StepError::Assertion(format!(
+                    "expected stopped runtime with fault containing {:?}; running={running}, last_error={error:?}",
+                    expected.contains
+                )));
             }
             std::thread::sleep(std::time::Duration::from_millis(POLL_MS));
         }
     }
-    Err("empty step (write one of: wait_ms / set / expect / expect_never / expect_alarm / inject / expect_watchdog / expect_fault)".into())
+    Err(StepError::Assertion("empty step (write one of: wait_ms / set / expect / expect_never / expect_alarm / inject / expect_watchdog / expect_fault)".into()))
+}
+
+fn describe_absent_var(client: &Client) -> String {
+    let available = snapshot_var_names(client);
+    if available.is_empty() {
+        "nothing (variable absent from snapshot)".into()
+    } else {
+        let shown: Vec<&str> = available.iter().take(12).map(String::as_str).collect();
+        let more = if available.len() > 12 {
+            format!(", … (+{} more)", available.len() - 12)
+        } else {
+            String::new()
+        };
+        format!(
+            "nothing (variable absent from snapshot; available: {}{})",
+            shown.join(", "),
+            more
+        )
+    }
 }
 
 /// Read one variable's numeric value off /api/runtime/snapshot, and
@@ -573,11 +629,12 @@ fn read_var(
 ) -> Result<Option<f64>> {
     let snap = client.get("/api/runtime/snapshot")?;
     if let Some(f) = trace.as_mut() {
-        let _ = writeln!(
+        writeln!(
             f,
             "{}",
             serde_json::json!({ "step": step, "snapshot": &snap })
-        );
+        )
+        .context("writing trace file")?;
     }
     let Some(vars) = snap.get("vars").and_then(|v| v.as_array()) else {
         return Ok(None);
@@ -608,12 +665,32 @@ fn snapshot_var_names(client: &Client) -> Vec<String> {
     names
 }
 
-/// Snapshot var → f64, from the display string (BOOL TRUE/FALSE,
-/// `16#` hex, plain decimal) — the same decode surface `cs` uses for
-/// force typing.
+/// Snapshot var → f64. Prefers the raw VM slot `bits` decoded through
+/// `ironplc_bridge::monitor::typed_value` (never losing precision or trusting
+/// formatted display strings), falling back to `value` only when `bits` is
+/// absent (older snapshots / unit fixtures).
 fn numeric_value(var: &serde_json::Value) -> Option<f64> {
-    let display = var.get("value").and_then(|v| v.as_str())?;
     let type_name = var.get("type_name").and_then(|v| v.as_str()).unwrap_or("");
+    let display = var.get("value").and_then(|v| v.as_str()).unwrap_or("");
+    if let Some(bits) = var
+        .get("bits")
+        .and_then(|b| b.as_u64().or_else(|| b.as_i64().map(|v| v as u64)))
+    {
+        if type_name.eq_ignore_ascii_case("REAL") {
+            return Some(f32::from_bits(bits as u32) as f64);
+        }
+        if type_name.eq_ignore_ascii_case("LREAL") {
+            return Some(f64::from_bits(bits));
+        }
+        match ironplc_bridge::monitor::typed_value(type_name, bits, display) {
+            serde_json::Value::Bool(b) => return Some(if b { 1.0 } else { 0.0 }),
+            serde_json::Value::Number(n) => return n.as_f64(),
+            _ => {}
+        }
+    }
+    if display.is_empty() {
+        return None;
+    }
     if type_name.eq_ignore_ascii_case("BOOL") {
         return Some(if display.eq_ignore_ascii_case("TRUE") {
             1.0
@@ -664,8 +741,19 @@ fn validate(s: &Scenario) -> Result<()> {
             );
         }
         if let Some(e) = &step.expect {
+            if !e.value.is_finite() {
+                bail!("step {}: expect.value must be finite", i + 1);
+            }
             if matches!(e.op, CmpOp::IsTrue | CmpOp::IsFalse) && e.value != 0.0 {
                 bail!("step {}: `{:?}` takes no value", i + 1, e.op);
+            }
+        }
+        if let Some(nv) = &step.expect_never {
+            if !nv.value.is_finite() {
+                bail!("step {}: expect_never.value must be finite", i + 1);
+            }
+            if matches!(nv.op, CmpOp::IsTrue | CmpOp::IsFalse) && nv.value != 0.0 {
+                bail!("step {}: `{:?}` takes no value", i + 1, nv.op);
             }
         }
         if let Some(w) = &step.expect_watchdog {
@@ -759,5 +847,20 @@ expcet = { var = "x", op = "gt", value = 1.0 }
         assert_eq!(numeric_value(&v), Some(255.0));
         let b = serde_json::json!({ "name": "b", "type_name": "BOOL", "value": "TRUE" });
         assert_eq!(numeric_value(&b), Some(1.0));
+        // Raw IEEE-754 bits take precedence over rounded display strings.
+        let exact = 1.2345679f32;
+        let r = serde_json::json!({
+            "name": "r",
+            "type_name": "REAL",
+            "bits": exact.to_bits() as u64,
+            "value": "1.23"
+        });
+        assert_eq!(numeric_value(&r), Some(exact as f64));
+        // expect_never rejects non-zero value with is_true/is_false.
+        let bad_never: Scenario = toml::from_str(
+            "[[steps]]\nexpect_never = { var = 'x', op = 'is_true', value = 1.0, during_ms = 100 }\n",
+        )
+        .unwrap();
+        assert!(validate(&bad_never).is_err());
     }
 }

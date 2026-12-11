@@ -1060,3 +1060,61 @@ async fn metadata_refusals_are_403_without_cors_and_responses_vary_by_context() 
         }
     }
 }
+
+#[tokio::test]
+async fn preflight_joins_multiple_request_headers_and_document_prefixes_reject_traversal() {
+    let guard = Guard::for_listener(addr("127.0.0.1:3001"))
+        .allow_origin("http://localhost:1420")
+        .unwrap()
+        .allow_document_navigations(&["/", "/hmi"], &["/hmi/"]);
+    let router = app(&guard);
+
+    // Split Access-Control-Request-Headers must be joined rather than truncated to the first.
+    let (status, headers, _) = call(
+        &router,
+        "OPTIONS",
+        "/api/x",
+        &[
+            ("host", "127.0.0.1:3001"),
+            ("origin", "http://localhost:1420"),
+            ("access-control-request-method", "POST"),
+            ("access-control-request-headers", "content-type"),
+            ("access-control-request-headers", "x-ia2-project"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        headers[header::ACCESS_CONTROL_ALLOW_HEADERS],
+        "content-type, x-ia2-project"
+    );
+
+    // Same-origin pass responses still emit Vary: origin when cross-origin policy is configured.
+    let (status, headers, _) = call(&router, "GET", "/api/x", &[("host", "127.0.0.1:3001")]).await;
+    assert_eq!(status, StatusCode::OK);
+    let vary = headers
+        .get_all(header::VARY)
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .collect::<Vec<_>>()
+        .join(",");
+    assert!(vary.split(',').any(|v| v.trim() == "origin"), "{vary}");
+
+    // Dot-segment or percent-encoded traversal under /hmi/ must never pass document navigation.
+    for path in ["/hmi/../api/x", "/hmi/%2e%2e/api/x", "/hmi/%2E%2E/api/x"] {
+        assert_eq!(
+            kind(&run(
+                &guard,
+                Method::GET,
+                path,
+                &[
+                    ("sec-fetch-site", "cross-site"),
+                    ("sec-fetch-mode", "navigate"),
+                    ("sec-fetch-dest", "document"),
+                ]
+            )),
+            Kind::Reject,
+            "{path}"
+        );
+    }
+}

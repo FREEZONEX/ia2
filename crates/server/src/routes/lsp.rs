@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::{Arc, OnceLock};
 
 use axum::{
     extract::ws::{Message, WebSocket, WebSocketUpgrade},
@@ -10,6 +11,16 @@ use axum::{
 use futures_util::{SinkExt, StreamExt as FuturesStreamExt};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::Semaphore;
+
+/// Maximum concurrent `lsp-launcher` child processes so a reconnect loop or
+/// misbehaving browser cannot exhaust process/memory resources on the PLC host.
+const MAX_CONCURRENT_LSP_SESSIONS: usize = 16;
+
+fn lsp_slots() -> &'static Arc<Semaphore> {
+    static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SLOTS.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_LSP_SESSIONS)))
+}
 
 /// Ceiling on one LSP message body from the child. Semantic tokens for a
 /// large POU are measured in kilobytes; 16 MiB is far above anything real and
@@ -38,6 +49,19 @@ fn lsp_launcher_path() -> PathBuf {
 }
 
 async fn handle_lsp_ws(mut socket: WebSocket) {
+    let Ok(_permit) = lsp_slots().clone().try_acquire_owned() else {
+        tracing::warn!(
+            limit = MAX_CONCURRENT_LSP_SESSIONS,
+            "refusing LSP websocket: concurrent session ceiling reached"
+        );
+        let _ = socket
+            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                code: 1013, // try again later
+                reason: "too many concurrent LSP sessions".into(),
+            })))
+            .await;
+        return;
+    };
     let cmd = lsp_launcher_path();
     let mut child = match Command::new(&cmd)
         .stdin(Stdio::piped())

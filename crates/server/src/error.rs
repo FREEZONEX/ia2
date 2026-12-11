@@ -33,6 +33,11 @@ impl From<StoreError> for ApiError {
             StoreError::NotFound(p) => Self::NotFound(format!("project not found: {p}")),
             StoreError::AlreadyExists(p) => Self::Conflict(format!("already exists: {p}")),
             StoreError::InvalidName(n) => Self::BadRequest(format!("invalid name: {n}")),
+            e @ StoreError::InvalidEdgeTarget { .. } => Self::BadRequest(e.to_string()),
+            e @ StoreError::TomlDe(..) => Self::BadRequest(e.to_string()),
+            StoreError::Io(ref err) if err.kind() == std::io::ErrorKind::InvalidInput => {
+                Self::BadRequest(err.to_string())
+            }
             StoreError::PouNotFound(n) => Self::NotFound(format!("POU '{n}' not found")),
             StoreError::HmiNotFound(n) => Self::NotFound(format!("HMI screen '{n}' not found")),
             e @ StoreError::HmiCorrupt(..) => Self::BadRequest(e.to_string()),

@@ -502,6 +502,9 @@ pub async fn close_project(
     State(state): State<AppState>,
     project: ProjectName,
 ) -> Result<Json<RunResponse>, ApiError> {
+    // Serialize against POST /api/run so a concurrent compile cannot launch a
+    // program for a project that is being closed.
+    let _gate = state.run_gate.lock().await;
     // Resolve which project to close — either the named one in the
     // header or the active fallback. Errors out (NoProject) if no
     // project is open. After resolving, stop the runtime if it
@@ -529,11 +532,19 @@ pub async fn close_project(
     // project (or if nothing else is running now) — otherwise leave them
     // so another open project window can keep seeing its own live values.
     if was_running_for_target || state.program.lock().is_none() {
+        // Bump run_epoch BEFORE clearing caches so any trailing snapshot from
+        // the retiring forwarder task is ignored rather than repopulating them.
+        state
+            .run_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         *state.last_snapshot.lock() = None;
         *state.last_error.lock() = None;
         *state.running_info.lock() = None;
         state.historian.clear();
         *state.alarms.lock() = ironplc_bridge::monitor::AlarmEngine::default();
+        if was_running_for_target {
+            let _ = state.event_tx.send(AppEvent::Stopped);
+        }
     }
     state.emit_mutation(target, topic::PROJECT_META, MutationDetail::ProjectClosed);
     Ok(Json(RunResponse { ok: true }))
@@ -778,10 +789,13 @@ pub async fn pou_variables(
     project: ProjectName,
     AxumPath(path): AxumPath<String>,
 ) -> Result<Json<Vec<VariableInfo>>, ApiError> {
-    let source = with_project(&state, &project, |store| {
-        store.read_pou_source(&path).map_err(Into::into)
+    let (source, language) = with_project(&state, &project, |store| {
+        store.with_pou_file(&path, |file, lang| {
+            let src = std::fs::read_to_string(file).map_err(project::StoreError::from)?;
+            Ok((src, lang))
+        })
     })?;
-    Ok(Json(ironplc_bridge::extract_variables(&source)))
+    Ok(Json(ironplc_bridge::extract_symbols(&source, language)))
 }
 
 // ============================================================
@@ -1086,14 +1100,47 @@ pub async fn esi_assemble_device(
         }
 
         // Resolve the project-relative ESI path under the project root,
-        // rejecting traversal outside it.
-        let full = store.root().join(&esi_path);
-        if !full.starts_with(store.root()) {
+        // rejecting absolute paths, dot-dot segments, symlinks, and escapes.
+        let rel = Path::new(&esi_path);
+        if rel.is_absolute()
+            || esi_path.contains('\\')
+            || rel.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
             return Err(ApiError::BadRequest(format!(
                 "ESI path '{esi_path}' escapes the project directory"
             )));
         }
-        let xml = std::fs::read_to_string(&full)
+        let full = store.root().join(rel);
+        let canon_root = std::fs::canonicalize(store.root())
+            .map_err(|e| ApiError::Internal(format!("cannot canonicalize project root: {e}")))?;
+        let canon_full = std::fs::canonicalize(&full)
+            .map_err(|e| ApiError::BadRequest(format!("cannot read ESI file '{esi_path}': {e}")))?;
+        if !canon_full.starts_with(&canon_root) {
+            return Err(ApiError::BadRequest(format!(
+                "ESI path '{esi_path}' escapes the project directory"
+            )));
+        }
+        const MAX_ESI_FILE_BYTES: u64 = 16 * 1024 * 1024;
+        let meta = std::fs::metadata(&canon_full)
+            .map_err(|e| ApiError::BadRequest(format!("cannot stat ESI file '{esi_path}': {e}")))?;
+        if !meta.is_file() {
+            return Err(ApiError::BadRequest(format!(
+                "ESI path '{esi_path}' is not a regular file"
+            )));
+        }
+        if meta.len() > MAX_ESI_FILE_BYTES {
+            return Err(ApiError::PayloadTooLarge(format!(
+                "ESI file '{esi_path}' exceeds {MAX_ESI_FILE_BYTES} bytes"
+            )));
+        }
+        let xml = std::fs::read_to_string(&canon_full)
             .map_err(|e| ApiError::BadRequest(format!("cannot read ESI file '{esi_path}': {e}")))?;
 
         let channels = iomap_ethercat::assemble_channels(&xml, &req.detected)
@@ -1795,6 +1842,15 @@ pub async fn put_alarms(
 ) -> Result<Versioned<RunResponse>, ApiError> {
     let mut seen = std::collections::HashSet::new();
     for def in &config.alarms {
+        if def.id.trim().is_empty() {
+            return Err(ApiError::BadRequest("alarm id must not be empty".into()));
+        }
+        if def.variable.trim().is_empty() {
+            return Err(ApiError::BadRequest(format!(
+                "alarm '{}': variable must not be empty",
+                def.id
+            )));
+        }
         if def.id.starts_with(project::DEVICE_ALARM_PREFIX) {
             return Err(ApiError::BadRequest(format!(
                 "alarm id '{}' uses the reserved device-health prefix '{}'",
@@ -1815,15 +1871,32 @@ pub async fn put_alarms(
                 def.id
             )));
         }
+        if !def.deadband.is_finite() || def.deadband < 0.0 {
+            return Err(ApiError::BadRequest(format!(
+                "alarm '{}': deadband must be finite and >= 0",
+                def.id
+            )));
+        }
         let needs_limit = !matches!(
             def.condition,
             project::AlarmCondition::IsTrue | project::AlarmCondition::IsFalse
         );
-        if needs_limit && def.limit.is_none() {
-            return Err(ApiError::BadRequest(format!(
-                "alarm '{}': condition {:?} needs a `limit`",
-                def.id, def.condition
-            )));
+        if needs_limit {
+            match def.limit {
+                Some(lim) if lim.is_finite() => {}
+                Some(lim) => {
+                    return Err(ApiError::BadRequest(format!(
+                        "alarm '{}': limit ({lim}) must be finite",
+                        def.id
+                    )));
+                }
+                None => {
+                    return Err(ApiError::BadRequest(format!(
+                        "alarm '{}': condition {:?} needs a `limit`",
+                        def.id, def.condition
+                    )));
+                }
+            }
         }
     }
     let response = with_project(&state, &project, |store| {
@@ -1833,9 +1906,11 @@ pub async fn put_alarms(
         // mention `supervision` (an agent editing only `alarms`) must not
         // silently remove a protective `safe_state` the project declared;
         // writing `{"supervision": {"on_loss": "report"}}` is how to drop it.
+        // Propagate errors reading existing alarms.toml rather than silently
+        // discarding a protective `[supervision]` table on parse failure.
         let mut config = config.clone();
         if config.supervision.is_none() {
-            config.supervision = store.read_alarms().ok().and_then(|c| c.supervision);
+            config.supervision = store.read_alarms()?.supervision;
         }
         store.write_alarms(&config)?;
         conditional::written(&file, RunResponse { ok: true })
@@ -2282,7 +2357,7 @@ pub async fn validate_project(
             let declared_names: Vec<String> = store
                 .read_pous()?
                 .iter()
-                .flat_map(|pou| ironplc_bridge::extract_variables(&pou.source))
+                .flat_map(|pou| ironplc_bridge::extract_symbols(&pou.source, pou.language))
                 .map(|v| v.name)
                 .collect();
             let declared: std::collections::HashSet<&str> =
@@ -2425,8 +2500,13 @@ pub async fn project_variables(
 ) -> Result<Json<ProjectVariables>, ApiError> {
     with_project(&state, &project, |store| {
         let mut out = Vec::new();
-        for project::PouFileSource { path, source, .. } in store.read_pous()? {
-            for v in ironplc_bridge::extract_variables(&source) {
+        for project::PouFileSource {
+            path,
+            source,
+            language,
+        } in store.read_pous()?
+        {
+            for v in ironplc_bridge::extract_symbols(&source, language) {
                 out.push(ProjectVariable {
                     file_path: path.clone(),
                     name: v.name,
@@ -2563,7 +2643,7 @@ pub async fn run(
             };
             let devices = store.list_devices()?;
             let iomap = store.read_iomap()?;
-            let alarms = store.read_alarms().map(|c| c.alarms).unwrap_or_default();
+            let alarms = store.read_alarms()?.alarms;
             let specs = devices
                 .into_iter()
                 .map(|d| DeviceSpec {
@@ -2611,17 +2691,30 @@ pub async fn run(
     // spawn.
     let _start = state.run_gate.lock().await;
 
+    // Re-check that the project is still open after compiling unlocked:
+    // a concurrent `close_project` may have removed it while compile ran.
+    if state.projects.lock().get(&project_name).is_none() {
+        return Err(ApiError::NoProject);
+    }
+
     // Stopping returns at once, but the old run's scan thread then still
     // drives outputs safe and shuts its devices down. Starting the new run
     // meanwhile would have it connect to (or write to) devices the old run
     // is still tearing down, and the old run's shutdown could land after the
     // new run's first outputs. The same holds for a run that faulted: it left
     // the slot when the fault was reported, long before its teardown ended.
-    if let Some(old) = state.program.lock().take() {
+    let stopped_old = if let Some(old) = state.program.lock().take() {
         old.handle.stop();
         state.retire(old.handle);
-    }
+        true
+    } else {
+        false
+    };
     if let Err(busy) = state.wait_until_drained(state.run_handover_timeout).await {
+        if stopped_old {
+            *state.running_info.lock() = None;
+            let _ = state.event_tx.send(AppEvent::Stopped);
+        }
         return Err(ApiError::Conflict(format!(
             "the previous run is still shutting down its devices ({busy} not finished after {} s); \
              nothing was started — retry once it has finished",
@@ -2745,6 +2838,11 @@ fn launch_run(
     // below refills it when the snapshot stream closes.
     *state.last_error.lock() = None;
 
+    let epoch = state
+        .run_epoch
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
+    let run_epoch = state.run_epoch.clone();
     let fault_state = state.clone();
     let fault_handle = handle.clone();
     let mut fault_rx = handle.fault_watch();
@@ -2759,6 +2857,9 @@ fn launch_run(
             tokio::select! {
                 res = rx.recv() => match res {
                     Ok(snap) => {
+                        if run_epoch.load(std::sync::atomic::Ordering::SeqCst) != epoch {
+                            break;
+                        }
                         historian.note_snapshot(&snap);
                         alarm_engine
                             .lock()

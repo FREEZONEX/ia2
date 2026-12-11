@@ -62,8 +62,26 @@ pub fn validate_alarms(
     declared: &HashSet<&str>,
     instances: &[String],
 ) -> Vec<AlarmIssue> {
+    use crate::types::AlarmCondition;
     let mut issues = Vec::new();
+    let mut seen_ids: HashSet<&str> = HashSet::new();
     for (index, def) in alarms.iter().enumerate() {
+        if def.id.trim().is_empty() {
+            issues.push(AlarmIssue {
+                alarm_index: index,
+                id: def.id.clone(),
+                message: format!("alarm #{index} has an empty id"),
+            });
+        } else if !seen_ids.insert(def.id.as_str()) {
+            issues.push(AlarmIssue {
+                alarm_index: index,
+                id: def.id.clone(),
+                message: format!(
+                    "duplicate alarm id '{}' — each alarm definition must have a unique id",
+                    def.id
+                ),
+            });
+        }
         if def.id.starts_with(DEVICE_ALARM_PREFIX) {
             issues.push(AlarmIssue {
                 alarm_index: index,
@@ -83,6 +101,51 @@ pub fn validate_alarms(
                     def.id
                 ),
             });
+        }
+        if !def.deadband.is_finite() || def.deadband < 0.0 {
+            issues.push(AlarmIssue {
+                alarm_index: index,
+                id: def.id.clone(),
+                message: format!(
+                    "alarm '{}' has invalid deadband ({}); must be finite and >= 0",
+                    def.id, def.deadband
+                ),
+            });
+        }
+        let needs_limit = matches!(
+            def.condition,
+            AlarmCondition::Gt
+                | AlarmCondition::Ge
+                | AlarmCondition::Lt
+                | AlarmCondition::Le
+                | AlarmCondition::Eq
+                | AlarmCondition::Ne
+        );
+        if needs_limit {
+            match def.limit {
+                Some(lim) if lim.is_finite() => {}
+                Some(lim) => issues.push(AlarmIssue {
+                    alarm_index: index,
+                    id: def.id.clone(),
+                    message: format!("alarm '{}' has non-finite limit ({lim})", def.id),
+                }),
+                None => issues.push(AlarmIssue {
+                    alarm_index: index,
+                    id: def.id.clone(),
+                    message: format!(
+                        "alarm '{}' uses a numeric condition without a limit",
+                        def.id
+                    ),
+                }),
+            }
+        }
+        if def.variable.trim().is_empty() {
+            issues.push(AlarmIssue {
+                alarm_index: index,
+                id: def.id.clone(),
+                message: format!("alarm '{}' has an empty variable name", def.id),
+            });
+            continue;
         }
         if resolves(&def.variable, declared, instances) {
             continue;

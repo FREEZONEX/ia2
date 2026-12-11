@@ -292,7 +292,8 @@ fn append_query(path: &str, query: &[(String, String)]) -> String {
         .iter()
         .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
         .collect();
-    format!("{path}?{}", qs.join("&"))
+    let sep = if path.contains('?') { '&' } else { '?' };
+    format!("{path}{sep}{}", qs.join("&"))
 }
 
 pub(crate) fn parse_query(raw: &[String]) -> Result<Vec<(String, String)>> {
@@ -346,6 +347,12 @@ pub(crate) fn cmd_set(client: &Client, path: &str, args: &SetArgs<'_>, json: boo
             None,
         ),
         SetPlan::Pou { slug, language } => {
+            // Read `--from` BEFORE creating a new POU so an unreadable input
+            // path never leaves behind an unexpected empty scaffold on disk.
+            let body_text = match args.from {
+                Some(from) => Some(read_blob(from).map_err(UsageError::wrap)?),
+                None => None,
+            };
             let api = format!("/api/pous/{}", url_encode(&slug));
             let exists = client.exists(&api)?;
             let mut version = expected.clone();
@@ -368,11 +375,11 @@ pub(crate) fn cmd_set(client: &Client, path: &str, args: &SetArgs<'_>, json: boo
                 )?;
                 version = created_version;
             }
-            match args.from {
-                Some(from) => replace_document(
+            match body_text {
+                Some(ref text) => replace_document(
                     client,
                     &api,
-                    Body::Text(&read_blob(from)?),
+                    Body::Text(text),
                     version.as_deref(),
                     args.force,
                 )?,
@@ -389,12 +396,31 @@ pub(crate) fn cmd_set(client: &Client, path: &str, args: &SetArgs<'_>, json: boo
             let api = format!("/api/{kind}/{}", url_encode(&name));
             let body = match args.from {
                 Some(from) => Some(
-                    serde_json::from_str::<serde_json::Value>(&read_blob(from)?)
-                        .map_err(|e| usage(format!("parsing JSON from {from}: {e}")))?,
+                    serde_json::from_str::<serde_json::Value>(
+                        &read_blob(from).map_err(UsageError::wrap)?,
+                    )
+                    .map_err(|e| usage(format!("parsing JSON from {from}: {e}")))?,
                 ),
                 None => None,
             };
-            let exists = client.exists(&api)?;
+            let exists = match client.exists(&api) {
+                Ok(b) => b,
+                // A corrupt HMI screen returns HTTP 400 on GET; when the user
+                // passes `--force` with a replacement body, treat it as
+                // existing so `cs set hmi/<slug> --force --from ...` can repair it.
+                Err(e)
+                    if kind == "hmi"
+                        && args.force
+                        && body.is_some()
+                        && matches!(
+                            e.downcast_ref::<crate::http::ApiError>(),
+                            Some(crate::http::ApiError::Status { code: 400, .. })
+                        ) =>
+                {
+                    true
+                }
+                Err(e) => return Err(e),
+            };
             let mut version = expected.clone();
             if !exists {
                 if version.is_some() {
@@ -413,10 +439,13 @@ pub(crate) fn cmd_set(client: &Client, path: &str, args: &SetArgs<'_>, json: boo
                                     .and_then(|p| p.as_str())
                                     .map(str::to_string)
                             })
-                            .context(
-                                "creating a device needs its protocol — pass `--protocol \
-                                 modbus|ethercat|opcua|canopen` or include `protocol` in the JSON",
-                            )?;
+                            .ok_or_else(|| {
+                                usage(
+                                    "creating a device needs its protocol — pass `--protocol \
+                                     modbus|ethercat|opcua|canopen` or include `protocol` in the JSON"
+                                        .into(),
+                                )
+                            })?;
                         serde_json::json!({ "name": name, "protocol": protocol })
                     }
                     "edges" => {
@@ -429,10 +458,13 @@ pub(crate) fn cmd_set(client: &Client, path: &str, args: &SetArgs<'_>, json: boo
                                     .and_then(|h| h.as_str())
                                     .map(str::to_string)
                             })
-                            .context(
-                                "creating an edge needs its SSH host — pass `--host user@box` \
-                                 or include `host` in the JSON",
-                            )?;
+                            .ok_or_else(|| {
+                                usage(
+                                    "creating an edge needs its SSH host — pass `--host user@box` \
+                                     or include `host` in the JSON"
+                                        .into(),
+                                )
+                            })?;
                         serde_json::json!({ "name": name, "host": host })
                     }
                     "hmi" => serde_json::json!({ "path": name, "title": args.title }),

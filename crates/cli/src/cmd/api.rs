@@ -13,7 +13,7 @@
 
 use anyhow::{anyhow, Result};
 
-use crate::http::{print_json, read_blob, Body, Client, UsageError};
+use crate::http::{print_json, read_blob, url_encode, Body, Client, UsageError};
 
 pub(crate) fn cmd_api(
     client: &Client,
@@ -30,7 +30,7 @@ pub(crate) fn cmd_api(
     }
 
     let body_text = match from {
-        Some(f) => Some(read_blob(f)?),
+        Some(f) => Some(read_blob(f).map_err(UsageError::wrap)?),
         None => None,
     };
     let body_json = match &body_text {
@@ -47,8 +47,12 @@ pub(crate) fn cmd_api(
     let full = if query.is_empty() {
         path.to_string()
     } else {
-        let qs: Vec<String> = query.iter().map(|(k, v)| format!("{k}={v}")).collect();
-        format!("{path}?{}", qs.join("&"))
+        let qs: Vec<String> = query
+            .iter()
+            .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
+            .collect();
+        let sep = if path.contains('?') { '&' } else { '?' };
+        format!("{path}{sep}{}", qs.join("&"))
     };
 
     let body = match &body_json {

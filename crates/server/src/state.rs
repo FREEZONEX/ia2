@@ -278,6 +278,10 @@ pub struct AppState {
     /// evaluated by the run forwarder on each snapshot. Survives stop
     /// so "what fired" outlives the run; cleared on close-project.
     pub alarms: Arc<Mutex<ironplc_bridge::monitor::AlarmEngine>>,
+    /// Monotonic generation stamped on every launched run and bumped whenever
+    /// runtime caches are wiped (e.g. on close-project), so a trailing snapshot
+    /// from an old forwarder task cannot repopulate cleared caches.
+    pub run_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// How long `POST /api/run` waits for the previous run to finish its failsafe
@@ -349,6 +353,7 @@ impl AppState {
             web_dist,
             historian: Arc::new(ironplc_bridge::monitor::Historian::in_memory()),
             alarms: Arc::new(Mutex::new(ironplc_bridge::monitor::AlarmEngine::default())),
+            run_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -683,6 +688,7 @@ impl AppState {
             || topic == "devices"
             || topic == "project"
             || topic.starts_with("devices/")
+            || topic.starts_with("device:")
         {
             self.status_meta_cache.lock().remove(&project);
         }

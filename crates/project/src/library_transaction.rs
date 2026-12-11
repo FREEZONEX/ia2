@@ -341,9 +341,14 @@ pub(crate) fn remove(root: &Path, library: &str) -> Result<(), StoreError> {
         )?;
         check_replacement_access(&file, &manifest, before.mode, Some(&before.access))?;
         drop(file);
-        remove_library_dirs(&dirs, count)?;
+        // Commit the updated manifest before deleting the library files so a
+        // crash or rename failure never leaves `project.toml` referencing a
+        // deleted library; if directory deletion fails afterward, retrying
+        // `remove` takes the idempotent path above and cleans up the files.
         fs::rename(path, &manifest)?;
-        Ok(sync_directory(root)?)
+        sync_directory(root)?;
+        remove_library_dirs(&dirs, count)?;
+        Ok(())
     })();
     warn_cleanup(root, cleanup_stage(root));
     result

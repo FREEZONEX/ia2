@@ -72,7 +72,7 @@ impl ProjectStore {
     /// `project.toml`. Seeds the directory with a sample PROGRAM and an
     /// empty iomap.
     pub fn create(root: PathBuf, name: &str) -> Result<Self, StoreError> {
-        validate_path(name)?;
+        validate_single_segment(name)?;
         let manifest_path = root.join("project.toml");
         if manifest_path.exists() {
             return Err(StoreError::AlreadyExists(root.display().to_string()));
@@ -247,33 +247,52 @@ impl ProjectStore {
         if !root.exists() {
             return Ok(vec![]);
         }
+        reject_project_symlinks(&self.root, &root)?;
         let mut out = Vec::new();
-        fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) -> Result<(), StoreError> {
+        fn walk(
+            dir: &Path,
+            prefix: &str,
+            depth: usize,
+            out: &mut Vec<String>,
+        ) -> Result<(), StoreError> {
+            if depth > MAX_WALK_DEPTH {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("hmi directory nesting exceeds {MAX_WALK_DEPTH} levels"),
+                )
+                .into());
+            }
             for entry in fs::read_dir(dir)? {
                 let entry = entry?;
+                let ftype = entry.file_type()?;
+                if ftype.is_symlink() {
+                    continue;
+                }
                 let name = entry.file_name().to_string_lossy().to_string();
                 if name.starts_with('.') {
                     continue;
                 }
                 let path = entry.path();
-                if path.is_dir() {
+                if ftype.is_dir() {
                     let next = if prefix.is_empty() {
                         name.clone()
                     } else {
                         format!("{prefix}/{name}")
                     };
-                    walk(&path, &next, out)?;
-                } else if let Some(slug) = name.strip_suffix(".hmi.json") {
-                    out.push(if prefix.is_empty() {
-                        slug.to_string()
-                    } else {
-                        format!("{prefix}/{slug}")
-                    });
+                    walk(&path, &next, depth + 1, out)?;
+                } else if ftype.is_file() {
+                    if let Some(slug) = name.strip_suffix(".hmi.json") {
+                        out.push(if prefix.is_empty() {
+                            slug.to_string()
+                        } else {
+                            format!("{prefix}/{slug}")
+                        });
+                    }
                 }
             }
             Ok(())
         }
-        walk(&root, "", &mut out)?;
+        walk(&root, "", 0, &mut out)?;
         out.sort();
         Ok(out)
     }
@@ -288,6 +307,7 @@ impl ProjectStore {
     pub fn read_hmi(&self, path: &str) -> Result<crate::hmi::HmiDoc, StoreError> {
         validate_path(path)?;
         let file = self.hmi_file(path);
+        reject_project_symlinks(&self.root, &file)?;
         if !file.exists() {
             return Err(StoreError::HmiNotFound(path.into()));
         }
@@ -299,6 +319,7 @@ impl ProjectStore {
     pub fn create_hmi(&self, path: &str, title: &str) -> Result<crate::hmi::HmiDoc, StoreError> {
         validate_path(path)?;
         let file = self.hmi_file(path);
+        reject_project_symlinks(&self.root, &file)?;
         if file.exists() {
             return Err(StoreError::AlreadyExists(path.into()));
         }
@@ -312,6 +333,7 @@ impl ProjectStore {
     pub fn write_hmi(&self, path: &str, doc: &crate::hmi::HmiDoc) -> Result<(), StoreError> {
         validate_path(path)?;
         let file = self.hmi_file(path);
+        reject_project_symlinks(&self.root, &file)?;
         if let Some(parent) = file.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -324,6 +346,7 @@ impl ProjectStore {
     pub fn delete_hmi(&self, path: &str) -> Result<(), StoreError> {
         validate_path(path)?;
         let file = self.hmi_file(path);
+        reject_project_symlinks(&self.root, &file)?;
         if !file.exists() {
             return Err(StoreError::HmiNotFound(path.into()));
         }
@@ -341,11 +364,9 @@ impl ProjectStore {
         if !root.exists() {
             return Ok(vec![]);
         }
+        reject_project_symlinks(&self.root, &root)?;
         let mut out = Vec::new();
-        walk_pou_files(&root, "", &mut |slug, _lang, _src| {
-            out.push(slug.to_string());
-            Ok(())
-        })?;
+        walk_pou_paths(&root, "", 0, &mut out)?;
         out.sort();
         out.dedup();
         Ok(out)
@@ -417,6 +438,7 @@ impl ProjectStore {
         let (file, language) = self
             .pou_file_path(path)
             .ok_or_else(|| StoreError::PouNotFound(path.into()))?;
+        reject_project_symlinks(&self.root, &file)?;
         Ok(PouFileSource {
             path: path.into(),
             source: fs::read_to_string(file)?,
@@ -436,6 +458,7 @@ impl ProjectStore {
         let (file, language) = self
             .pou_file_path(path)
             .ok_or_else(|| StoreError::PouNotFound(path.into()))?;
+        reject_project_symlinks(&self.root, &file)?;
         read(&file, language)
     }
 
@@ -464,6 +487,7 @@ impl ProjectStore {
                 (p, PouLanguage::St)
             }
         };
+        reject_project_symlinks(&self.root, &file)?;
         if let Some(parent) = file.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -507,6 +531,7 @@ impl ProjectStore {
                 template_for_sfc(leaf, type_),
             ),
         };
+        reject_project_symlinks(&self.root, &file)?;
         fs::create_dir_all(file.parent().unwrap())?;
         write_atomic(&file, &source)?;
         Ok(source)
@@ -517,6 +542,7 @@ impl ProjectStore {
         let (file, _lang) = self
             .pou_file_path(path)
             .ok_or_else(|| StoreError::PouNotFound(path.into()))?;
+        reject_project_symlinks(&self.root, &file)?;
         fs::remove_file(file)?;
         Ok(())
     }
@@ -614,8 +640,9 @@ impl ProjectStore {
         if !root.exists() {
             return Ok(vec![]);
         }
+        reject_project_symlinks(&self.root, &root)?;
         let mut out = Vec::new();
-        walk_files(&root, "", "toml", &mut |rel, text| {
+        walk_files(&root, "", "toml", 0, &mut |rel, text| {
             let mut device: Device = toml::from_str(&text)?;
             // Honour the on-disk location as the canonical name. Old single-
             // segment files keep their existing name (rel == device.name);
@@ -632,6 +659,7 @@ impl ProjectStore {
     pub fn read_device(&self, name: &str) -> Result<Device, StoreError> {
         validate_path(name)?;
         let path = self.root.join("devices").join(format!("{name}.toml"));
+        reject_project_symlinks(&self.root, &path)?;
         if !path.exists() {
             return Err(StoreError::DeviceNotFound(name.into()));
         }
@@ -648,6 +676,7 @@ impl ProjectStore {
             .root
             .join("devices")
             .join(format!("{}.toml", device.name));
+        reject_project_symlinks(&self.root, &path)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -666,6 +695,7 @@ impl ProjectStore {
     pub fn create_device(&self, name: &str, protocol: Protocol) -> Result<Device, StoreError> {
         validate_path(name)?;
         let path = self.root.join("devices").join(format!("{name}.toml"));
+        reject_project_symlinks(&self.root, &path)?;
         if path.exists() {
             return Err(StoreError::AlreadyExists(name.into()));
         }
@@ -681,6 +711,7 @@ impl ProjectStore {
     pub fn delete_device(&self, name: &str) -> Result<(), StoreError> {
         validate_path(name)?;
         let path = self.root.join("devices").join(format!("{name}.toml"));
+        reject_project_symlinks(&self.root, &path)?;
         if !path.exists() {
             return Err(StoreError::DeviceNotFound(name.into()));
         }
@@ -699,10 +730,12 @@ impl ProjectStore {
         if !root.exists() {
             return Ok(vec![]);
         }
+        reject_project_symlinks(&self.root, &root)?;
         let mut out = Vec::new();
-        walk_files(&root, "", "toml", &mut |rel, text| {
+        walk_files(&root, "", "toml", 0, &mut |rel, text| {
             let mut edge: Edge = toml::from_str(&text)?;
             edge.name = rel.to_string();
+            validate_edge_target(&edge)?;
             out.push(edge);
             Ok(())
         })?;
@@ -713,6 +746,7 @@ impl ProjectStore {
     pub fn read_edge(&self, name: &str) -> Result<Edge, StoreError> {
         validate_path(name)?;
         let path = self.root.join("edges").join(format!("{name}.toml"));
+        reject_project_symlinks(&self.root, &path)?;
         if !path.exists() {
             return Err(StoreError::EdgeNotFound(name.into()));
         }
@@ -728,6 +762,7 @@ impl ProjectStore {
         validate_edge_target(edge)?;
         let leaf_name = leaf_segment(&edge.name).to_string();
         let path = self.root.join("edges").join(format!("{}.toml", edge.name));
+        reject_project_symlinks(&self.root, &path)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -743,6 +778,7 @@ impl ProjectStore {
         validate_path(name)?;
         validate_ssh_target("host", host, false)?;
         let path = self.root.join("edges").join(format!("{name}.toml"));
+        reject_project_symlinks(&self.root, &path)?;
         if path.exists() {
             return Err(StoreError::AlreadyExists(name.into()));
         }
@@ -762,6 +798,7 @@ impl ProjectStore {
     pub fn delete_edge(&self, name: &str) -> Result<(), StoreError> {
         validate_path(name)?;
         let path = self.root.join("edges").join(format!("{name}.toml"));
+        reject_project_symlinks(&self.root, &path)?;
         if !path.exists() {
             return Err(StoreError::EdgeNotFound(name.into()));
         }
@@ -784,8 +821,9 @@ impl ProjectStore {
         if !root.exists() {
             return Ok(vec![]);
         }
+        reject_project_symlinks(&self.root, &root)?;
         let mut out = Vec::new();
-        walk_dirs(&root, "", &mut |rel| {
+        walk_dirs(&root, "", 0, &mut |rel| {
             out.push(rel.to_string());
             Ok(())
         })?;
@@ -796,6 +834,7 @@ impl ProjectStore {
     fn create_folder(&self, subdir: &str, path: &str) -> Result<(), StoreError> {
         validate_path(path)?;
         let dir = self.root.join(subdir).join(path);
+        reject_project_symlinks(&self.root, &dir)?;
         if dir.exists() {
             return Err(StoreError::FolderExists(path.into()));
         }
@@ -818,6 +857,7 @@ impl ProjectStore {
     fn delete_folder(&self, subdir: &str, path: &str) -> Result<(), StoreError> {
         validate_path(path)?;
         let dir = self.root.join(subdir).join(path);
+        reject_project_symlinks(&self.root, &dir)?;
         if !dir.exists() {
             return Err(StoreError::FolderNotFound(path.into()));
         }
@@ -833,6 +873,7 @@ impl ProjectStore {
 
     pub fn read_iomap(&self) -> Result<IoMap, StoreError> {
         let path = self.root.join("iomap.toml");
+        reject_project_symlinks(&self.root, &path)?;
         if !path.exists() {
             return Ok(IoMap::default());
         }
@@ -842,6 +883,7 @@ impl ProjectStore {
 
     pub fn write_iomap(&self, iomap: &IoMap) -> Result<(), StoreError> {
         let path = self.root.join("iomap.toml");
+        reject_project_symlinks(&self.root, &path)?;
         write_atomic(path, toml::to_string_pretty(iomap)?)?;
         Ok(())
     }
@@ -853,6 +895,7 @@ impl ProjectStore {
     /// the file is missing so it can offer migration.
     pub fn read_tasks(&self) -> Result<Option<Tasks>, StoreError> {
         let path = self.root.join("tasks.toml");
+        reject_project_symlinks(&self.root, &path)?;
         if !path.exists() {
             return Ok(None);
         }
@@ -862,6 +905,7 @@ impl ProjectStore {
 
     pub fn write_tasks(&self, tasks: &Tasks) -> Result<(), StoreError> {
         let path = self.root.join("tasks.toml");
+        reject_project_symlinks(&self.root, &path)?;
         write_atomic(path, toml::to_string_pretty(tasks)?)?;
         Ok(())
     }
@@ -872,6 +916,7 @@ impl ProjectStore {
     /// default for projects that haven't authored any yet).
     pub fn read_alarms(&self) -> Result<crate::types::AlarmConfig, StoreError> {
         let path = self.root.join("alarms.toml");
+        reject_project_symlinks(&self.root, &path)?;
         if !path.exists() {
             return Ok(crate::types::AlarmConfig::default());
         }
@@ -884,6 +929,7 @@ impl ProjectStore {
     pub fn write_alarms(&self, alarms: &crate::types::AlarmConfig) -> Result<(), StoreError> {
         validate_alarm_ids(alarms)?;
         let path = self.root.join("alarms.toml");
+        reject_project_symlinks(&self.root, &path)?;
         write_atomic(path, toml::to_string_pretty(alarms)?)?;
         Ok(())
     }
@@ -894,6 +940,7 @@ impl ProjectStore {
     /// common case for projects that don't publish to a platform).
     pub fn read_northbound(&self) -> Result<crate::types::NorthboundConfig, StoreError> {
         let path = self.root.join("northbound.toml");
+        reject_project_symlinks(&self.root, &path)?;
         if !path.exists() {
             return Ok(crate::types::NorthboundConfig::default());
         }
@@ -906,6 +953,7 @@ impl ProjectStore {
         config: &crate::types::NorthboundConfig,
     ) -> Result<(), StoreError> {
         let path = self.root.join("northbound.toml");
+        reject_project_symlinks(&self.root, &path)?;
         write_atomic(path, toml::to_string_pretty(config)?)?;
         Ok(())
     }
@@ -914,11 +962,11 @@ impl ProjectStore {
     /// project-level `tasks.toml`. Idempotent — if `tasks.toml` already
     /// exists this returns `Ok(MigrationReport::Skipped)`.
     ///
-    /// Strategy: scan every POU file for `CONFIGURATION ... END_CONFIGURATION`
+    /// Strategy: scan every ST POU file for `CONFIGURATION ... END_CONFIGURATION`
     /// blocks; extract the TASK definitions and `PROGRAM <inst> WITH <task>`
-    /// bindings; merge into a single `Tasks` record; write `tasks.toml`;
-    /// strip the CONFIGURATION blocks out of the POU files in place (git
-    /// is the backup).
+    /// bindings; merge into a single `Tasks` record; write `tasks.toml` FIRST
+    /// (so a crash never loses extracted tasks); then strip the CONFIGURATION
+    /// blocks out of the ST POU files in place.
     pub fn migrate_tasks(&self) -> Result<MigrationReport, StoreError> {
         if self.read_tasks()?.is_some() {
             return Ok(MigrationReport::Skipped);
@@ -931,20 +979,21 @@ impl ProjectStore {
         let pou_paths = self.list_pou_paths_unlocked()?;
         let mut tasks: Vec<Task> = Vec::new();
         let mut programs: Vec<ProgramInstance> = Vec::new();
-        let mut stripped: Vec<String> = Vec::new();
+        let mut pending_strips: Vec<(String, String)> = Vec::new();
         let mut seen_task_names = std::collections::HashSet::<String>::new();
         let mut seen_instance_names = std::collections::HashSet::<String>::new();
 
         for path in &pou_paths {
-            let source = self.read_pou_unlocked(path)?.source;
-            let extracted = extract_inline_configuration(&source);
+            let pou = self.read_pou_unlocked(path)?;
+            if pou.language != PouLanguage::St {
+                continue;
+            }
+            let extracted = extract_inline_configuration(&pou.source);
             if extracted.is_empty() {
                 continue;
             }
-            // Strip every CONFIGURATION block from this POU.
-            let stripped_source = strip_inline_configuration(&source);
-            self.write_pou_source(path, &stripped_source)?;
-            stripped.push(path.clone());
+            let stripped_source = strip_inline_configuration(&pou.source);
+            pending_strips.push((path.clone(), stripped_source));
 
             for inline in extracted {
                 for t in inline.tasks {
@@ -974,7 +1023,14 @@ impl ProjectStore {
             });
         }
         let result = Tasks { tasks, programs };
+        // Persist tasks.toml BEFORE stripping inline CONFIGURATION blocks so a
+        // crash or failed write never leaves the project with neither.
         self.write_tasks(&result)?;
+        let mut stripped: Vec<String> = Vec::with_capacity(pending_strips.len());
+        for (path, stripped_source) in pending_strips {
+            self.write_pou_source(&path, &stripped_source)?;
+            stripped.push(path);
+        }
         Ok(MigrationReport::Migrated {
             tasks_count: result.tasks.len(),
             programs_count: result.programs.len(),
@@ -1016,46 +1072,138 @@ struct InlineConfig {
     programs: Vec<ProgramInstance>,
 }
 
+/// Locate every top-level `CONFIGURATION ... END_CONFIGURATION` byte span in
+/// ST source, skipping `(* ... *)` / `/* ... */` / `// ...` comments and
+/// `'...'` / `"..."` string literals so comments or strings containing those
+/// words are never treated as inline configuration blocks.
+fn find_inline_configuration_spans(source: &str) -> Vec<(usize, usize)> {
+    fn is_ident(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+    fn matches_kw(bytes: &[u8], pos: usize, kw: &[u8]) -> bool {
+        if pos + kw.len() > bytes.len() {
+            return false;
+        }
+        if pos > 0 && is_ident(bytes[pos - 1]) {
+            return false;
+        }
+        if pos + kw.len() < bytes.len() && is_ident(bytes[pos + kw.len()]) {
+            return false;
+        }
+        bytes[pos..pos + kw.len()].eq_ignore_ascii_case(kw)
+    }
+
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let mut open_start: Option<usize> = None;
+    let mut spans = Vec::new();
+    while i < bytes.len() {
+        // Block comment `(* ... *)` (nestable in IEC 61131-3).
+        if i + 1 < bytes.len() && bytes[i] == b'(' && bytes[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i + 1 < bytes.len() && depth > 0 {
+                if bytes[i] == b'(' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b')' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth > 0 {
+                break;
+            }
+            continue;
+        }
+        // C-style block comment `/* ... */`.
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        // Line comment `// ...`.
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Single- or double-quoted ST string (`$'` / `$"` escapes).
+        if bytes[i] == b'\'' || bytes[i] == b'"' {
+            let quote = bytes[i];
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'$' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if open_start.is_none()
+            && matches_kw(bytes, i, b"configuration")
+            && bytes
+                .get(i + "configuration".len())
+                .is_some_and(|b| b.is_ascii_whitespace())
+        {
+            open_start = Some(i);
+            i += "configuration".len();
+            continue;
+        }
+        if let Some(start) = open_start {
+            if matches_kw(bytes, i, b"end_configuration") {
+                let end = i + "end_configuration".len();
+                spans.push((start, end));
+                open_start = None;
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    spans
+}
+
 /// Find every `CONFIGURATION … END_CONFIGURATION` block in a source file and
 /// extract the TASK declarations + PROGRAM instance bindings. Best-effort
 /// regex-free parsing — exact enough for legacy projects written by our
 /// own template, tolerant of whitespace and case.
 fn extract_inline_configuration(source: &str) -> Vec<InlineConfig> {
-    let mut out = Vec::new();
-    let lower = source.to_ascii_lowercase();
-    let mut cursor = 0usize;
-    while let Some(start) = lower[cursor..].find("configuration ") {
-        let abs = cursor + start;
-        let Some(end) = lower[abs..].find("end_configuration") else {
-            break;
-        };
-        let abs_end = abs + end + "end_configuration".len();
-        let block = &source[abs..abs_end];
-        out.push(parse_configuration_block(block));
-        cursor = abs_end;
-    }
-    out
+    find_inline_configuration_spans(source)
+        .into_iter()
+        .map(|(start, end)| parse_configuration_block(&source[start..end]))
+        .collect()
 }
 
 /// Replace every `CONFIGURATION … END_CONFIGURATION` block in `source`
-/// with an empty line so the rest of the file stays intact.
+/// cleanly so the rest of the file stays intact.
 fn strip_inline_configuration(source: &str) -> String {
-    let lower = source.to_ascii_lowercase();
+    let spans = find_inline_configuration_spans(source);
+    if spans.is_empty() {
+        return source.to_string();
+    }
     let mut out = String::with_capacity(source.len());
     let mut cursor = 0usize;
-    while let Some(start_rel) = lower[cursor..].find("configuration ") {
-        let abs = cursor + start_rel;
-        out.push_str(&source[cursor..abs]);
-        let Some(end_rel) = lower[abs..].find("end_configuration") else {
-            // No matching close — fall back to copying the rest verbatim.
-            out.push_str(&source[abs..]);
-            cursor = source.len();
-            break;
-        };
-        let abs_end = abs + end_rel + "end_configuration".len();
-        cursor = abs_end;
-        // Skip a trailing newline so we don't leave a blank line behind.
-        if source.as_bytes().get(cursor).copied() == Some(b'\n') {
+    for (start, end) in spans {
+        out.push_str(&source[cursor..start]);
+        cursor = end;
+        if source.as_bytes().get(cursor).copied() == Some(b'\r')
+            && source.as_bytes().get(cursor + 1).copied() == Some(b'\n')
+        {
+            cursor += 2;
+        } else if source.as_bytes().get(cursor).copied() == Some(b'\n') {
             cursor += 1;
         }
     }
@@ -1373,18 +1521,55 @@ fn leaf_segment(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// Recursively walk pou files under `root`, recognising both `.st`
-/// and `.ld.json` extensions. The slug returned strips the extension(s)
-/// so callers can pass it back through `pou_file_path` / `read_pou_*`.
-fn walk_pou_files(
+const MAX_WALK_DEPTH: usize = 64;
+
+/// Reject any existing symlink component strictly beneath `root` along
+/// `target`, preventing symlinked project entries from escaping the project
+/// directory on reads, writes, or deletes.
+fn reject_project_symlinks(root: &Path, target: &Path) -> Result<(), StoreError> {
+    let Ok(rel) = target.strip_prefix(root) else {
+        return Ok(());
+    };
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing symlink inside project: {}", cur.display()),
+                )
+                .into());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Recursively walk POU paths under `root` without reading file contents.
+fn walk_pou_paths(
     root: &Path,
     prefix: &str,
-    cb: &mut dyn FnMut(&str, PouLanguage, String) -> Result<(), StoreError>,
+    depth: usize,
+    out: &mut Vec<String>,
 ) -> Result<(), StoreError> {
+    if depth > MAX_WALK_DEPTH {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("pous directory nesting exceeds {MAX_WALK_DEPTH} levels"),
+        )
+        .into());
+    }
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let path = entry.path();
         let ftype = entry.file_type()?;
+        if ftype.is_symlink() {
+            continue;
+        }
         let name_os = entry.file_name();
         let name = match name_os.to_str() {
             Some(s) => s,
@@ -1399,22 +1584,20 @@ fn walk_pou_files(
             } else {
                 format!("{prefix}/{name}")
             };
-            walk_pou_files(&path, &next_prefix, cb)?;
+            walk_pou_paths(&path, &next_prefix, depth + 1, out)?;
             continue;
         }
         if !ftype.is_file() {
             continue;
         }
-        // Match the longest known suffix first so `.ld.json` doesn't
-        // get classified as a plain `.json`.
-        let (slug_stem, lang) = if let Some(s) = name.strip_suffix(".ld.json") {
-            (s, PouLanguage::Ld)
+        let slug_stem = if let Some(s) = name.strip_suffix(".ld.json") {
+            s
         } else if let Some(s) = name.strip_suffix(".fbd.json") {
-            (s, PouLanguage::Fbd)
+            s
         } else if let Some(s) = name.strip_suffix(".sfc.json") {
-            (s, PouLanguage::Sfc)
+            s
         } else if let Some(s) = name.strip_suffix(".st") {
-            (s, PouLanguage::St)
+            s
         } else {
             continue;
         };
@@ -1423,8 +1606,7 @@ fn walk_pou_files(
         } else {
             format!("{prefix}/{slug_stem}")
         };
-        let contents = fs::read_to_string(&path)?;
-        cb(&slug, lang, contents)?;
+        out.push(slug);
     }
     Ok(())
 }
@@ -1435,12 +1617,23 @@ fn walk_files(
     root: &Path,
     prefix: &str,
     ext: &str,
+    depth: usize,
     cb: &mut dyn FnMut(&str, String) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
+    if depth > MAX_WALK_DEPTH {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("project directory nesting exceeds {MAX_WALK_DEPTH} levels"),
+        )
+        .into());
+    }
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let path = entry.path();
         let ftype = entry.file_type()?;
+        if ftype.is_symlink() {
+            continue;
+        }
         let name_os = entry.file_name();
         let name = match name_os.to_str() {
             Some(s) => s,
@@ -1455,7 +1648,7 @@ fn walk_files(
             } else {
                 format!("{prefix}/{name}")
             };
-            walk_files(&path, &next_prefix, ext, cb)?;
+            walk_files(&path, &next_prefix, ext, depth + 1, cb)?;
         } else if ftype.is_file() && path.extension().and_then(|s| s.to_str()) == Some(ext) {
             let stem = match path.file_stem().and_then(|s| s.to_str()) {
                 Some(s) => s,
@@ -1478,12 +1671,23 @@ fn walk_files(
 fn walk_dirs(
     root: &Path,
     prefix: &str,
+    depth: usize,
     cb: &mut dyn FnMut(&str) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
+    if depth > MAX_WALK_DEPTH {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("project directory nesting exceeds {MAX_WALK_DEPTH} levels"),
+        )
+        .into());
+    }
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let path = entry.path();
         let ftype = entry.file_type()?;
+        if ftype.is_symlink() {
+            continue;
+        }
         let name_os = entry.file_name();
         let name = match name_os.to_str() {
             Some(s) => s,
@@ -1498,7 +1702,7 @@ fn walk_dirs(
             format!("{prefix}/{name}")
         };
         cb(&rel)?;
-        walk_dirs(&path, &rel, cb)?;
+        walk_dirs(&path, &rel, depth + 1, cb)?;
     }
     Ok(())
 }
@@ -2117,5 +2321,89 @@ mod tests {
         let err = store.read_governance().unwrap_err().to_string();
         assert!(err.contains("[governance] is invalid"), "{err}");
         assert!(err.contains("variable must not be empty"), "{err}");
+    }
+
+    #[test]
+    fn migrate_tasks_ignores_comments_strings_and_non_st_pous() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("p");
+        let store = ProjectStore::create(root.clone(), "p").unwrap();
+        fs::remove_file(root.join("tasks.toml")).unwrap();
+        store
+            .write_pou_source(
+                "main",
+                "(* CONFIGURATION fake_cfg TASK t(INTERVAL := T#10ms, PRIORITY := 1); END_CONFIGURATION *)\n\
+                 PROGRAM main\n\
+                 VAR s : STRING := 'CONFIGURATION str_cfg END_CONFIGURATION'; END_VAR\n\
+                 END_PROGRAM\n\
+                 CONFIGURATION real_cfg\n\
+                   RESOURCE r ON PLC\n\
+                     TASK fast(INTERVAL := T#50ms, PRIORITY := 2);\n\
+                     PROGRAM inst WITH fast : main;\n\
+                   END_RESOURCE\n\
+                 END_CONFIGURATION\n",
+            )
+            .unwrap();
+        // A graphical POU whose label happens to mention CONFIGURATION ... END_CONFIGURATION must stay untouched.
+        store
+            .create_pou_file("ladder", PouType::Program, PouLanguage::Ld)
+            .unwrap();
+        let ld_before = store.read_pou_source("ladder").unwrap();
+
+        let report = store.migrate_tasks().unwrap();
+        match report {
+            MigrationReport::Migrated {
+                tasks_count,
+                programs_count,
+                pous_modified,
+            } => {
+                assert_eq!(tasks_count, 1);
+                assert_eq!(programs_count, 1);
+                assert_eq!(pous_modified, vec!["main".to_string()]);
+            }
+            MigrationReport::Skipped => panic!("expected migration"),
+        }
+        let tasks = store.read_tasks().unwrap().unwrap();
+        assert_eq!(tasks.tasks[0].name, "fast");
+        assert_eq!(tasks.tasks[0].interval_ms, 50);
+        let main_after = store.read_pou_source("main").unwrap();
+        assert!(
+            main_after.contains("fake_cfg"),
+            "comment preserved: {main_after}"
+        );
+        assert!(
+            main_after.contains("str_cfg"),
+            "string preserved: {main_after}"
+        );
+        assert!(
+            !main_after.contains("real_cfg"),
+            "real block stripped: {main_after}"
+        );
+        assert_eq!(store.read_pou_source("ladder").unwrap(), ld_before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_refuses_symlinks_and_list_hmis_survives_symlink_cycles() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("p");
+        let store = ProjectStore::create(root.clone(), "p").unwrap();
+        let outside = dir.path().join("secret.txt");
+        fs::write(&outside, "secret").unwrap();
+
+        // Symlinked POU must be rejected on read/write/delete.
+        std::os::unix::fs::symlink(&outside, root.join("pous/evil.st")).unwrap();
+        assert!(store.read_pou_source("evil").is_err());
+        assert!(store
+            .write_pou_source("evil", "PROGRAM evil END_PROGRAM")
+            .is_err());
+        assert!(store.delete_pou_file("evil").is_err());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "secret");
+
+        // Symlink cycle under hmi/ must not recurse infinitely.
+        let hmi_dir = root.join("hmi");
+        fs::create_dir_all(&hmi_dir).unwrap();
+        std::os::unix::fs::symlink(&hmi_dir, hmi_dir.join("loop")).unwrap();
+        assert!(store.list_hmis().unwrap().is_empty());
     }
 }

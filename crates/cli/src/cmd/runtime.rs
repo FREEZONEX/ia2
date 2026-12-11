@@ -19,21 +19,58 @@ pub(crate) fn cmd_run(client: &Client, program: Option<&str>, file: Option<&Path
             "program": name,
         }),
         (Some(name), Some(path)) => {
-            let abs = path
-                .canonicalize()
-                .with_context(|| format!("resolving {}", path.display()))?;
+            let slug = resolve_pou_slug_for_run(client, path)?;
             serde_json::json!({
                 "kind": "isolated",
                 "program": name,
-                "file_path": abs.display().to_string(),
+                "file_path": slug,
             })
         }
         (None, Some(_)) => {
-            anyhow::bail!("--file requires --program to name the PROGRAM inside it")
+            return Err(crate::http::UsageError::wrap(anyhow::anyhow!(
+                "--file requires --program to name the PROGRAM inside it"
+            )));
         }
     };
     let resp = client.post("/api/run", &body)?;
     print_json(&resp)
+}
+
+/// Convert a `--file` path (`pous/main.st`, `/abs/proj/pous/sub/ctrl.st`, or
+/// already-extensionless `sub/ctrl`) into the project-relative POU slug that
+/// `/api/run` expects.
+fn resolve_pou_slug_for_run(client: &Client, path: &Path) -> Result<String> {
+    let mut rel = path.to_path_buf();
+    if let Ok(abs) = path.canonicalize() {
+        if let Ok(proj) = client.get("/api/project") {
+            if let Some(root_str) = proj.get("path").and_then(|v| v.as_str()) {
+                let root = Path::new(root_str)
+                    .canonicalize()
+                    .unwrap_or_else(|_| Path::new(root_str).to_path_buf());
+                if let Ok(stripped) = abs.strip_prefix(&root) {
+                    rel = stripped.to_path_buf();
+                }
+            }
+        }
+    }
+    let normalized = rel.to_string_lossy().replace('\\', "/");
+    let trimmed = normalized
+        .trim_start_matches("./")
+        .strip_prefix("pous/")
+        .unwrap_or(normalized.trim_start_matches("./"));
+    let slug = trimmed
+        .strip_suffix(".ld.json")
+        .or_else(|| trimmed.strip_suffix(".fbd.json"))
+        .or_else(|| trimmed.strip_suffix(".sfc.json"))
+        .or_else(|| trimmed.strip_suffix(".st"))
+        .unwrap_or(trimmed);
+    if slug.is_empty() || slug.starts_with('/') {
+        return Err(crate::http::UsageError::wrap(anyhow::anyhow!(
+            "cannot resolve `{}` to a project POU slug under pous/",
+            path.display()
+        )));
+    }
+    Ok(slug.to_string())
 }
 
 pub(crate) fn cmd_stop(client: &Client) -> Result<i32> {
@@ -91,9 +128,7 @@ pub(crate) fn cmd_runtime(client: &Client, cmd: RuntimeCmd, json: bool) -> Resul
         RuntimeCmd::Force { name, value, edge } => {
             let resp = match &edge {
                 Some(e) => {
-                    let encoded =
-                        pack_value(&name, edge_var_type(client, e, &name).as_deref(), &value)
-                            .map_err(crate::http::UsageError::wrap)?;
+                    let encoded = parse_edge_value(client, e, &name, &value)?;
                     client.post(
                         &format!("/api/edges/{}/runtime/force", url_encode(e)),
                         &serde_json::json!({ "name": name, "value": encoded }),
@@ -139,9 +174,7 @@ pub(crate) fn cmd_runtime(client: &Client, cmd: RuntimeCmd, json: bool) -> Resul
         RuntimeCmd::Write { name, value, edge } => {
             let resp = match &edge {
                 Some(e) => {
-                    let encoded =
-                        pack_value(&name, edge_var_type(client, e, &name).as_deref(), &value)
-                            .map_err(crate::http::UsageError::wrap)?;
+                    let encoded = parse_edge_value(client, e, &name, &value)?;
                     client.post(
                         &format!("/api/edges/{}/runtime/write", url_encode(e)),
                         &serde_json::json!({ "name": name, "value": encoded }),
@@ -339,31 +372,55 @@ fn filter_snapshot(snap: &serde_json::Value, vars: &str) -> serde_json::Value {
 /// integer value. This helper does the conversion so humans (and
 /// agents) can use natural notation.
 pub(crate) fn parse_value(client: &Client, name: &str, raw: &str) -> Result<i32> {
-    let var_type = snapshot_var_type(client, name).unwrap_or_default();
-    // A value that doesn't fit its type is the caller's to fix, so it must
-    // exit 2 like every other usage problem. Left as a bare anyhow error it
-    // fell through main's downcast chain to 3 — "infrastructure failure" —
-    // and a script reading the documented exit codes would retry a typo
-    // forever.
-    pack_value(name, var_type.as_deref(), raw).map_err(crate::http::UsageError::wrap)
+    match snapshot_var_type(client, name) {
+        Ok(var_type) => {
+            // A value that doesn't fit its type is the caller's to fix, so it
+            // must exit 2 like every other usage problem.
+            pack_value(name, var_type.as_deref(), raw).map_err(crate::http::UsageError::wrap)
+        }
+        Err(lookup_err) => {
+            // Even if the server is down, reject syntactically un-packable values
+            // as exit-2 usage errors before surfacing the exit-3 server/transport
+            // failure — and never proceed to write with a guessed type.
+            pack_value(name, None, raw).map_err(crate::http::UsageError::wrap)?;
+            Err(lookup_err)
+        }
+    }
+}
+
+fn parse_edge_value(client: &Client, edge: &str, name: &str, raw: &str) -> Result<i32> {
+    match edge_var_type(client, edge, name) {
+        Ok(var_type) => {
+            pack_value(name, var_type.as_deref(), raw).map_err(crate::http::UsageError::wrap)
+        }
+        Err(lookup_err) => {
+            pack_value(name, None, raw).map_err(crate::http::UsageError::wrap)?;
+            Err(lookup_err)
+        }
+    }
 }
 
 /// Resolve an edge variable's type from the edge runtime's `/status`
-/// (last snapshot, which carries per-variable `type_name`).
-fn edge_var_type(client: &Client, edge: &str, name: &str) -> Option<String> {
-    let status = client
-        .get(&format!("/api/edges/{}/status", url_encode(edge)))
-        .ok()?;
-    let vars = status.get("last_snapshot")?.get("vars")?.as_array()?;
+/// (last snapshot, which carries per-variable `type_name`). Propagates
+/// transport/server errors rather than guessing an incompatible bit layout.
+fn edge_var_type(client: &Client, edge: &str, name: &str) -> Result<Option<String>> {
+    let status = client.get(&format!("/api/edges/{}/status", url_encode(edge)))?;
+    let Some(vars) = status
+        .get("last_snapshot")
+        .and_then(|s| s.get("vars"))
+        .and_then(|v| v.as_array())
+    else {
+        return Ok(None);
+    };
     for v in vars {
         if v.get("name").and_then(|n| n.as_str()) == Some(name) {
-            return v
+            return Ok(v
                 .get("type_name")
                 .and_then(|t| t.as_str())
-                .map(String::from);
+                .map(String::from));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Inclusive value range of an IEC integer type. The i32 force/write wire
@@ -385,12 +442,14 @@ fn int_range(int_type: &str) -> (i64, i64) {
 /// Bit-pack a human value string into the i32 force/write wire, given the
 /// variable's IEC `var_type` (None = unknown → guess from value format).
 fn pack_value(name: &str, var_type: Option<&str>, raw: &str) -> Result<i32> {
-    // BOOL shortcuts. Case-insensitive because TRUE/FALSE are the IEC
-    // canonical form but agents type either.
-    match raw.to_ascii_lowercase().as_str() {
-        "true" => return Ok(1),
-        "false" => return Ok(0),
-        _ => {}
+    // BOOL shortcuts apply only to BOOL (or unknown type), never silently
+    // packing `1` (a 1.4e-45 subnormal) into a REAL variable.
+    if matches!(var_type, Some("BOOL") | None) {
+        match raw.to_ascii_lowercase().as_str() {
+            "true" => return Ok(1),
+            "false" => return Ok(0),
+            _ => {}
+        }
     }
 
     match var_type {
@@ -453,10 +512,22 @@ fn pack_value(name: &str, var_type: Option<&str>, raw: &str) -> Result<i32> {
         }
         None => {
             // No type info — guess from format and warn loudly.
-            if raw.contains('.') || raw.contains('e') || raw.contains('E') {
+            let lower = raw.to_ascii_lowercase();
+            if raw.contains('.')
+                || raw.contains('e')
+                || raw.contains('E')
+                || lower.contains("nan")
+                || lower.contains("inf")
+            {
                 let f: f32 = raw.parse().with_context(|| {
                     format!("value `{raw}` looks like a float but doesn't parse as f32")
                 })?;
+                if !f.is_finite() {
+                    anyhow::bail!(
+                        "value `{raw}` is not a finite REAL (parsed as {f}) — \
+                         a plant variable has no use for it"
+                    );
+                }
                 eprintln!(
                     "note: runtime didn't expose `{name}`'s type — guessed REAL from value format"
                 );
@@ -472,11 +543,18 @@ fn pack_value(name: &str, var_type: Option<&str>, raw: &str) -> Result<i32> {
     }
 }
 
-/// Best-effort variable type lookup via `/api/runtime/snapshot`.
+/// Variable type lookup via `/api/runtime/snapshot`. Propagates transport and
+/// server errors; returns `Ok(None)` only when the snapshot simply has no
+/// entry for `name` (or returned 404/409 because no snapshot exists yet).
 fn snapshot_var_type(client: &Client, name: &str) -> Result<Option<String>> {
     let snap = match client.get("/api/runtime/snapshot") {
         Ok(v) => v,
-        Err(_) => return Ok(None),
+        Err(e) => match e.downcast_ref::<crate::http::ApiError>() {
+            Some(crate::http::ApiError::Status {
+                code: 404 | 409, ..
+            }) => return Ok(None),
+            _ => return Err(e),
+        },
     };
     let vars = match snap.get("vars").and_then(|v| v.as_array()) {
         Some(a) => a,
@@ -588,5 +666,12 @@ mod tests {
             1.5f32.to_bits() as i32
         );
         assert!(pack_value("v", None, "5000000000").is_err());
+        // Non-finite floats are refused even when type info is unavailable.
+        assert!(pack_value("v", None, "nan").is_err());
+        assert!(pack_value("v", None, "1e40").is_err());
+        assert!(pack_value("v", None, "-inf").is_err());
+        // BOOL shortcuts must not silently write bit pattern 1 into REAL/INT.
+        assert!(pack_value("v", Some("REAL"), "true").is_err());
+        assert!(pack_value("v", Some("INT"), "false").is_err());
     }
 }
