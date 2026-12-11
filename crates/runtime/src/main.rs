@@ -317,8 +317,8 @@ struct AppState {
     /// Most recent snapshot, kept so /status can return the latest scan
     /// count without subscribing.
     latest: Arc<Mutex<Option<VarSnapshot>>>,
-    /// Flips true when /stop is hit; the main loop watches this and exits.
-    shutdown: Arc<tokio::sync::Notify>,
+    /// Flips true when /stop or OS signal arrives; the main loop watches this and exits.
+    shutdown: tokio::sync::watch::Sender<bool>,
     /// Captured tracing output (ring buffer + live broadcast) backing
     /// GET /logs and /logs/stream.
     logs: LogCapture,
@@ -345,8 +345,19 @@ struct AppState {
     supervision: Arc<supervisor::SupervisionStatus>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("building edge tokio runtime")?;
+    let outcome = rt.block_on(async_main());
+    // Bounded teardown so a wedged blocking I/O or driver worker cannot hold
+    // the process past systemd's TimeoutStopSec after bridge drain finished.
+    rt.shutdown_timeout(Duration::from_millis(500));
+    outcome
+}
+
+async fn async_main() -> Result<()> {
     let log_capture = init_logging();
     let args = parse_args()?;
 
@@ -491,6 +502,12 @@ async fn main() -> Result<()> {
         stdout.flush()?;
     }
 
+    // Install OS signal handlers BEFORE spawning devices/scan threads or
+    // preloading history, and back shutdown with a latching watch channel so
+    // an early SIGTERM/SIGINT or POST /stop can never be lost.
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    install_signal_handlers(shutdown_tx.clone())?;
+
     // ---- Spawn the bridge ----
     let handle: ProgramHandle = ironplc_bridge::spawn_units_with_operations(
         units,
@@ -534,7 +551,6 @@ async fn main() -> Result<()> {
     // The same tap feeds the historian and the alarm engine.
     let (snapshot_tx, _) = broadcast::channel::<VarSnapshot>(128);
     let latest: Arc<Mutex<Option<VarSnapshot>>> = Arc::new(Mutex::new(None));
-    let shutdown = Arc::new(tokio::sync::Notify::new());
 
     let tap = tap::TapStatus::new();
     let supervision = supervisor::Policy::from(&supervision);
@@ -567,7 +583,7 @@ async fn main() -> Result<()> {
         start_time: Instant::now(),
         snapshot_tx,
         latest,
-        shutdown: shutdown.clone(),
+        shutdown: shutdown_tx.clone(),
         logs: log_capture,
         handle: handle.clone(),
         store: store.clone(),
@@ -579,23 +595,30 @@ async fn main() -> Result<()> {
     };
 
     // ---- Northbound (MQTT -> supOS/Tier0) ----
-    match store.read_northbound() {
+    let northbound_task = match store.read_northbound() {
         Ok(nb) => {
             if let Some(mqtt) = nb.mqtt.filter(|m| m.enabled) {
-                northbound::spawn(northbound::NorthboundCtx {
-                    config: mqtt,
-                    project_name: state.project_name.clone(),
-                    latest: state.latest.clone(),
-                    handle: handle.clone(),
-                    audit: state.audit.clone(),
-                    tap: state.tap.clone(),
-                });
+                Some(northbound::spawn_with_shutdown(
+                    northbound::NorthboundCtx {
+                        config: mqtt,
+                        project_name: state.project_name.clone(),
+                        latest: state.latest.clone(),
+                        handle: handle.clone(),
+                        audit: state.audit.clone(),
+                        tap: state.tap.clone(),
+                    },
+                    shutdown_rx.clone(),
+                ))
             } else {
                 tracing::info!("northbound disabled (no enabled [mqtt] in northbound.toml)");
+                None
             }
         }
-        Err(e) => tracing::warn!(%e, "northbound.toml unreadable; northbound disabled"),
-    }
+        Err(e) => {
+            tracing::warn!(%e, "northbound.toml unreadable; northbound disabled");
+            None
+        }
+    };
 
     // ---- HTTP server ----
     // No CORS opening: the only path to this socket on a real edge box is an
@@ -715,8 +738,8 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Block until SIGTERM / SIGINT / POST /stop.
-    wait_for_shutdown(shutdown).await;
+    // Block until SIGTERM / SIGINT / POST /stop (even if already received).
+    wait_for_shutdown(&mut shutdown_rx).await;
 
     // ---- Safety-critical shutdown ----
     // Stop the scan loop, attempt each adapter's configured safe values,
@@ -739,6 +762,12 @@ async fn main() -> Result<()> {
         ),
     }
 
+    // Give northbound a short window to publish its retained "offline" status
+    // and disconnect cleanly.
+    if let Some(nb) = northbound_task {
+        let _ = tokio::time::timeout(Duration::from_millis(400), nb).await;
+    }
+
     // The server has done its job; stop accepting and drop any in-flight
     // SSE connections. Clients on the SSH tunnel handle the disconnect.
     server_task.abort();
@@ -750,21 +779,31 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Composite shutdown signal: any of SIGTERM, SIGINT, or POST /stop.
-async fn wait_for_shutdown(shutdown: Arc<tokio::sync::Notify>) {
+fn install_signal_handlers(shutdown_tx: tokio::sync::watch::Sender<bool>) -> Result<()> {
     #[cfg(unix)]
-    let term = async {
-        let mut sig = signal::unix::signal(signal::unix::SignalKind::terminate())
-            .expect("install SIGTERM handler");
-        sig.recv().await;
-    };
-    #[cfg(not(unix))]
-    let term = std::future::pending::<()>();
+    let mut term_sig = signal::unix::signal(signal::unix::SignalKind::terminate())
+        .context("install SIGTERM handler")?;
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        let term = term_sig.recv();
+        #[cfg(not(unix))]
+        let term = std::future::pending::<Option<()>>();
 
-    tokio::select! {
-        _ = signal::ctrl_c() => tracing::info!("received Ctrl+C"),
-        _ = term => tracing::info!("received SIGTERM"),
-        _ = shutdown.notified() => tracing::info!("received /stop"),
+        tokio::select! {
+            _ = signal::ctrl_c() => tracing::info!("received Ctrl+C"),
+            _ = term => tracing::info!("received SIGTERM"),
+        }
+        let _ = shutdown_tx.send(true);
+    });
+    Ok(())
+}
+
+/// Composite shutdown signal: any of SIGTERM, SIGINT, or POST /stop.
+async fn wait_for_shutdown(shutdown: &mut tokio::sync::watch::Receiver<bool>) {
+    while !*shutdown.borrow() {
+        if shutdown.changed().await.is_err() {
+            break;
+        }
     }
 }
 
@@ -1076,8 +1115,8 @@ fn runtime_instance_id() -> &'static str {
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .expect("system clock precedes Unix epoch")
-                .as_nanos()
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
         )
     })
 }
@@ -1216,15 +1255,19 @@ fn default_step_ms() -> u64 {
     1000
 }
 
+const MAX_HISTORY_QUERY_VARS: usize = 256;
+
 async fn history(
     State(state): State<AppState>,
     axum::extract::Query(q): axum::extract::Query<HistoryQuery>,
 ) -> Json<ironplc_bridge::monitor::HistoryResponse> {
+    let mut seen = std::collections::HashSet::new();
     let vars: Vec<String> = q
         .vars
         .split(',')
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && seen.insert(*s))
+        .take(MAX_HISTORY_QUERY_VARS)
         .map(str::to_string)
         .collect();
     Json(state.historian.query(&vars, q.from_us, q.to_us, q.step_ms))
@@ -1279,29 +1322,37 @@ struct HmiRow {
 /// Unreadable documents are skipped, not fatal — one corrupt screen
 /// shouldn't blank the whole panel.
 async fn hmi_list(State(state): State<AppState>) -> Response {
-    match state.store.list_hmis() {
-        Ok(paths) => {
-            let rows: Vec<HmiRow> = paths
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || {
+        store.list_hmis().map(|paths| {
+            paths
                 .into_iter()
                 .filter_map(|p| {
-                    let doc = state.store.read_hmi(&p).ok()?;
+                    let doc = store.read_hmi(&p).ok()?;
                     Some(HmiRow {
                         path: p,
                         title: doc.title,
                         level: doc.level,
                     })
                 })
-                .collect();
-            Json(rows).into_response()
-        }
+                .collect::<Vec<HmiRow>>()
+        })
+    })
+    .await
+    {
+        Ok(Ok(rows)) => Json(rows).into_response(),
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
 async fn hmi_get(State(state): State<AppState>, AxumPath(path): AxumPath<String>) -> Response {
-    match state.store.read_hmi(&path) {
-        Ok(doc) => Json(doc).into_response(),
-        Err(e) => hmi_read_error(&path, &e).into_response(),
+    let store = state.store.clone();
+    let path_for_read = path.clone();
+    match tokio::task::spawn_blocking(move || store.read_hmi(&path_for_read)).await {
+        Ok(Ok(doc)) => Json(doc).into_response(),
+        Ok(Err(e)) => hmi_read_error(&path, &e).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
@@ -1447,8 +1498,11 @@ fn collect_system_info() -> SystemInfo {
 }
 
 /// Edge interfaces / serial ports / arch — powers `cs get edges/<n>/system`.
-async fn system() -> Json<SystemInfo> {
-    Json(collect_system_info())
+async fn system() -> Result<Json<SystemInfo>, (StatusCode, String)> {
+    tokio::task::spawn_blocking(collect_system_info)
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 // ============================================================
@@ -1585,6 +1639,10 @@ fn record_audit_http(
     );
 }
 
+fn truncate_audit_field(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
 fn audit_entry(
     origin: &str,
     http_origin: Option<&str>,
@@ -1600,13 +1658,13 @@ fn audit_entry(
         .unwrap_or(0);
     AuditEntry {
         ts_unix_secs,
-        origin: origin.to_string(),
+        origin: truncate_audit_field(origin, 64),
         http_origin: http_origin.map(str::to_string),
-        op: op.to_string(),
-        name: name.to_string(),
+        op: truncate_audit_field(op, 32),
+        name: truncate_audit_field(name, 128),
         requested,
         applied,
-        result: result.to_string(),
+        result: truncate_audit_field(result, 256),
     }
 }
 
@@ -1877,7 +1935,8 @@ async fn rt_audit(State(state): State<AppState>) -> Json<Vec<AuditEntry>> {
 }
 
 async fn stop_handler(State(state): State<AppState>) -> impl IntoResponse {
-    state.shutdown.notify_waiters();
+    tracing::info!("received /stop");
+    let _ = state.shutdown.send(true);
     Json(serde_json::json!({"ok": true}))
 }
 

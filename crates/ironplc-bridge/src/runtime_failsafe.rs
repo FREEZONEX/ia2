@@ -15,6 +15,12 @@ pub(super) struct FailsafeJobs {
     jobs: Vec<(usize, JoinHandle<Box<dyn IoDevice>>)>,
 }
 
+/// Hard cap per adapter for failsafe completion during final runtime shutdown.
+/// Fits comfortably inside `BRIDGE_DRAIN_TIMEOUT` (7 s) together with bounded
+/// teardown so a wedged driver can never hang process exit past `TimeoutStopSec`.
+const SHUTDOWN_FAILSAFE_TIMEOUT: Duration = Duration::from_secs(3);
+const SHUTDOWN_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+
 impl FailsafeJobs {
     pub(super) fn new(io: Handle) -> Self {
         Self {
@@ -110,18 +116,74 @@ impl FailsafeJobs {
             .map(|(position, (index, job))| {
                 let name = devices[index].name().to_owned();
                 async move {
-                    let Some(mut device) = join_owner(job, &name, status).await else {
+                    let Some(mut device) = (match tokio::time::timeout(
+                        SHUTDOWN_FAILSAFE_TIMEOUT,
+                        join_owner(job, &name, status),
+                    )
+                    .await
+                    {
+                        Ok(dev) => dev,
+                        Err(_) => {
+                            record_failsafe_result(
+                                status,
+                                &name,
+                                Some(DeviceFailsafeError {
+                                    device: name.clone(),
+                                    error: format!(
+                                        "safe-value attempt timed out after {}s during shutdown",
+                                        SHUTDOWN_FAILSAFE_TIMEOUT.as_secs()
+                                    ),
+                                }),
+                            );
+                            tracing::error!(
+                                device = %name,
+                                timeout_s = SHUTDOWN_FAILSAFE_TIMEOUT.as_secs(),
+                                "failsafe owner timed out during shutdown"
+                            );
+                            None
+                        }
+                    }) else {
                         return true;
                     };
                     let runtime = io.clone();
-                    let status = status.clone();
-                    let result = spawn_blocking_on_io(io, move || {
+                    let status_for_worker = status.clone();
+                    let extra_budget = if position < previous_jobs {
+                        SHUTDOWN_FAILSAFE_TIMEOUT
+                    } else {
+                        Duration::ZERO
+                    };
+                    let outer_budget =
+                        extra_budget + SHUTDOWN_CLOSE_TIMEOUT + Duration::from_millis(500);
+                    let worker = spawn_blocking_on_io(io, move || {
                         runtime.block_on(async move {
                             // start appended a final pass for every ready slot.
                             // A previous owner still owes that pass after returning.
                             if position < previous_jobs {
-                                begin_failsafe_attempts(&status, [device.name()]);
-                                let _ = attempt_device_failsafe(device.as_mut(), &status).await;
+                                begin_failsafe_attempts(&status_for_worker, [device.name()]);
+                                if tokio::time::timeout(
+                                    SHUTDOWN_FAILSAFE_TIMEOUT,
+                                    attempt_device_failsafe(device.as_mut(), &status_for_worker),
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    let dev_name = device.name().to_owned();
+                                    record_failsafe_result(
+                                        &status_for_worker,
+                                        &dev_name,
+                                        Some(DeviceFailsafeError {
+                                            device: dev_name.clone(),
+                                            error: format!(
+                                                "final safe-value pass timed out after {}s",
+                                                SHUTDOWN_FAILSAFE_TIMEOUT.as_secs()
+                                            ),
+                                        }),
+                                    );
+                                    tracing::error!(
+                                        device = %dev_name,
+                                        "final safe-value pass timed out during shutdown"
+                                    );
+                                }
                             }
                             // Give the adapter worker a flush opportunity. This
                             // delay does not establish transmission or safety.
@@ -129,31 +191,39 @@ impl FailsafeJobs {
                             // Bound adapter teardown so a wedged driver cannot
                             // hang process exit past the service drain deadline.
                             match tokio::time::timeout(
-                                Duration::from_secs(5),
+                                SHUTDOWN_CLOSE_TIMEOUT,
                                 isolate_device_call(device.shutdown()),
                             )
                             .await
                             {
                                 Ok(res) => res,
-                                Err(_) => Ok(Err(IoError::Transport(
-                                    "device shutdown timed out after 5s".into(),
-                                ))),
+                                Err(_) => Ok(Err(IoError::Transport(format!(
+                                    "device shutdown timed out after {}s",
+                                    SHUTDOWN_CLOSE_TIMEOUT.as_secs()
+                                )))),
                             }
                         })
-                    })
-                    .await;
-                    match result {
-                        Ok(Ok(Ok(()))) => false,
-                        Ok(Ok(Err(error))) => {
+                    });
+                    match tokio::time::timeout(outer_budget, worker).await {
+                        Ok(Ok(Ok(Ok(())))) => false,
+                        Ok(Ok(Ok(Err(error)))) => {
                             tracing::warn!(device = %name, %error, "device shutdown failed");
                             true
                         }
-                        Ok(Err(panic)) => {
+                        Ok(Ok(Err(panic))) => {
                             tracing::error!(device = %name, %panic, "device shutdown panicked");
                             true
                         }
-                        Err(error) => {
+                        Ok(Err(error)) => {
                             tracing::error!(device = %name, %error, "device shutdown owner failed");
+                            true
+                        }
+                        Err(_) => {
+                            tracing::error!(
+                                device = %name,
+                                timeout_s = outer_budget.as_secs(),
+                                "device shutdown blocking worker timed out"
+                            );
                             true
                         }
                     }

@@ -15,7 +15,11 @@ impl Drop for Lease {
 }
 impl Lease {
     pub fn acquire(path: &Path) -> Result<Self, String> {
-        let parent = path.parent().ok_or("RETAIN path needs a parent")?;
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            Some(_) => Path::new("."),
+            None => return Err("RETAIN path needs a parent".into()),
+        };
         create_durable_dirs(parent)?;
         let path = fs::canonicalize(parent)
             .map_err(|e| e.to_string())?

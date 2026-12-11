@@ -131,8 +131,16 @@ impl StEmitter {
     }
     fn line(&mut self, span: Option<SfcLocation>, content: std::fmt::Arguments) {
         use std::fmt::Write;
+        let start = self.out.len();
         let _ = writeln!(self.out, "{content}");
-        self.map.push(span);
+        let lines_added = self.out[start..]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count()
+            .max(1);
+        for _ in 0..lines_added {
+            self.map.push(span.clone());
+        }
     }
     fn blank(&mut self) {
         self.out.push('\n');
@@ -168,6 +176,12 @@ pub fn transpile_to_st_with_map(prog: &SfcProgram) -> Result<(String, SfcSourceM
     for s in &prog.steps {
         if s.name.is_empty() {
             return Err(BridgeError::Parse("SFC step has empty name".into()));
+        }
+        if s.name.chars().any(|c| matches!(c, '\n' | '\r' | '\0')) {
+            return Err(BridgeError::Parse(format!(
+                "SFC step name '{}' contains a control character — rename the step",
+                s.name.escape_debug()
+            )));
         }
         if s.name.contains('\'') {
             return Err(BridgeError::Parse(format!(
@@ -238,7 +252,16 @@ pub fn transpile_to_st_with_map(prog: &SfcProgram) -> Result<(String, SfcSourceM
             )));
         }
     }
-    // Action bodies non-empty.
+    // Action bodies non-empty, and user variables must not collide with
+    // the transpiler's reserved state variables (case-insensitive in IEC).
+    for v in &prog.variables {
+        if v.name.eq_ignore_ascii_case("__sfc_step") || v.name.eq_ignore_ascii_case("__sfc_prev") {
+            return Err(BridgeError::Parse(format!(
+                "SFC variable '{}' collides with the reserved SFC state variable — rename it",
+                v.name
+            )));
+        }
+    }
     for s in &prog.steps {
         for (ai, a) in s.actions.iter().enumerate() {
             if a.body.trim().is_empty() {
@@ -462,6 +485,45 @@ fn emit_step_actions(em: &mut StEmitter, step: &SfcStep, state: StateType) {
     em.line(step_span, format_args!("    END_IF;"));
 }
 
+/// Return the prefix of `s` preceding any trailing `// …` or `(* … *)`
+/// comment, trimmed on the right. Used only to decide whether a statement
+/// line needs a terminating semicolon.
+fn strip_trailing_st_comment(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    let mut end = bytes.len();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'$' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            end = i;
+            break;
+        }
+        i += 1;
+    }
+    let mut code = s[..end].trim_end();
+    while let Some(without_close) = code.strip_suffix("*)") {
+        let Some(open) = without_close.rfind("(*") else {
+            break;
+        };
+        code = without_close[..open].trim_end();
+    }
+    code
+}
+
 /// Write an action body to the emitter, splitting on the user's own
 /// newlines so each line gets its own source-map entry. The body is
 /// trusted ST; the transpiler doesn't try to parse it.
@@ -475,13 +537,24 @@ fn emit_action_body(em: &mut StEmitter, body: &str, span: Option<SfcLocation>, i
             em.line(span.clone(), format_args!(""));
             continue;
         }
-        // Ensure the body ends with a semicolon — IEC ST requires
-        // statement terminators. If the user already supplied one,
-        // we won't double it up.
+        // Ensure bare statements end with a semicolon — IEC ST requires
+        // statement terminators — while leaving block headers (`THEN`,
+        // `ELSE`, `DO`, `OF`, `REPEAT`, `CASE` arms) and pure comment
+        // lines untouched, and inserting `;` before any trailing comment.
+        let code = strip_trailing_st_comment(trimmed);
+        let trailing_kw = code
+            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or("");
+        let is_block_header = matches!(
+            trailing_kw.to_ascii_uppercase().as_str(),
+            "THEN" | "ELSE" | "DO" | "OF" | "REPEAT" | "ELSIF" | "CASE"
+        ) && code.ends_with(trailing_kw);
         let needs_semi =
-            !trimmed.ends_with(';') && !trimmed.ends_with("END_IF") && !trimmed.ends_with("THEN");
+            !code.is_empty() && !code.ends_with(';') && !code.ends_with(':') && !is_block_header;
         if needs_semi {
-            em.line(span.clone(), format_args!("{pad}{trimmed};"));
+            let suffix = &trimmed[code.len()..];
+            em.line(span.clone(), format_args!("{pad}{code};{suffix}"));
         } else {
             em.line(span.clone(), format_args!("{pad}{trimmed}"));
         }
@@ -982,5 +1055,43 @@ mod tests {
         if let Err(e) = crate::compile(&st) {
             panic!("ironplc cannot generate code for our SFC-derived ST:\n{st}\n{e}");
         }
+    }
+
+    #[test]
+    fn action_body_handles_else_comments_and_rejects_reserved_vars() {
+        let mut prog = batch_program();
+        prog.steps[1].actions = vec![SfcAction {
+            qualifier: SfcQualifier::N,
+            body: "(* check tank *)\nIF NOT tank_full THEN\n    inlet_valve := TRUE (* open *)\nELSE\n    inlet_valve := FALSE\nEND_IF".into(),
+        }];
+        let st = transpile_to_st(&prog).expect("transpiles");
+        assert!(
+            !st.contains("ELSE;"),
+            "ELSE must not receive a trailing semicolon:\n{st}"
+        );
+        assert!(
+            !st.contains("(* check tank *);"),
+            "comment line must not receive a trailing semicolon:\n{st}"
+        );
+        assert!(
+            st.contains("inlet_valve := TRUE; (* open *)"),
+            "semicolon must go before trailing comment:\n{st}"
+        );
+        crate::compile(&st).expect("compiles cleanly via ironplc");
+
+        // Also verify // comments receive ';' before the comment, not inside it.
+        prog.steps[1].actions[0].body = "inlet_valve := TRUE // open".into();
+        let st_slash = transpile_to_st(&prog).expect("transpiles");
+        assert!(
+            st_slash.contains("inlet_valve := TRUE; // open"),
+            "{st_slash}"
+        );
+
+        let mut bad_var = batch_program();
+        bad_var.variables.push(var("__SFC_STEP", "INT", None));
+        assert!(transpile_to_st(&bad_var).is_err());
+
+        let bad_step = chain_through("bad\nstep");
+        assert!(transpile_to_st(&bad_step).is_err());
     }
 }

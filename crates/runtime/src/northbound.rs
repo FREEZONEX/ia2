@@ -81,11 +81,20 @@ pub(crate) fn feed_step(prev: Feed, lost: bool) -> FeedStep {
     }
 }
 
-/// Spawn the northbound task. Returns immediately; the task owns the
-/// MQTT connection (rumqttc's event loop reconnects with backoff on its
-/// own, so a broker restart just pauses publishing).
+/// Spawn the northbound task without an explicit shutdown signal (tests).
+#[cfg(test)]
 pub fn spawn(ctx: NorthboundCtx) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(run(ctx))
+    tokio::spawn(run(ctx, None))
+}
+
+/// Spawn the northbound task with a shutdown watch receiver. When `shutdown`
+/// flips to `true`, child tasks are aborted and the client attempts a brief
+/// retained `"offline"` publish + clean MQTT `DISCONNECT`.
+pub fn spawn_with_shutdown(
+    ctx: NorthboundCtx,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(run(ctx, Some(shutdown)))
 }
 
 /// The retained status to assert on connect and on every RE-connect: what the
@@ -110,7 +119,26 @@ fn qos_of(q: u8) -> QoS {
     }
 }
 
-async fn run(ctx: NorthboundCtx) {
+const MAX_INCOMING_PACKET_BYTES: usize = 64 * 1024;
+const MAX_OUTGOING_PACKET_BYTES: usize = 1024 * 1024;
+const MAX_SNAPSHOT_PAYLOAD_BYTES: usize = MAX_OUTGOING_PACKET_BYTES - 4096;
+
+async fn wait_shutdown_signal(shutdown: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    if let Some(rx) = shutdown.as_mut() {
+        loop {
+            if *rx.borrow() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+        *shutdown = None;
+    }
+    std::future::pending::<()>().await;
+}
+
+async fn run(ctx: NorthboundCtx, mut shutdown: Option<tokio::sync::watch::Receiver<bool>>) {
     let ctx = Arc::new(ctx);
     let cfg = &ctx.config;
     let client_id = if cfg.client_id.is_empty() {
@@ -127,6 +155,7 @@ async fn run(ctx: NorthboundCtx) {
 
     let mut options = MqttOptions::new(client_id, &cfg.broker_host, cfg.broker_port);
     options.set_keep_alive(Duration::from_secs(15));
+    options.set_max_packet_size(MAX_INCOMING_PACKET_BYTES, MAX_OUTGOING_PACKET_BYTES);
     options.set_last_will(LastWill::new(
         format!("{prefix}/status"),
         "offline",
@@ -141,31 +170,36 @@ async fn run(ctx: NorthboundCtx) {
     // Shared by the publisher and the reconnect handler below, so a broker
     // reconnect while degraded re-asserts `degraded`, not a false `online`.
     let degraded = Arc::new(AtomicBool::new(false));
+    // Set when a Live <-> Degraded transition could not be queued (queue full
+    // or disconnected), so the next tick retries until delivered or a ConnAck
+    // birth message supersedes it.
+    let status_dirty = Arc::new(AtomicBool::new(false));
     // Track live broker connectivity so the periodic publisher never fills
     // rumqttc's bounded request channel while disconnected (which would
     // deadlock any `.await` publish made on reconnect).
     let connected = Arc::new(AtomicBool::new(false));
 
-    // Publisher half — periodic snapshot + retained birth message. Owned
-    // by the runtime process; dies with it (no explicit join needed).
-    let _publisher = {
+    // Publisher half — periodic snapshot + retained status transitions.
+    let publisher_task = {
         let client = client.clone();
         let prefix = prefix.clone();
         let latest = ctx.latest.clone();
         let tap = ctx.tap.clone();
         let degraded = degraded.clone();
+        let status_dirty = status_dirty.clone();
         let connected = connected.clone();
         let interval = Duration::from_millis(cfg.publish_interval_ms.max(100) as u64);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(interval);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut warned_oversized = false;
             loop {
                 tick.tick().await;
                 let lost = crate::supervisor::assess(&tap.health()).is_some();
                 let prev = feed_of(&degraded);
                 let step = feed_step(prev, lost);
                 if let Some(status) = step.status {
-                    degraded.store(step.next == Feed::Degraded, Ordering::Relaxed);
+                    degraded.store(step.next == Feed::Degraded, Ordering::Release);
                     tracing::warn!(
                         status,
                         "northbound feed is now {status}: {}",
@@ -176,16 +210,46 @@ async fn run(ctx: NorthboundCtx) {
                             "snapshots are current again"
                         }
                     );
-                    if connected.load(Ordering::Relaxed) {
-                        let _ = client.try_publish(format!("{prefix}/status"), qos, true, status);
+                    if connected.load(Ordering::Acquire) {
+                        if client
+                            .try_publish(format!("{prefix}/status"), qos, true, status)
+                            .is_err()
+                        {
+                            status_dirty.store(true, Ordering::Release);
+                        } else {
+                            status_dirty.store(false, Ordering::Release);
+                        }
+                    } else {
+                        status_dirty.store(true, Ordering::Release);
+                    }
+                } else if status_dirty.load(Ordering::Acquire) && connected.load(Ordering::Acquire)
+                {
+                    let status = status_now(&degraded);
+                    if client
+                        .try_publish(format!("{prefix}/status"), qos, true, status)
+                        .is_ok()
+                    {
+                        status_dirty.store(false, Ordering::Release);
                     }
                 }
-                if !step.publish_snapshot || !connected.load(Ordering::Relaxed) {
+                if !step.publish_snapshot || !connected.load(Ordering::Acquire) {
                     continue;
                 }
                 let snap = latest.lock().clone();
                 let Some(snap) = snap else { continue };
                 let payload = snapshot_json(&snap);
+                if payload.len() > MAX_SNAPSHOT_PAYLOAD_BYTES {
+                    if !warned_oversized {
+                        tracing::warn!(
+                            bytes = payload.len(),
+                            max_bytes = MAX_SNAPSHOT_PAYLOAD_BYTES,
+                            "northbound snapshot exceeds MQTT max packet size; skipping"
+                        );
+                        warned_oversized = true;
+                    }
+                    continue;
+                }
+                warned_oversized = false;
                 if let Err(e) =
                     client.try_publish(format!("{prefix}/snapshot"), qos, false, payload)
                 {
@@ -200,18 +264,18 @@ async fn run(ctx: NorthboundCtx) {
     // Process inbound writes in strict FIFO order on a dedicated task so a
     // slow PLC scan never stalls MQTT keepalive/event_loop polling while
     // preserving causal command ordering (e.g., setpoint then start).
-    let write_tx = if allow_write {
+    let (write_tx, write_task) = if allow_write {
         tracing::info!(topic = %write_topic, "northbound write topic enabled");
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
         let write_ctx = ctx.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             while let Some(payload) = rx.recv().await {
                 handle_write(&write_ctx, &payload).await;
             }
         });
-        Some(tx)
+        (Some(tx), Some(task))
     } else {
-        None
+        (None, None)
     };
 
     tracing::info!(
@@ -227,41 +291,81 @@ async fn run(ctx: NorthboundCtx) {
     // rumqttc's request channel is only drained by `event_loop.poll()`, so
     // awaiting a full channel here self-deadlocks the connection.
     loop {
-        match event_loop.poll().await {
-            Ok(Event::Incoming(Packet::Publish(p))) => {
-                if let Some(tx) = &write_tx {
-                    if p.topic == write_topic && tx.try_send(p.payload.to_vec()).is_err() {
-                        tracing::warn!(topic = %write_topic, "northbound write queue full; dropping inbound command");
+        if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+            break;
+        }
+        tokio::select! {
+            _ = wait_shutdown_signal(&mut shutdown) => {
+                break;
+            }
+            ev = event_loop.poll() => {
+                match ev {
+                    Ok(Event::Incoming(Packet::Publish(p))) => {
+                        if let Some(tx) = &write_tx {
+                            if p.topic == write_topic && tx.try_send(p.payload.to_vec()).is_err() {
+                                tracing::warn!(topic = %write_topic, "northbound write queue full; dropping inbound command");
+                            }
+                        }
+                    }
+                    Ok(Event::Incoming(Packet::ConnAck(_))) => {
+                        connected.store(true, Ordering::Release);
+                        tracing::info!("northbound mqtt connected");
+                        // Subscribe before announcing status so observers waiting on
+                        // the retained birth status can immediately publish writes.
+                        // Re-read `degraded` right before publishing so a transition
+                        // that raced with `subscribe` is reflected faithfully.
+                        let client = client.clone();
+                        let status_topic = format!("{prefix}/status");
+                        let degraded = degraded.clone();
+                        let status_dirty = status_dirty.clone();
+                        let sub_topic = allow_write.then(|| write_topic.clone());
+                        tokio::spawn(async move {
+                            if let Some(topic) = sub_topic {
+                                if let Err(e) = client.subscribe(topic, qos).await {
+                                    tracing::warn!(%e, "northbound write-topic subscribe failed");
+                                }
+                            }
+                            let status_text = status_now(&degraded);
+                            match client.publish(status_topic, qos, true, status_text).await {
+                                Ok(()) => status_dirty.store(false, Ordering::Release),
+                                Err(e) => {
+                                    status_dirty.store(true, Ordering::Release);
+                                    tracing::debug!(%e, "northbound status publish failed after connect");
+                                }
+                            }
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        connected.store(false, Ordering::Release);
+                        tracing::warn!(%e, "northbound mqtt connection error; retrying");
+                        tokio::select! {
+                            _ = wait_shutdown_signal(&mut shutdown) => {
+                                break;
+                            }
+                            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                        }
                     }
                 }
             }
-            Ok(Event::Incoming(Packet::ConnAck(_))) => {
-                connected.store(true, Ordering::Relaxed);
-                tracing::info!("northbound mqtt connected");
-                // Subscribe before announcing `online` so observers waiting on
-                // the retained birth status can immediately publish writes.
-                let client = client.clone();
-                let status_topic = format!("{prefix}/status");
-                let status_text = status_now(&degraded);
-                let sub_topic = allow_write.then(|| write_topic.clone());
-                tokio::spawn(async move {
-                    if let Some(topic) = sub_topic {
-                        if let Err(e) = client.subscribe(topic, qos).await {
-                            tracing::warn!(%e, "northbound write-topic subscribe failed");
-                        }
-                    }
-                    if let Err(e) = client.publish(status_topic, qos, true, status_text).await {
-                        tracing::debug!(%e, "northbound status publish failed after connect");
-                    }
-                });
-            }
-            Ok(_) => {}
-            Err(e) => {
-                connected.store(false, Ordering::Relaxed);
-                tracing::warn!(%e, "northbound mqtt connection error; retrying");
-                tokio::time::sleep(Duration::from_secs(3)).await;
-            }
         }
+    }
+
+    publisher_task.abort();
+    if let Some(task) = write_task {
+        task.abort();
+    }
+    drop(write_tx);
+
+    // Best-effort graceful disconnect: publish retained "offline" and send
+    // DISCONNECT while pumping the event loop briefly so the broker sees it.
+    if connected.load(Ordering::Acquire) {
+        let _ = client.try_publish(format!("{prefix}/status"), qos, true, "offline");
+        let _ = client.try_disconnect();
+        let _ = tokio::time::timeout(Duration::from_millis(300), async {
+            while event_loop.poll().await.is_ok() {}
+        })
+        .await;
     }
 }
 
@@ -294,17 +398,28 @@ async fn handle_write(ctx: &NorthboundCtx, payload: &[u8]) {
     let is_real = type_name.eq_ignore_ascii_case("REAL");
     let bits = if is_real {
         let Some(f) = req.value.as_f64() else {
+            let reason = "rejected: REAL needs a finite JSON number";
+            crate::record_audit(&ctx.audit, "mqtt", "write", &req.name, None, None, reason);
             tracing::warn!(name = %req.name, "northbound write: REAL needs a number");
             return;
         };
-        (f as f32).to_bits() as i32
+        let f32_val = f as f32;
+        if !f.is_finite() || !f32_val.is_finite() {
+            let reason = "rejected: REAL value overflows finite f32 range";
+            crate::record_audit(&ctx.audit, "mqtt", "write", &req.name, None, None, reason);
+            tracing::warn!(name = %req.name, value = %req.value, "northbound write: non-finite REAL rejected");
+            return;
+        }
+        f32_val.to_bits() as i32
     } else {
         match &req.value {
             serde_json::Value::Bool(b) => *b as i32,
-            v => match v.as_i64() {
-                Some(i) => i as i32,
+            v => match v.as_i64().and_then(|i| i32::try_from(i).ok()) {
+                Some(i) => i,
                 None => {
-                    tracing::warn!(name = %req.name, "northbound write: expected int/bool");
+                    let reason = "rejected: expected bool or integer within 32-bit range";
+                    crate::record_audit(&ctx.audit, "mqtt", "write", &req.name, None, None, reason);
+                    tracing::warn!(name = %req.name, value = %req.value, "northbound write: expected int32/bool");
                     return;
                 }
             },
@@ -911,5 +1026,80 @@ mod governance_roundtrip_tests {
         tokio::time::timeout(Duration::from_secs(5), handle.shutdown())
             .await
             .expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn handle_write_rejects_non_finite_real_and_i32_overflow_with_audit() {
+        let container = ironplc_bridge::compile(
+            "PROGRAM main\nVAR sp : REAL := 0.0; cnt : DINT := 0; END_VAR\nEND_PROGRAM",
+        )
+        .unwrap();
+        let handle = ironplc_bridge::spawn_units(
+            vec![ironplc_bridge::ProgramUnit {
+                instance: "main".into(),
+                task_name: "t".into(),
+                interval_ms: 10,
+                priority: 1,
+                container,
+                retain_vars: vec![],
+            }],
+            vec![],
+            vec![],
+            None,
+            WriteGovernance::default(),
+        );
+        let latest = Arc::new(Mutex::new(Some(VarSnapshot {
+            timestamp_us: 1,
+            scan_count: 1,
+            device_health: None,
+            vars: vec![
+                VarValue {
+                    name: "sp".into(),
+                    type_name: "REAL".into(),
+                    value: "0.0".into(),
+                    bits: 0,
+                    input: None,
+                },
+                VarValue {
+                    name: "cnt".into(),
+                    type_name: "DINT".into(),
+                    value: "0".into(),
+                    bits: 0,
+                    input: None,
+                },
+            ],
+        })));
+        let audit: crate::AuditLog = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        let ctx = NorthboundCtx {
+            config: MqttNorthbound {
+                enabled: true,
+                broker_host: "127.0.0.1".into(),
+                broker_port: 1883,
+                client_id: String::new(),
+                username: String::new(),
+                password: String::new(),
+                topic_prefix: String::new(),
+                publish_interval_ms: 1000,
+                qos: 0,
+                allow_write: true,
+            },
+            project_name: "overflow".into(),
+            latest,
+            handle: handle.clone(),
+            audit: Arc::clone(&audit),
+            tap: crate::tap::TapStatus::new(),
+        };
+
+        handle_write(&ctx, br#"{"name":"sp","value":1e300}"#).await;
+        handle_write(&ctx, br#"{"name":"cnt","value":5000000000}"#).await;
+
+        let entries: Vec<_> = audit.lock().iter().cloned().collect();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert!(entries[0].result.contains("overflows finite f32"));
+        assert_eq!(entries[0].applied, None);
+        assert!(entries[1].result.contains("32-bit range"));
+        assert_eq!(entries[1].applied, None);
+
+        handle.shutdown().await;
     }
 }

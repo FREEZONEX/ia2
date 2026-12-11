@@ -599,8 +599,10 @@ impl Archive {
         if bytes.len() as u64 > MAX_FILE_BYTES {
             return Err("Engineering archive capacity exceeded".into());
         }
+        static PENDING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = PENDING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let pending = self.directory.join(format!(
-            "pending-{}-{}.json",
+            "pending-{}-{}-{seq}.json",
             std::process::id(),
             super::wall_now_us()
         ));

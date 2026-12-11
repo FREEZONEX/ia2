@@ -219,17 +219,23 @@ impl RetainControl {
         tokio::spawn(async move {
             loop {
                 let status = control.status();
+                let done = !control.active.load(Ordering::Acquire)
+                    && !control.scan_active.load(Ordering::Acquire);
+                if done {
+                    let mut engine = alarms.lock();
+                    engine.note_retain(
+                        control.id,
+                        status.attention.as_deref(),
+                        crate::monitor::wall_now_us(),
+                    );
+                    break;
+                }
                 if let Some(mut engine) = alarms.try_lock() {
                     engine.note_retain(
                         control.id,
                         status.attention.as_deref(),
                         crate::monitor::wall_now_us(),
                     );
-                }
-                if !control.active.load(Ordering::Acquire)
-                    && !control.scan_active.load(Ordering::Acquire)
-                {
-                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }

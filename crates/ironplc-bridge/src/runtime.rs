@@ -1310,6 +1310,19 @@ fn spawn_units_configured(
             DeviceSource::PrebuiltWithPausedTime(_) => ScanClock::PausedTokio,
             _ => ScanClock::System,
         };
+        // Ensure `io_rt` always tears down with a bounded grace period even on
+        // early return, panic unwind, or a wedged blocking failsafe/RETAIN task.
+        struct IoRtGuard(Option<tokio::runtime::Runtime>);
+        impl Drop for IoRtGuard {
+            fn drop(&mut self) {
+                if let Some(rt) = self.0.take() {
+                    rt.shutdown_timeout(Duration::from_millis(200));
+                }
+            }
+        }
+        let io_rt_guard = IoRtGuard(Some(io_rt));
+        let io_rt = io_rt_guard.0.as_ref().expect("io runtime present");
+
         let (mut devices, reports, failed_specs) = io_rt.block_on(acquire_devices(device_source));
 
         if let Some(capture) = devices.iter().find_map(|device| {
@@ -1331,12 +1344,22 @@ fn spawn_units_configured(
                     fault_tx,
                     format!("failed to create scan-thread runtime: {e}"),
                 );
+                // Any devices already connected must still be driven safe and
+                // shut down, and the RETAIN writer must release its lease.
+                io_rt.block_on(async {
+                    let mut jobs = FailsafeJobs::new(io_rt.handle().clone());
+                    let _ = jobs.shutdown(&mut devices, &failsafe_status_clone).await;
+                    if let Some(writer) = retain_writer {
+                        writer.finish().await;
+                    } else {
+                        retain_thread.finish_without_writer();
+                    }
+                });
                 return;
             }
         };
         let io_handle = io_rt.handle().clone();
 
-        let retain_end = retain_thread.clone();
         rt.block_on(async move {
             // Seed health from the connect outcomes: configured devices
             // that failed to connect start unhealthy (the per-round
@@ -1374,6 +1397,15 @@ fn spawn_units_configured(
             // refresh flips them healthy. Scan exit closes the handoff before
             // draining its queued adapters along with the adopted devices.
             let reconnect = Arc::new(ReconnectState::default());
+            // Always release the reconnect worker on scope exit (including
+            // panic unwind) so it never blocks forever waiting on `drained`.
+            struct ReconnectDrainGuard(Arc<ReconnectState>);
+            impl Drop for ReconnectDrainGuard {
+                fn drop(&mut self) {
+                    self.0.drained.store(true, Ordering::Release);
+                }
+            }
+            let _reconnect_drain_guard = ReconnectDrainGuard(reconnect.clone());
             let reconnect_thread = if !failed_specs.is_empty() {
                 let worker_state = reconnect.clone();
                 let spawned = std::thread::Builder::new()
@@ -1546,9 +1578,7 @@ fn spawn_units_configured(
                 std::panic::resume_unwind(panic);
             }
         });
-        if retain_end.status().persistence.final_save == retain::FinalSave::TimedOut {
-            io_rt.shutdown_timeout(Duration::from_millis(100));
-        }
+        drop(io_rt_guard);
     });
 
     ProgramHandle {
@@ -2132,12 +2162,38 @@ async fn clean_up_late_adapter(
     mut device: Box<dyn IoDevice>,
     outcome: &mut ReconnectOutcome,
 ) {
-    let failsafe = isolate_device_call(device.enter_failsafe()).await;
+    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        device.inhibit_outputs();
+    })) {
+        let error = panic_message(panic.as_ref());
+        tracing::error!(device = %name, %error, "late connection output inhibit panicked");
+    }
+    let failsafe = match tokio::time::timeout(
+        Duration::from_secs(3),
+        isolate_device_call(device.enter_failsafe()),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Ok(Err(iocore::IoError::Transport(
+            "late connection failsafe timed out after 3s".into(),
+        ))),
+    };
     if !matches!(failsafe, Ok(Ok(()))) {
         outcome.late_failsafe_failed += 1;
         tracing::error!(device = %name, ?failsafe, "late connection failsafe failed");
     }
-    let shutdown = isolate_device_call(device.shutdown()).await;
+    let shutdown = match tokio::time::timeout(
+        Duration::from_secs(3),
+        isolate_device_call(device.shutdown()),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Ok(Err(iocore::IoError::Transport(
+            "late connection shutdown timed out after 3s".into(),
+        ))),
+    };
     if !matches!(shutdown, Ok(Ok(()))) {
         outcome.late_shutdown_failed += 1;
         tracing::error!(device = %name, ?shutdown, "late connection shutdown failed");
@@ -2786,18 +2842,17 @@ async fn run_loop_async(
     let debug_maps: Arc<Vec<VariableRenderer>> = Arc::new(
         units
             .iter()
-            .map(|u| VariableRenderer::new(&u.container))
+            .map(|u| crate::global_variable_renderer(&u.container))
             .collect(),
     );
     let var_index_by_name: Vec<HashMap<String, u16>> = units
         .iter()
         .map(|unit| {
-            unit.container
-                .debug_section
-                .iter()
-                .flat_map(|debug| &debug.var_names)
-                .map(|info| (info.name.clone(), info.var_index.raw()))
-                .collect()
+            let mut map = HashMap::new();
+            for info in crate::global_var_entries(&unit.container) {
+                map.entry(info.name.clone()).or_insert(info.var_index.raw());
+            }
+            map
         })
         .collect();
     let instances: Vec<String> = units.iter().map(|u| u.instance.clone()).collect();
@@ -2948,7 +3003,7 @@ async fn run_loop_async(
     let mut output_write_warned: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     let start = scan_clock.now();
-    let mut last_snapshot = start - Duration::from_secs(1);
+    let mut last_snapshot: Option<Instant> = None;
     let mut last_retain_flush = Instant::now();
     // Every unit is due immediately on the first tick (matches the old
     // single-unit loop, which ran its first scan right away).
@@ -2993,7 +3048,7 @@ async fn run_loop_async(
     // written from the command drain, consumed one TICK at a time.
     let mut inject_stall_ms: u64 = 0;
     let mut inject_stall_scans: u32 = 0;
-    let mut last_cycle_diagnostics = Instant::now() - SNAPSHOT_PERIOD;
+    let mut last_cycle_diagnostics: Option<Instant> = None;
 
     // Device I/O, reconnect and diagnostic writer threads already exist. Apply
     // only to this dedicated scan thread, before the first begin_cycle arms the
@@ -3117,11 +3172,13 @@ async fn run_loop_async(
         // Cheap: one atomic load per device, and the lock is uncontended
         // except when an HTTP handler snapshots it. Entries for devices
         // that never connected aren't in `devices` and stay `false`.
+        let refresh_diagnostics =
+            last_cycle_diagnostics.is_none_or(|last| last.elapsed() >= SNAPSHOT_PERIOD);
         if let Ok(mut health) = device_health.try_lock() {
             for entry in health.iter_mut() {
                 if let Some(d) = devices.iter().find(|d| d.name() == entry.name) {
                     entry.healthy = d.is_healthy();
-                    if last_cycle_diagnostics.elapsed() >= SNAPSHOT_PERIOD {
+                    if refresh_diagnostics {
                         if let Some(cycle) = d.cycle_status() {
                             entry.cycle = Some(cycle);
                         }
@@ -3131,10 +3188,9 @@ async fn run_loop_async(
                     }
                 }
             }
-        }
-
-        if last_cycle_diagnostics.elapsed() >= SNAPSHOT_PERIOD {
-            last_cycle_diagnostics = Instant::now();
+            if refresh_diagnostics {
+                last_cycle_diagnostics = Some(Instant::now());
+            }
         }
 
         if pending_latch_ack.is_none() {
@@ -3266,6 +3322,13 @@ async fn run_loop_async(
                         }
                         Some((u, idx)) => {
                             if let Ok(mut f) = forces.lock() {
+                                // Remove any alias (e.g. `main.x` vs `x`) that
+                                // resolves to the same slot so one variable
+                                // cannot accumulate conflicting force entries.
+                                f.retain(|existing, _| {
+                                    resolve_var(existing, &instances, &var_index_by_name)
+                                        != Some((u, idx))
+                                });
                                 f.insert(name, value);
                                 pulses.clear((u, idx));
                             }
@@ -3284,14 +3347,25 @@ async fn run_loop_async(
                     let _ = ack.send(result);
                 }
                 RuntimeCommand::UnforceVariable { name, ack } => {
+                    let target = resolve_var(&name, &instances, &var_index_by_name);
                     if let Ok(mut f) = forces.lock() {
                         f.remove(&name);
+                        if let Some(slot) = target {
+                            f.retain(|existing, _| {
+                                resolve_var(existing, &instances, &var_index_by_name) != Some(slot)
+                            });
+                        }
                         local_forces.clear();
                         for (fname, &fval) in f.iter() {
                             if let Some((u, idx)) =
                                 resolve_var(fname, &instances, &var_index_by_name)
                             {
-                                local_forces.push((u, idx, fval));
+                                if !local_forces
+                                    .iter()
+                                    .any(|(lu, lidx, _)| *lu == u && *lidx == idx)
+                                {
+                                    local_forces.push((u, idx, fval));
+                                }
                             }
                         }
                     }
@@ -3389,7 +3463,7 @@ async fn run_loop_async(
                 }
                 last_retain_flush = Instant::now();
             }
-            if scan_clock.elapsed_since(last_snapshot) >= SNAPSHOT_PERIOD {
+            if last_snapshot.is_none_or(|last| scan_clock.elapsed_since(last) >= SNAPSHOT_PERIOD) {
                 snapshots.publish(
                     &runnings,
                     &mut input_quality,
@@ -3397,7 +3471,7 @@ async fn run_loop_async(
                     scan_clock.elapsed_since(start).as_micros() as u64,
                     max_scan_count(&clocks),
                 );
-                last_snapshot = scan_clock.now();
+                last_snapshot = Some(scan_clock.now());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
             continue;
@@ -3847,7 +3921,7 @@ async fn run_loop_async(
 
         // Snapshot at ~10 Hz (also when no unit was due this tick —
         // idle wake-ups are capped at SNAPSHOT_PERIOD below).
-        if scan_clock.elapsed_since(last_snapshot) >= SNAPSHOT_PERIOD {
+        if last_snapshot.is_none_or(|last| scan_clock.elapsed_since(last) >= SNAPSHOT_PERIOD) {
             snapshots.publish(
                 &runnings,
                 &mut input_quality,
@@ -3855,7 +3929,7 @@ async fn run_loop_async(
                 scan_clock.elapsed_since(start).as_micros() as u64,
                 max_scan_count(&clocks),
             );
-            last_snapshot = scan_clock.now();
+            last_snapshot = Some(scan_clock.now());
         }
 
         retain_control.mark_scan(clocks.iter().map(|c| c.scan_count).sum());

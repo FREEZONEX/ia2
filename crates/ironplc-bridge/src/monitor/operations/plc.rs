@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use ironplc_container::{debug_format::VariableRenderer, VarIndex};
+use ironplc_container::VarIndex;
 use ironplc_vm::VmRunning;
 use project::{operation::OperationDefinition, Mapping, WriteGovernance};
 use sha2::{Digest, Sha256};
@@ -54,14 +54,13 @@ pub fn bind(
         return Err("[operation] ack_ms must cover at least two task periods".into());
     }
 
-    let debug = VariableRenderer::new(&unit.container);
-    let symbols: BTreeMap<_, _> = unit
-        .container
-        .debug_section
-        .iter()
-        .flat_map(|section| &section.var_names)
-        .map(|info| (info.name.to_ascii_lowercase(), info.var_index.raw()))
-        .collect();
+    let debug = crate::global_variable_renderer(&unit.container);
+    let mut symbols: BTreeMap<String, u16> = BTreeMap::new();
+    for info in crate::global_var_entries(&unit.container) {
+        symbols
+            .entry(info.name.to_ascii_lowercase())
+            .or_insert(info.var_index.raw());
+    }
     let mut reserved = HashSet::new();
     let mut bind_slot = |name: &str, tag: &str| -> Result<u16, String> {
         let index = symbols

@@ -1018,3 +1018,130 @@ async fn retain_budget_uses_the_existing_latch_and_stops_output_writes() {
     );
     assert!(handle.watchdog_tripped());
 }
+
+#[tokio::test]
+async fn user_function_locals_do_not_hijack_program_variables() {
+    let src = "
+FUNCTION helper : INT
+VAR_INPUT
+    x : INT;
+    local_only : INT;
+END_VAR
+    helper := x + local_only;
+END_FUNCTION
+
+PROGRAM main
+VAR
+    x : INT := 10;
+    y : INT := 0;
+END_VAR
+    y := helper(x := x, local_only := 5);
+END_PROGRAM
+";
+    let container = crate::compile(src).expect("compiles");
+    let handle = spawn_units(
+        vec![single_unit(container, 10)],
+        vec![],
+        vec![],
+        None,
+        WriteGovernance::default(),
+    );
+    let snap = wait_for_scan(&handle, |s| s.scan_count >= 2).await;
+    assert!(
+        !snap.vars.iter().any(|v| v.name == "local_only"),
+        "function local must not leak into snapshots: {:?}",
+        snap.vars
+    );
+    assert_eq!(
+        snap.vars.iter().find(|v| v.name == "y").map(|v| v.bits),
+        Some(15),
+        "program computed y = 10 + 5"
+    );
+    // Writing `x` must update PROGRAM main's `x`, not helper's stack-frame slot.
+    handle.write_variable("x", 100).await.expect("write x");
+    let snap2 = wait_for_scan(&handle, |s| {
+        s.vars.iter().any(|v| v.name == "y" && v.bits == 105)
+    })
+    .await;
+    assert_eq!(
+        snap2.vars.iter().find(|v| v.name == "x").map(|v| v.bits),
+        Some(100)
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn force_and_unforce_aliases_clear_same_slot() {
+    let container = crate::compile(
+        "PROGRAM main\nVAR x : INT := 0; END_VAR\nx := x + 1;\nEND_PROGRAM",
+    )
+    .expect("compiles");
+    let handle = spawn_units(
+        vec![single_unit(container, 10)],
+        vec![],
+        vec![],
+        None,
+        WriteGovernance::default(),
+    );
+    let _ = wait_for_scan(&handle, |s| s.scan_count >= 1).await;
+    handle.force_variable("main.x", 77).await.expect("force qualified");
+    assert_eq!(handle.forces().len(), 1);
+    // Re-forcing via bare alias replaces instead of duplicating.
+    handle.force_variable("x", 88).await.expect("force bare");
+    assert_eq!(handle.forces().len(), 1);
+    // Unforcing via qualified alias removes the bare entry completely.
+    handle
+        .unforce_variable("MAIN.x")
+        .await
+        .expect("unforce qualified");
+    assert!(
+        handle.forces().is_empty(),
+        "unforce via alias must remove all aliases for the slot: {:?}",
+        handle.forces()
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn wedged_failsafe_device_shutdown_is_bounded() {
+    struct HangingFailsafe;
+    #[async_trait::async_trait]
+    impl IoDevice for HangingFailsafe {
+        fn name(&self) -> &str {
+            "wedged"
+        }
+        async fn read_channel(&mut self, _: &str) -> Result<ChannelValue, IoError> {
+            Ok(ChannelValue::I32(0))
+        }
+        async fn write_channel(&mut self, _: &str, _: ChannelValue) -> Result<(), IoError> {
+            Ok(())
+        }
+        async fn enter_failsafe(&mut self) -> Result<(), IoError> {
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+        async fn shutdown(&mut self) -> Result<(), IoError> {
+            Ok(())
+        }
+    }
+    let handle = spawn_units_configured(
+        vec![single_unit(trivial_container(), 10)],
+        DeviceSource::Prebuilt(vec![Box::new(HangingFailsafe)]),
+        vec![],
+        retain::RetainConfig::ephemeral(),
+        WriteGovernance::default(),
+        RECONNECT_JOIN_GRACE,
+        None,
+    );
+    let _ = wait_for_scan(&handle, |s| s.scan_count >= 1).await;
+    let started = Instant::now();
+    tokio::time::timeout(Duration::from_secs(6), handle.shutdown())
+        .await
+        .expect("shutdown must not hang forever on wedged failsafe");
+    assert!(started.elapsed() < Duration::from_secs(6));
+    let fs = handle.failsafe_status().expect("failsafe status present");
+    assert!(
+        fs.unconfirmed.iter().any(|e| e.device == "wedged"),
+        "wedged device must be recorded unconfirmed: {fs:?}"
+    );
+}

@@ -706,28 +706,166 @@ fn sanitise_ident(name: &str) -> &str {
     name.rsplit('/').next().unwrap_or(name)
 }
 
-/// Find every `CONFIGURATION … END_CONFIGURATION` block in `source` and
-/// remove it. Tolerant of case + whitespace; used to defend against POU
-/// files that still carry a pre-migration scheduling block.
-fn strip_any_configuration(source: &str) -> String {
-    let lower = source.to_ascii_lowercase();
-    let mut out = String::with_capacity(source.len());
-    let mut cursor = 0usize;
-    while let Some(start_rel) = lower[cursor..].find("configuration ") {
-        let abs = cursor + start_rel;
-        out.push_str(&source[cursor..abs]);
-        let Some(end_rel) = lower[abs..].find("end_configuration") else {
-            out.push_str(&source[abs..]);
-            cursor = source.len();
-            break;
-        };
-        let abs_end = abs + end_rel + "end_configuration".len();
-        cursor = abs_end;
-        if source.as_bytes().get(cursor).copied() == Some(b'\n') {
-            cursor += 1;
+/// Iterate only program/global-scope debug variable entries from `container`.
+///
+/// ironplc records both PROGRAM/global slots (`FunctionId::GLOBAL_SCOPE`) and
+/// user `FUNCTION`/`FUNCTION_BLOCK` parameters/locals in `debug_section.var_names`.
+/// Function/FB locals reuse low `VarIndex` numbers relative to their call frame
+/// and must never be confused with global VM slots in I/O mapping, writes/forces,
+/// snapshots, RETAIN persistence, or `[operation]` binding.
+pub(crate) fn global_var_entries(
+    container: &Container,
+) -> impl Iterator<Item = &ironplc_container::VarNameEntry> {
+    container
+        .debug_section
+        .iter()
+        .flat_map(|debug| &debug.var_names)
+        .filter(|entry| entry.function_id == ironplc_container::FunctionId::GLOBAL_SCOPE)
+}
+
+/// Build a `VariableRenderer` restricted to program/global-scope slots so
+/// function/FB local `VarNameEntry` records can never overwrite or pollute
+/// global slot metadata in snapshots, I/O mapping, or write governance.
+pub(crate) fn global_variable_renderer(
+    container: &Container,
+) -> ironplc_container::debug_format::VariableRenderer {
+    match container.debug_section.as_ref() {
+        Some(debug) => {
+            let mut seen_slots = std::collections::HashSet::new();
+            let var_names = debug
+                .var_names
+                .iter()
+                .filter(|entry| {
+                    entry.function_id == ironplc_container::FunctionId::GLOBAL_SCOPE
+                        && seen_slots.insert(entry.var_index.raw())
+                })
+                .cloned()
+                .collect();
+            let filtered = ironplc_container::DebugSection {
+                var_names,
+                string_layouts: debug.string_layouts.clone(),
+                enum_defs: debug.enum_defs.clone(),
+                ..Default::default()
+            };
+            ironplc_container::debug_format::VariableRenderer::from_debug_section(Some(&filtered))
         }
+        None => ironplc_container::debug_format::VariableRenderer::from_debug_section(None),
     }
-    out.push_str(&source[cursor..]);
+}
+
+/// Find every `CONFIGURATION … END_CONFIGURATION` block in `source` and
+/// remove it. Skips ST comments (`(* … *)`, `// …`) and string literals
+/// (`'…'`, `"…"`), and matches keywords case-insensitively on identifier
+/// boundaries with any ASCII whitespace.
+fn strip_any_configuration(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let match_kw = |pos: usize, kw: &[u8]| -> bool {
+        if pos + kw.len() > len {
+            return false;
+        }
+        if pos > 0 && is_ident(bytes[pos - 1]) {
+            return false;
+        }
+        if !bytes[pos..pos + kw.len()].eq_ignore_ascii_case(kw) {
+            return false;
+        }
+        pos + kw.len() == len || !is_ident(bytes[pos + kw.len()])
+    };
+
+    let mut out = String::with_capacity(len);
+    let mut emit_from = 0usize;
+    let mut i = 0usize;
+    let mut in_config = false;
+    let mut block_comment_depth = 0usize;
+    let mut in_line_comment = false;
+    let mut string_quote: Option<u8> = None;
+
+    while i < len {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if block_comment_depth > 0 {
+            if b == b'(' && i + 1 < len && bytes[i + 1] == b'*' {
+                block_comment_depth += 1;
+                i += 2;
+            } else if b == b'*' && i + 1 < len && bytes[i + 1] == b')' {
+                block_comment_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(q) = string_quote {
+            if b == b'$' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                string_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        // Enter comments or strings.
+        if b == b'(' && i + 1 < len && bytes[i + 1] == b'*' {
+            block_comment_depth = 1;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            string_quote = Some(b);
+            i += 1;
+            continue;
+        }
+
+        if !in_config {
+            const KW: &[u8] = b"CONFIGURATION";
+            if match_kw(i, KW)
+                && bytes
+                    .get(i + KW.len())
+                    .is_some_and(|c| c.is_ascii_whitespace())
+            {
+                out.push_str(&source[emit_from..i]);
+                in_config = true;
+                i += KW.len();
+                continue;
+            }
+        } else {
+            const END_KW: &[u8] = b"END_CONFIGURATION";
+            if match_kw(i, END_KW) {
+                i += END_KW.len();
+                if bytes.get(i) == Some(&b'\r') && bytes.get(i + 1) == Some(&b'\n') {
+                    i += 2;
+                } else if bytes.get(i) == Some(&b'\n') {
+                    i += 1;
+                }
+                emit_from = i;
+                in_config = false;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    if !in_config {
+        out.push_str(&source[emit_from..]);
+    } else {
+        // Unterminated CONFIGURATION: preserve verbatim rather than truncating the file.
+        return source.to_string();
+    }
     out
 }
 
@@ -2038,6 +2176,28 @@ mod retain_tests {
         );
         let (_container, meta) = compile_with_metadata(&src).unwrap();
         assert!(meta.retain_vars.is_empty());
+    }
+
+    #[test]
+    fn strip_any_configuration_skips_comments_strings_and_strips_multiline() {
+        let src = "\
+(* CONFIGURATION fake inside comment END_CONFIGURATION *)
+// CONFIGURATION line_comment
+PROGRAM main
+VAR s : STRING := 'CONFIGURATION in string'; END_VAR
+END_PROGRAM
+CONFIGURATION
+    cfg
+    RESOURCE res ON PLC
+        PROGRAM p WITH t : main;
+    END_RESOURCE
+END_CONFIGURATION
+";
+        let stripped = super::strip_any_configuration(src);
+        assert!(stripped.contains("fake inside comment"));
+        assert!(stripped.contains("'CONFIGURATION in string'"));
+        assert!(!stripped.contains("RESOURCE res ON PLC"));
+        assert!(!stripped.contains("END_CONFIGURATION\n"));
     }
 }
 

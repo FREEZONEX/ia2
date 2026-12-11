@@ -96,12 +96,21 @@ pub struct AlarmEngine {
 
 impl AlarmEngine {
     pub fn new(defs: Vec<AlarmDef>) -> Self {
-        let states = defs
+        let mut seen = std::collections::HashSet::with_capacity(defs.len());
+        let mut unique_defs = Vec::with_capacity(defs.len());
+        for def in defs {
+            if seen.insert(def.id.clone()) {
+                unique_defs.push(def);
+            } else {
+                tracing::warn!(id = %def.id, "duplicate alarm id ignored; keeping first definition");
+            }
+        }
+        let states = unique_defs
             .iter()
             .map(|d| (d.id.clone(), AlarmRuntime::default()))
             .collect();
         Self {
-            defs,
+            defs: unique_defs,
             device_defs: HashMap::new(),
             builtin_defs: HashMap::new(),
             retain_owner: None,
@@ -257,10 +266,22 @@ impl AlarmEngine {
                     .copied()
                     .filter(|v| !v.input.as_ref().is_some_and(|q| q.stale))
                     .and_then(|v| {
-                        let value = typed_value(&v.type_name, v.bits, &v.value);
-                        value
-                            .as_f64()
-                            .or_else(|| value.as_bool().map(|b| u8::from(b) as f64))
+                        // Decode REAL/LREAL directly from raw IEEE-754 slot bits
+                        // so ±Infinity still trips high/low process alarms instead
+                        // of being dropped by JSON number conversion; NaN stays
+                        // unorderable and is ignored.
+                        if v.type_name.eq_ignore_ascii_case("REAL") {
+                            let f = f32::from_bits(v.bits as u32) as f64;
+                            (!f.is_nan()).then_some(f)
+                        } else if v.type_name.eq_ignore_ascii_case("LREAL") {
+                            let f = f64::from_bits(v.bits);
+                            (!f.is_nan()).then_some(f)
+                        } else {
+                            let value = typed_value(&v.type_name, v.bits, &v.value);
+                            value
+                                .as_f64()
+                                .or_else(|| value.as_bool().map(|b| u8::from(b) as f64))
+                        }
                     });
                 (def, value)
             })
@@ -286,8 +307,23 @@ impl AlarmEngine {
             };
 
             let raw = eval_condition(def, value, st.active);
+            // Clamp ±Infinity to finite bounds only when storing JSON-facing
+            // metadata so serde_json never emits `null` for an f64 field.
+            let recorded_value = if value.is_finite() {
+                value
+            } else if value.is_sign_positive() {
+                f64::MAX
+            } else {
+                f64::MIN
+            };
             if raw {
-                let held_since = *st.pending_since_us.get_or_insert(now_us);
+                let held_since = match st.pending_since_us {
+                    Some(since) if since <= now_us => since,
+                    _ => {
+                        st.pending_since_us = Some(now_us);
+                        now_us
+                    }
+                };
                 let held_long_enough =
                     now_us.saturating_sub(held_since) >= def.delay_ms as u64 * 1000;
                 if !st.active && held_long_enough {
@@ -295,12 +331,12 @@ impl AlarmEngine {
                     st.acked = false;
                     st.cleared_unacked = false;
                     st.raised_at_us = wall_now_us;
-                    st.value_at_raise = value;
+                    st.value_at_raise = recorded_value;
                     st.count += 1;
                     changed = true;
                     push_journal(
                         &mut self.journal,
-                        journal_entry(def, wall_now_us, "raised", value),
+                        journal_entry(def, wall_now_us, "raised", recorded_value),
                     );
                 }
             } else {
@@ -313,7 +349,7 @@ impl AlarmEngine {
                     changed = true;
                     push_journal(
                         &mut self.journal,
-                        journal_entry(def, wall_now_us, "returned", value),
+                        journal_entry(def, wall_now_us, "returned", recorded_value),
                     );
                 }
             }
@@ -725,6 +761,50 @@ mod tests {
         assert!(eng.states()[0].active, "unknown cannot confirm a return");
         assert!(eng.note_snapshot(&snap(3_000_000, 0.0), 6));
         assert!(!eng.states()[0].active);
+    }
+
+    #[test]
+    fn infinity_raises_high_alarm_and_clock_rewind_resets_debounce() {
+        let mut eng = AlarmEngine::new(vec![
+            AlarmDef {
+                id: "hi".into(),
+                variable: "level".into(),
+                condition: AlarmCondition::Gt,
+                limit: Some(80.0),
+                deadband: 0.0,
+                delay_ms: 500,
+                severity: AlarmSeverity::High,
+                message: "high level".into(),
+            },
+            // Duplicate id must be ignored, not double-evaluated.
+            AlarmDef {
+                id: "hi".into(),
+                variable: "level".into(),
+                condition: AlarmCondition::Lt,
+                limit: Some(10.0),
+                deadband: 0.0,
+                delay_ms: 0,
+                severity: AlarmSeverity::High,
+                message: "dup".into(),
+            },
+        ]);
+        assert_eq!(eng.states().len(), 1);
+
+        // NaN is unorderable and ignored.
+        assert!(!eng.note_snapshot(&snap(10_000_000, f32::NAN), 1));
+        assert!(!eng.states()[0].active);
+
+        // +Infinity starts debounce at t=10s; then clock rewinds to t=1s,
+        // resetting pending_since_us so debounce finishes at t=1.5s.
+        assert!(!eng.note_snapshot(&snap(10_000_000, f32::INFINITY), 2));
+        assert!(!eng.note_snapshot(&snap(1_000_000, f32::INFINITY), 3));
+        assert!(!eng.note_snapshot(&snap(1_400_000, f32::INFINITY), 4));
+        assert!(eng.note_snapshot(&snap(1_500_000, f32::INFINITY), 5));
+        assert!(eng.states()[0].active);
+        assert!(
+            eng.states()[0].value_at_raise.is_finite(),
+            "recorded value_at_raise must stay JSON-finite"
+        );
     }
 
     #[test]

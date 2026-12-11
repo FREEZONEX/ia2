@@ -200,7 +200,7 @@ impl Historian {
             if let Err(e) = std::fs::create_dir_all(&dir) {
                 tracing::warn!(%e, dir = %dir.display(), "history dir unavailable — memory only");
             } else {
-                preload(&mut inner.series, &dir, capacity);
+                inner.last_sample_us = preload(&mut inner.series, &dir, capacity);
                 let mut files = Persist {
                     dir,
                     file: None,
@@ -365,10 +365,13 @@ impl Historian {
                     // full 2-hour rings skip old samples in O(log N).
                     let start = samples.partition_point(|(t, _, _)| *t < from_us);
                     for (t, v, stale) in samples.iter().skip(start) {
+                        if *t < from_us {
+                            continue;
+                        }
                         if to_us > 0 && *t > to_us {
                             break;
                         }
-                        let bucket = t - (t - from_us) % step_us;
+                        let bucket = t - t.saturating_sub(from_us) % step_us;
                         match points.last_mut() {
                             Some(p) if p.t_us == bucket => {
                                 p.min = p.min.min(*v);
@@ -468,11 +471,15 @@ fn rotate(p: &mut Persist) {
 
 /// Load the newest segments into fresh rings so an edge restart keeps
 /// its recent history. Reads oldest→newest so rings end up in order.
+/// When a newer segment carries a rewound timestamp (from a fresh runtime
+/// boot), earlier pre-rewind runs are discarded so every ring remains
+/// strictly non-decreasing in `t`.
 fn preload(
     series: &mut HashMap<String, VecDeque<(u64, f64, bool)>>,
     dir: &PathBuf,
     capacity: usize,
-) {
+) -> u64 {
+    let mut last_t: u64 = 0;
     for seg in segment_paths(dir) {
         let Ok(file) = std::fs::File::open(&seg) else {
             continue;
@@ -487,6 +494,10 @@ fn preload(
             let Some(vals) = row.get("v").and_then(|v| v.as_object()) else {
                 continue;
             };
+            if t < last_t {
+                series.clear();
+            }
+            last_t = t;
             for (name, v) in vals {
                 if let Some(v) = v.as_f64() {
                     let ring = series
@@ -504,6 +515,7 @@ fn preload(
             }
         }
     }
+    last_t
 }
 
 #[cfg(test)]
@@ -812,5 +824,31 @@ mod tests {
         assert_eq!(points[0].stale, None);
         assert_eq!(points[1].stale, Some(true));
         assert_eq!(points[2].stale, None, "recovery resumes fresh samples");
+    }
+
+    #[test]
+    fn preloaded_rewind_does_not_underflow_query() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("history-00000000000000000001.jsonl"),
+            "{\"t\":50000000,\"v\":{\"flow\":5.0},\"stale\":[]}\n\
+             {\"t\":60000000,\"v\":{\"flow\":6.0},\"stale\":[]}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("history-00000000000000000002.jsonl"),
+            "{\"t\":1000000,\"v\":{\"flow\":1.0},\"stale\":[]}\n\
+             {\"t\":2000000,\"v\":{\"flow\":2.0},\"stale\":[]}\n",
+        )
+        .unwrap();
+
+        let h = Historian::new(1_000_000, 100, Some(dir.path().to_path_buf()));
+        let resp = h.query(&["flow".into()], 1_500_000, 0, 1_000);
+        assert_eq!(resp.series[0].points.len(), 1);
+        assert_eq!(resp.series[0].points[0].v, 2.0);
+        let all = h.query(&["flow".into()], 0, 0, 1_000);
+        assert_eq!(all.series[0].points.len(), 2);
+        assert_eq!(all.series[0].points[0].v, 1.0);
+        assert_eq!(all.series[0].points[1].v, 2.0);
     }
 }

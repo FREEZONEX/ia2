@@ -32,9 +32,9 @@ use ts_rs::TS;
 
 use crate::errors::{BridgeError, NameClash};
 
-/// `(instance_name, fb_type)`. Stable across iterations because we
-/// build it from a deterministic walk of the program.
-type FbInstanceTable = BTreeMap<String, String>;
+/// `instance_name -> (fb_type, first_rung_id)`. Stable across iterations
+/// because we build it from a deterministic walk of the program.
+type FbInstanceTable = BTreeMap<String, (String, String)>;
 
 // =================================================================
 //   Source map
@@ -101,10 +101,19 @@ impl StEmitter {
         }
     }
 
-    /// Emit one line of ST plus a source-map entry.
+    /// Emit one line of ST plus a source-map entry per emitted newline so
+    /// embedded newlines never desynchronize line lookups.
     fn line(&mut self, span: Option<LdLocation>, content: std::fmt::Arguments) {
+        let start = self.out.len();
         let _ = writeln!(self.out, "{content}");
-        self.map.push(span);
+        let lines_added = self.out[start..]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count()
+            .max(1);
+        for _ in 0..lines_added {
+            self.map.push(span.clone());
+        }
     }
 
     /// Emit a single newline (no LD origin).
@@ -292,19 +301,19 @@ pub fn instance_name_clash(prog: &LdProgram) -> Option<NameClash<LdLocation>> {
 }
 
 /// Walk all rung logic trees, gathering every `FbCall` instance. Errors
-/// if the same instance name appears with two different FB types.
+/// if the same instance name appears with two different FB types (case-insensitive).
 fn collect_fb_instances(rungs: &[LdRung]) -> Result<FbInstanceTable, BridgeError> {
     let mut table = FbInstanceTable::new();
     for rung in rungs {
         walk_for_fb_calls(&rung.logic, &mut |instance, fb_type| {
-            if let Some(prev) = table.get(instance) {
-                if prev != fb_type {
+            if let Some((prev, _)) = table.get(instance) {
+                if !prev.eq_ignore_ascii_case(fb_type) {
                     return Err(BridgeError::Parse(format!(
                         "FB instance '{instance}' declared with conflicting types '{prev}' and '{fb_type}'"
                     )));
                 }
             } else {
-                table.insert(instance.to_string(), fb_type.to_string());
+                table.insert(instance.to_string(), (fb_type.to_string(), rung.id.clone()));
             }
             Ok(())
         })?;
@@ -387,12 +396,26 @@ fn write_variable_blocks(
             for tmp in rung_temps {
                 em.line(None, format_args!("        {tmp} : BOOL;"));
             }
-            for (instance, fb_type) in fb_instances {
-                em.line(None, format_args!("        {instance} : {fb_type};"));
+            for (instance, (fb_type, rung_id)) in fb_instances {
+                em.line(
+                    Some(LdLocation::FbCall {
+                        rung_id: rung_id.clone(),
+                        instance: instance.clone(),
+                    }),
+                    format_args!("        {instance} : {fb_type};"),
+                );
             }
         }
         em.line(None, format_args!("    END_VAR"));
     }
+}
+
+/// Strip characters that would terminate or break out of an ST `(* … *)`
+/// comment (such as `*)` or newlines in a user-authored rung label/id).
+fn sanitize_st_comment(text: &str) -> String {
+    text.replace(['\r', '\n'], " ")
+        .replace("*)", "* )")
+        .replace("(*", "( *")
 }
 
 fn emit_rung(
@@ -408,19 +431,29 @@ fn emit_rung(
             idx, rung.id
         )));
     }
+    for (ci, coil) in rung.coils.iter().enumerate() {
+        if coil.var.trim().is_empty() {
+            return Err(BridgeError::Parse(format!(
+                "LD rung {} ({}) coil #{ci} has empty variable name",
+                idx, rung.id
+            )));
+        }
+    }
     let logic = render_node(&rung.logic)?;
     let rung_span = LdLocation::Rung {
         rung_id: rung.id.clone(),
     };
+    let safe_id = sanitize_st_comment(&rung.id);
     if let Some(label) = &rung.label {
+        let safe_label = sanitize_st_comment(label);
         em.line(
             Some(rung_span.clone()),
-            format_args!("    (* rung {}: {} *)", rung.id, label),
+            format_args!("    (* rung {safe_id}: {safe_label} *)"),
         );
     } else {
         em.line(
             Some(rung_span.clone()),
-            format_args!("    (* rung {} *)", rung.id),
+            format_args!("    (* rung {safe_id} *)"),
         );
     }
 

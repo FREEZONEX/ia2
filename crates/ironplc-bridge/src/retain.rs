@@ -154,11 +154,7 @@ impl Plan {
                 .start()
                 .map_err(|e| format!("RETAIN initial VM: {e:?}"))?;
             for name in &unit.retain_vars {
-                let info = unit
-                    .container
-                    .debug_section
-                    .iter()
-                    .flat_map(|d| &d.var_names)
+                let info = crate::global_var_entries(&unit.container)
                     .find(|v| &v.name == name)
                     .ok_or_else(|| {
                         format!("RETAIN declaration {name} has no supported debug slot")

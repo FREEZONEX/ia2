@@ -80,8 +80,16 @@ impl StEmitter {
 
     fn line(&mut self, span: Option<FbdLocation>, content: std::fmt::Arguments) {
         use std::fmt::Write;
+        let start = self.out.len();
         let _ = writeln!(self.out, "{content}");
-        self.map.push(span);
+        let lines_added = self.out[start..]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count()
+            .max(1);
+        for _ in 0..lines_added {
+            self.map.push(span.clone());
+        }
     }
 
     fn blank(&mut self) {
@@ -172,6 +180,12 @@ pub fn transpile_to_st_with_map(prog: &FbdProgram) -> Result<(String, FbdSourceM
                 out.variable, out.from_block
             )));
         }
+        if out.from_pin.trim().is_empty() {
+            return Err(BridgeError::Parse(format!(
+                "Output binding '{}' wired from block '{}' has empty source pin",
+                out.variable, out.from_block
+            )));
+        }
     }
     // 4. Each VAR_OUTPUT is driven by at most one binding, in any
     //    spelling — `Out` and `out` are one variable.
@@ -201,11 +215,11 @@ pub fn transpile_to_st_with_map(prog: &FbdProgram) -> Result<(String, FbdSourceM
     };
 
     // FB instances declared in the internal VAR block, in
-    // deterministic order (BTree by instance name).
-    let fb_instances: BTreeMap<String, String> = prog
+    // deterministic order (BTree by instance name), tagged back to their block.
+    let fb_instances: BTreeMap<String, (String, String)> = prog
         .blocks
         .iter()
-        .map(|b| (b.instance.clone(), b.fb_type.clone()))
+        .map(|b| (b.instance.clone(), (b.fb_type.clone(), b.id.clone())))
         .collect();
 
     em.line(None, format_args!("{} {}", head, prog.name));
@@ -294,7 +308,7 @@ pub fn instance_name_clash(prog: &FbdProgram) -> Option<NameClash<FbdLocation>> 
 fn write_variable_blocks(
     em: &mut StEmitter,
     vars: &[LdVariable],
-    fb_instances: &BTreeMap<String, String>,
+    fb_instances: &BTreeMap<String, (String, String)>,
 ) {
     for section in [
         LdVarSection::Input,
@@ -320,13 +334,17 @@ fn write_variable_blocks(
                 format_args!("        {} : {}{};", v.name, v.type_name, init),
             );
         }
-        // Internal VAR also carries the synthesised FB instance
-        // declarations. These have no FBD origin (they're transpiler
-        // bookkeeping); diagnostics on them are transpiler bugs, not
-        // user authoring problems.
+        // Internal VAR also carries the synthesised FB instance declarations,
+        // mapped to their originating block so unknown-FB diagnostics point
+        // straight at the offending block on the canvas.
         if section == LdVarSection::Internal {
-            for (inst, ty) in fb_instances {
-                em.line(None, format_args!("        {inst} : {ty};"));
+            for (inst, (ty, block_id)) in fb_instances {
+                em.line(
+                    Some(FbdLocation::Block {
+                        block_id: block_id.clone(),
+                    }),
+                    format_args!("        {inst} : {ty};"),
+                );
             }
         }
         em.line(None, format_args!("    END_VAR"));

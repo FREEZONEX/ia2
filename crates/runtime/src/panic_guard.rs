@@ -42,11 +42,17 @@ fn handler_panic_response(payload: Box<dyn std::any::Any + Send + 'static>) -> R
 /// finished router, so the `500` it produces still carries the headers a
 /// permitted cross-origin page needs to read it; without them a browser
 /// client on the other end of the tunnel would see an opaque network error.
+/// Bound JSON request bodies on the edge control surface so malformed or
+/// runaway payloads cannot exhaust RAM on an embedded controller.
+const MAX_API_BODY_BYTES: usize = 256 * 1024;
+
 pub(crate) fn with_api_layers<S>(routes: Router<S>) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
-    routes.layer(CatchPanicLayer::custom(handler_panic_response))
+    routes
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_API_BODY_BYTES))
+        .layer(CatchPanicLayer::custom(handler_panic_response))
 }
 
 /// Keep web pages in the user's browser from driving this runtime, whichever
