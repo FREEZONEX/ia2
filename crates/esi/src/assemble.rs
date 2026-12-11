@@ -92,17 +92,30 @@ pub struct ProcessImage {
     pub input_bytes: u16,
 }
 
+/// Maximum modular slots accepted by [`assemble_for_device`] (EtherCAT modular
+/// couplers support well under 256 slices; capping prevents adversarial amplification).
+pub const MAX_DETECTED_SLOTS: usize = 256;
+const MAX_IMAGE_BITS: u32 = u16::MAX as u32 * 8;
+
 /// Failure assembling a process image.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AssembleError {
     #[error("ESI describes no <Device>")]
     NoDevice,
+    #[error("detected slot count {0} exceeds maximum {MAX_DETECTED_SLOTS}")]
+    TooManySlots(usize),
     #[error("detected module ident {ident:#010x} (slot {slot}) is not in the ESI module table")]
     UnknownModule { slot: usize, ident: u32 },
     #[error("process image exceeds 65535 bytes in the {0:?} direction")]
     ImageTooLarge(PdoDirection),
     #[error("ESI device has no {0:?} SyncManager but the assembled image is non-empty")]
     MissingSyncManager(PdoDirection),
+    #[error("ESI {direction:?} SyncManager has invalid StartAddress {start_address:#06x} for {length} bytes")]
+    InvalidSyncManagerRange {
+        direction: PdoDirection,
+        start_address: u16,
+        length: u16,
+    },
 }
 
 /// Assemble the process image for the first device in `esi`, given the
@@ -122,6 +135,9 @@ pub fn assemble_for_device(
     modules: &[EsiModule],
     detected: &[u32],
 ) -> Result<ProcessImage, AssembleError> {
+    if detected.len() > MAX_DETECTED_SLOTS {
+        return Err(AssembleError::TooManySlots(detected.len()));
+    }
     let mut channels = Vec::new();
     // Per-direction running bit cursors. EtherCAT packs entries
     // contiguously by bits across all PDOs in the direction.
@@ -143,7 +159,7 @@ pub fn assemble_for_device(
                     slot,
                     pdo.index,
                     e,
-                );
+                )?;
             }
         }
         for pdo in &module.tx_pdo {
@@ -155,7 +171,7 @@ pub fn assemble_for_device(
                     slot,
                     pdo.index,
                     e,
-                );
+                )?;
             }
         }
     }
@@ -174,6 +190,13 @@ pub fn assemble_for_device(
         let s = device
             .output_sm()
             .ok_or(AssembleError::MissingSyncManager(PdoDirection::Output))?;
+        if s.start_address == 0 || s.start_address.checked_add(output_bytes).is_none() {
+            return Err(AssembleError::InvalidSyncManagerRange {
+                direction: PdoDirection::Output,
+                start_address: s.start_address,
+                length: output_bytes,
+            });
+        }
         sm.push(SmConfig {
             kind: SmKind::Outputs,
             direction: PdoDirection::Output,
@@ -192,6 +215,13 @@ pub fn assemble_for_device(
         let s = device
             .input_sm()
             .ok_or(AssembleError::MissingSyncManager(PdoDirection::Input))?;
+        if s.start_address == 0 || s.start_address.checked_add(input_bytes).is_none() {
+            return Err(AssembleError::InvalidSyncManagerRange {
+                direction: PdoDirection::Input,
+                start_address: s.start_address,
+                length: input_bytes,
+            });
+        }
         sm.push(SmConfig {
             kind: SmKind::Inputs,
             direction: PdoDirection::Input,
@@ -226,13 +256,19 @@ fn place(
     slot: usize,
     pdo_index: u16,
     e: &crate::model::Entry,
-) {
+) -> Result<(), AssembleError> {
+    let next_bits = bits
+        .checked_add(e.bit_len as u32)
+        .filter(|&n| n <= MAX_IMAGE_BITS)
+        .ok_or(AssembleError::ImageTooLarge(direction))?;
     // Index 0 = padding/gap: it occupies space but is not a mappable point.
     if e.index != 0 {
+        let byte_offset =
+            u16::try_from(*bits / 8).map_err(|_| AssembleError::ImageTooLarge(direction))?;
         channels.push(EsiChannel {
             name: channel_name(slot, e),
             direction,
-            byte_offset: (*bits / 8) as u16,
+            byte_offset,
             bit_offset: (*bits % 8) as u8,
             bit_len: e.bit_len,
             object_index: e.index,
@@ -242,7 +278,8 @@ fn place(
             slot,
         });
     }
-    *bits += e.bit_len as u32;
+    *bits = next_bits;
+    Ok(())
 }
 
 /// Channel name: the ESI entry name, namespaced by slot so two modules
@@ -603,5 +640,44 @@ mod tests {
         assert!(img.channels.is_empty());
         assert!(img.sm.is_empty());
         assert!(img.fmmu.is_empty());
+    }
+
+    #[test]
+    fn rejects_too_many_slots_and_zero_bitlen_and_missing_sm_start() {
+        let too_many = vec![0x10u32; MAX_DETECTED_SLOTS + 1];
+        assert!(matches!(
+            assemble(&esi(), &too_many),
+            Err(AssembleError::TooManySlots(_))
+        ));
+
+        let zero_bit = r##"
+<EtherCATInfo><Descriptions>
+ <Devices><Device><Type>C</Type>
+  <Sm StartAddress="#x1400" ControlByte="#x20">Inputs</Sm>
+ </Device></Devices>
+ <Modules><Module><Type ModuleIdent="#x1">M</Type>
+  <TxPdo><Index>#x1A00</Index>
+   <Entry><Index>#x6000</Index><SubIndex>1</SubIndex><BitLen>0</BitLen><Name>A</Name><DataType>BOOL</DataType></Entry>
+  </TxPdo>
+ </Module></Modules>
+</Descriptions></EtherCATInfo>"##;
+        assert!(parse(zero_bit).is_err());
+
+        let zero_sm = r##"
+<EtherCATInfo><Descriptions>
+ <Devices><Device><Type>C</Type>
+  <Sm ControlByte="#x20">Inputs</Sm>
+ </Device></Devices>
+ <Modules><Module><Type ModuleIdent="#x1">M</Type>
+  <TxPdo><Index>#x1A00</Index>
+   <Entry><Index>#x6000</Index><SubIndex>1</SubIndex><BitLen>8</BitLen><Name>A</Name><DataType>USINT</DataType></Entry>
+  </TxPdo>
+ </Module></Modules>
+</Descriptions></EtherCATInfo>"##;
+        let parsed = parse(zero_sm).unwrap();
+        assert!(matches!(
+            assemble(&parsed, &[0x1]),
+            Err(AssembleError::InvalidSyncManagerRange { .. })
+        ));
     }
 }

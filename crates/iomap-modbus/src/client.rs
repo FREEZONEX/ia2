@@ -336,6 +336,7 @@ impl ModbusDevice {
                 dups.join(", ")
             )));
         }
+        validate_modbus_channels(&name, &config.channels)?;
         let timeout = request_timeout(config);
         let mut client = establish(&config.transport, config.slave_id, timeout).await?;
 
@@ -626,6 +627,63 @@ fn annotate_rtu_connect_failure(transport: &ModbusTransport, err: IoError) -> Io
     err
 }
 
+fn validate_modbus_channels(device: &str, channels: &[ModbusChannel]) -> Result<(), IoError> {
+    for ch in channels {
+        if let Some(bit) = ch.bit {
+            if bit > 15 {
+                return Err(IoError::Connect(format!(
+                    "device '{device}' channel '{}': bit index {bit} out of range 0..=15",
+                    ch.name
+                )));
+            }
+        }
+        if let Some(s) = ch.scale {
+            if !s.raw_min.is_finite()
+                || !s.raw_max.is_finite()
+                || !s.eng_min.is_finite()
+                || !s.eng_max.is_finite()
+            {
+                return Err(IoError::Connect(format!(
+                    "device '{device}' channel '{}': scaling bounds must be finite",
+                    ch.name
+                )));
+            }
+            if (s.raw_max - s.raw_min).abs() < f64::EPSILON
+                || (s.eng_max - s.eng_min).abs() < f64::EPSILON
+            {
+                return Err(IoError::Connect(format!(
+                    "device '{device}' channel '{}': scaling raw/eng spans must be non-zero",
+                    ch.name
+                )));
+            }
+        }
+        if let Some(ModbusFailsafe::Value { value }) = ch.failsafe {
+            if !value.is_finite() {
+                return Err(IoError::Connect(format!(
+                    "device '{device}' channel '{}': failsafe value must be finite",
+                    ch.name
+                )));
+            }
+        }
+        if let Some(db) = ch.deadband {
+            if !db.is_finite() || db < 0.0 {
+                return Err(IoError::Connect(format!(
+                    "device '{device}' channel '{}': deadband must be finite and >= 0",
+                    ch.name
+                )));
+            }
+        }
+        let len = unit_len(ch);
+        if u32::from(ch.address) + u32::from(len) > 65_536 {
+            return Err(IoError::Connect(format!(
+                "device '{device}' channel '{}': address {} + width {len} exceeds 16-bit Modbus space",
+                ch.name, ch.address
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// How many addressable units (registers or bits) a channel occupies.
 fn unit_len(ch: &ModbusChannel) -> u16 {
     match ch.kind {
@@ -663,17 +721,16 @@ fn plan_spans_with_gap(channels: &[ModbusChannel], max_gap: u16) -> Vec<Span> {
         points.sort_unstable();
         let mut current: Option<Span> = None;
         for (addr, len) in points {
-            let end = addr.saturating_add(len);
+            let addr_u32 = u32::from(addr);
+            let end_u32 = addr_u32 + u32::from(len);
             match current.as_mut() {
                 Some(span)
-                    if addr
-                        <= span
-                            .start
-                            .saturating_add(span.count)
-                            .saturating_add(max_gap)
-                        && end - span.start <= max =>
+                    if addr_u32
+                        <= u32::from(span.start) + u32::from(span.count) + u32::from(max_gap)
+                        && end_u32 - u32::from(span.start) <= u32::from(max) =>
                 {
-                    span.count = span.count.max(end - span.start);
+                    let new_count = (end_u32 - u32::from(span.start)) as u16;
+                    span.count = span.count.max(new_count);
                 }
                 _ => {
                     if let Some(done) = current.take() {
@@ -699,11 +756,11 @@ fn scale_to_eng(ch: &ModbusChannel, raw: f64) -> f64 {
         return raw;
     };
     let span = s.raw_max - s.raw_min;
-    if !span.is_finite() || span.abs() < f64::EPSILON {
+    if !raw.is_finite() || !span.is_finite() || span.abs() < f64::EPSILON {
         return raw;
     }
     let eng = s.eng_min + (raw - s.raw_min) * (s.eng_max - s.eng_min) / span;
-    if s.clamp {
+    if s.clamp && eng.is_finite() && s.eng_min.is_finite() && s.eng_max.is_finite() {
         let (lo, hi) = if s.eng_min <= s.eng_max {
             (s.eng_min, s.eng_max)
         } else {
@@ -720,11 +777,11 @@ fn scale_to_raw(ch: &ModbusChannel, eng: f64) -> f64 {
         return eng;
     };
     let span = s.eng_max - s.eng_min;
-    if !span.is_finite() || span.abs() < f64::EPSILON {
+    if !eng.is_finite() || !span.is_finite() || span.abs() < f64::EPSILON {
         return eng;
     }
     let raw = s.raw_min + (eng - s.eng_min) * (s.raw_max - s.raw_min) / span;
-    if s.clamp {
+    if s.clamp && raw.is_finite() && s.raw_min.is_finite() && s.raw_max.is_finite() {
         let (lo, hi) = if s.raw_min <= s.raw_max {
             (s.raw_min, s.raw_max)
         } else {
@@ -862,8 +919,14 @@ fn encode_regs(ch: &ModbusChannel, value: ChannelValue) -> Result<Vec<u16>, IoEr
 }
 
 fn encode_wire(ch: &ModbusChannel, value: ChannelValue) -> Result<WireValue, IoError> {
+    if !value.to_f64().is_finite() {
+        return Err(IoError::TypeMismatch {
+            channel: ch.name.clone(),
+            value,
+        });
+    }
     match ch.kind {
-        ModbusChannelKind::Coil => Ok(WireValue::Coil(value.to_i32() != 0)),
+        ModbusChannelKind::Coil => Ok(WireValue::Coil(value.to_f64() != 0.0)),
         ModbusChannelKind::HoldingRegister => {
             if let Some(bit) = ch.bit {
                 if bit > 15 {
@@ -874,7 +937,7 @@ fn encode_wire(ch: &ModbusChannel, value: ChannelValue) -> Result<WireValue, IoE
                 }
                 Ok(WireValue::Bit {
                     bit,
-                    on: value.to_i32() != 0,
+                    on: value.to_f64() != 0.0,
                 })
             } else {
                 Ok(WireValue::Regs(encode_regs(ch, value)?))
@@ -907,11 +970,21 @@ async fn read_one_span(
                 }
                 _ => request(timeout, client.read_discrete_inputs(span.start, span.count)).await?,
             };
+            if bits.len() < span.count as usize {
+                return Err(XferError::Protocol(format!(
+                    "short modbus bit response at {}: expected {}, got {}",
+                    span.start,
+                    span.count,
+                    bits.len()
+                )));
+            }
             for ch in channels.iter().filter(|c| c.kind == span.kind) {
                 if ch.address >= span.start {
                     let off = (ch.address - span.start) as usize;
-                    if let Some(&b) = bits.get(off) {
-                        staged.push((ch.name.clone(), ChannelValue::Bool(b)));
+                    if off < span.count as usize {
+                        if let Some(&b) = bits.get(off) {
+                            staged.push((ch.name.clone(), ChannelValue::Bool(b)));
+                        }
                     }
                 }
             }
@@ -927,16 +1000,26 @@ async fn read_one_span(
                 }
                 _ => request(timeout, client.read_input_registers(span.start, span.count)).await?,
             };
+            if words.len() < span.count as usize {
+                return Err(XferError::Protocol(format!(
+                    "short modbus register response at {}: expected {}, got {}",
+                    span.start,
+                    span.count,
+                    words.len()
+                )));
+            }
             if span.kind == ModbusChannelKind::HoldingRegister {
-                for (i, &w) in words.iter().enumerate() {
-                    holding_shadow.insert(span.start.saturating_add(i as u16), w);
+                for (i, &w) in words.iter().take(span.count as usize).enumerate() {
+                    if let Some(addr) = span.start.checked_add(i as u16) {
+                        holding_shadow.insert(addr, w);
+                    }
                 }
             }
             for ch in channels.iter().filter(|c| c.kind == span.kind) {
                 if ch.address >= span.start {
                     let off = (ch.address - span.start) as usize;
                     let end = off + ch.data_type.register_len() as usize;
-                    if end <= words.len() {
+                    if end <= span.count as usize && end <= words.len() {
                         staged.push((ch.name.clone(), decode_regs(ch, &words[off..end])));
                     }
                 }
@@ -949,12 +1032,11 @@ async fn read_one_span(
 /// Split a bridged span that hit a `Protocol` exception into per-channel
 /// sub-spans (no gap bridging) so strict slaves with address holes still work.
 fn split_span_to_channels(span: &Span, channels: &[ModbusChannel]) -> Vec<Span> {
+    let span_end = u32::from(span.start) + u32::from(span.count);
     let mut sub: Vec<Span> = channels
         .iter()
         .filter(|c| {
-            c.kind == span.kind
-                && c.address >= span.start
-                && c.address < span.start.saturating_add(span.count)
+            c.kind == span.kind && c.address >= span.start && u32::from(c.address) < span_end
         })
         .map(|c| Span {
             kind: c.kind,
@@ -1101,7 +1183,26 @@ async fn do_write_wire(
             res
         }
         (ModbusChannelKind::HoldingRegister, WireValue::Bit { bit, on }) => {
-            let prev = holding_shadow.get(&ch.address).copied().unwrap_or(0);
+            if *bit >= 16 {
+                return Err(XferError::Protocol(format!(
+                    "channel '{}' bit index {} out of range 0..=15",
+                    ch.name, bit
+                )));
+            }
+            let prev = match holding_shadow.get(&ch.address).copied() {
+                Some(w) => w,
+                None => {
+                    match request(timeout, client.read_holding_registers(ch.address, 1)).await {
+                        Ok(words) => {
+                            let w = words.first().copied().unwrap_or(0);
+                            holding_shadow.insert(ch.address, w);
+                            w
+                        }
+                        Err(e @ XferError::Transport(_)) => return Err(e),
+                        Err(XferError::Protocol(_)) => 0,
+                    }
+                }
+            };
             let next = if *on {
                 prev | (1u16 << *bit)
             } else {
@@ -1165,10 +1266,11 @@ async fn flush_dirty_batch(
                 WireValue::Regs(r) => r.len() as u16,
                 _ => 0,
             };
-            let run_start = run[0].channel.address;
-            let expected_next = last.channel.address.saturating_add(last_len);
-            let new_total = (item.channel.address.saturating_add(len) - run_start) as usize;
-            item.channel.address == expected_next && new_total <= MAX_REGS_PER_WRITE
+            let run_start = u32::from(run[0].channel.address);
+            let expected_next = u32::from(last.channel.address) + u32::from(last_len);
+            let item_end = u32::from(item.channel.address) + u32::from(len);
+            let new_total = (item_end - run_start) as usize;
+            u32::from(item.channel.address) == expected_next && new_total <= MAX_REGS_PER_WRITE
         });
         if can_extend {
             runs.last_mut().unwrap().push(item);
@@ -1325,8 +1427,10 @@ async fn do_failsafe(
     channels: &[ModbusChannel],
     holding_shadow: &mut HashMap<u16, u16>,
     timeout: Duration,
+    inter_frame: Duration,
 ) -> Result<(), XferError> {
     let mut first_err: Option<XferError> = None;
+    let mut sent_any = false;
     for ch in channels.iter().filter(|c| {
         c.access == ModbusAccess::Write
             && matches!(
@@ -1337,6 +1441,15 @@ async fn do_failsafe(
         let wire = match ch.failsafe {
             Some(ModbusFailsafe::Hold) => continue,
             Some(ModbusFailsafe::Value { value }) => {
+                if !value.is_finite() {
+                    first_err.get_or_insert_with(|| {
+                        XferError::Protocol(format!(
+                            "channel '{}' has non-finite failsafe value",
+                            ch.name
+                        ))
+                    });
+                    continue;
+                }
                 let cv = if ch.kind == ModbusChannelKind::Coil || ch.bit.is_some() {
                     ChannelValue::Bool(value != 0.0)
                 } else {
@@ -1353,16 +1466,29 @@ async fn do_failsafe(
             }
             None | Some(ModbusFailsafe::Zero) => match ch.kind {
                 ModbusChannelKind::Coil => WireValue::Coil(false),
-                ModbusChannelKind::HoldingRegister if ch.bit.is_some() => WireValue::Bit {
-                    bit: ch.bit.unwrap(),
-                    on: false,
-                },
+                ModbusChannelKind::HoldingRegister if ch.bit.is_some() => {
+                    let bit = ch.bit.unwrap();
+                    if bit > 15 {
+                        first_err.get_or_insert_with(|| {
+                            XferError::Protocol(format!(
+                                "channel '{}' bit index {bit} out of range 0..=15",
+                                ch.name
+                            ))
+                        });
+                        continue;
+                    }
+                    WireValue::Bit { bit, on: false }
+                }
                 ModbusChannelKind::HoldingRegister => {
                     WireValue::Regs(vec![0u16; ch.data_type.register_len() as usize])
                 }
                 _ => continue,
             },
         };
+        if sent_any && !inter_frame.is_zero() {
+            tokio::time::sleep(inter_frame).await;
+        }
+        sent_any = true;
         match do_write_wire(client, ch, &wire, holding_shadow, timeout).await {
             Ok(()) => {}
             Err(e @ XferError::Transport(_)) => {
@@ -1390,11 +1516,13 @@ async fn do_failsafe(
 fn drop_link(
     device: &str,
     link: &mut Option<Context>,
+    holding_shadow: &mut HashMap<u16, u16>,
     retry_at: &mut tokio::time::Instant,
     backoff: &mut Backoff,
     diag: &Arc<Mutex<DiagState>>,
 ) {
     *link = None;
+    holding_shadow.clear();
     let delay = backoff.next_delay();
     *retry_at = tokio::time::Instant::now() + delay;
     if let Ok(mut d) = diag.lock() {
@@ -1502,14 +1630,29 @@ async fn poll_task(
                     }
                     let res = match link.as_mut() {
                         Some(client) => {
-                            do_failsafe(&device, client, &config.channels, &mut holding_shadow, timeout).await
+                            do_failsafe(
+                                &device,
+                                client,
+                                &config.channels,
+                                &mut holding_shadow,
+                                timeout,
+                                inter_frame,
+                            )
+                            .await
                         }
                         None => Err(XferError::Transport(
                             "modbus connection down (reconnecting)".into(),
                         )),
                     };
                     if matches!(res, Err(XferError::Transport(_))) && link.is_some() {
-                        drop_link(&device, &mut link, &mut retry_at, &mut backoff, &diag);
+                        drop_link(
+                            &device,
+                            &mut link,
+                            &mut holding_shadow,
+                            &mut retry_at,
+                            &mut backoff,
+                            &diag,
+                        );
                     }
                     let _ = ack.send(res.map_err(XferError::into_io));
                 }
@@ -1598,7 +1741,14 @@ async fn poll_task(
                                     d.record_error(&e, health.consecutive_failures());
                                 }
                                 if transport_dead {
-                                    drop_link(&device, &mut link, &mut retry_at, &mut backoff, &diag);
+                                    drop_link(
+                                        &device,
+                                        &mut link,
+                                        &mut holding_shadow,
+                                        &mut retry_at,
+                                        &mut backoff,
+                                        &diag,
+                                    );
                                     if let Ok(mut p) = pending.lock() {
                                         p.last_written.clear();
                                     }
@@ -1652,7 +1802,14 @@ async fn poll_task(
                             d.record_error(&e, health.consecutive_failures());
                         }
                         if matches!(e, XferError::Transport(_)) && link.is_some() {
-                            drop_link(&device, &mut link, &mut retry_at, &mut backoff, &diag);
+                            drop_link(
+                                &device,
+                                &mut link,
+                                &mut holding_shadow,
+                                &mut retry_at,
+                                &mut backoff,
+                                &diag,
+                            );
                         }
                     }
                 }
@@ -1664,6 +1821,15 @@ async fn poll_task(
 
 fn inhibited_output_error() -> IoError {
     IoError::Transport("modbus ordinary outputs are inhibited".into())
+}
+
+impl Drop for ModbusDevice {
+    fn drop(&mut self) {
+        self.outputs_inhibited.store(true, Ordering::Release);
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
 }
 
 #[async_trait]
@@ -1783,18 +1949,33 @@ impl IoDevice for ModbusDevice {
     async fn enter_failsafe(&mut self) -> Result<(), IoError> {
         self.inhibit_outputs();
         let (ack, rx) = oneshot::channel();
-        self.ctrl_tx
-            .send(CtrlCmd::Failsafe { ack })
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            self.ctrl_tx.send(CtrlCmd::Failsafe { ack }),
+        )
+        .await
+        .map_err(|_| IoError::Transport("modbus poll task busy during failsafe".into()))?
+        .map_err(|_| IoError::Transport("modbus poll task gone".into()))?;
+        tokio::time::timeout(Duration::from_secs(10), rx)
             .await
-            .map_err(|_| IoError::Transport("modbus poll task gone".into()))?;
-        rx.await
+            .map_err(|_| IoError::Transport("modbus failsafe timed out".into()))?
             .map_err(|_| IoError::Transport("modbus poll task gone".into()))?
     }
 
     async fn shutdown(&mut self) -> Result<(), IoError> {
-        let _ = self.ctrl_tx.send(CtrlCmd::Stop).await;
-        if let Some(task) = self.task.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        self.inhibit_outputs();
+        let _ = tokio::time::timeout(Duration::from_millis(250), self.ctrl_tx.send(CtrlCmd::Stop))
+            .await;
+        if let Some(mut task) = self.task.take() {
+            if tokio::time::timeout(Duration::from_secs(2), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                return Err(IoError::Transport(
+                    "modbus poll task did not exit within 2s; aborted".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -1915,11 +2096,15 @@ fn format_channel_value(v: ChannelValue) -> String {
     }
 }
 
+/// Maximum wall-clock budget for a one-shot commissioning probe across all channels.
+const PROBE_TOTAL_BUDGET: Duration = Duration::from_secs(15);
+
 /// Connect once to a configured Modbus TCP or RTU device, measure RTT, and
 /// read either an ad-hoc register range or all configured channels.
 pub async fn probe_modbus(config: &ModbusConfig, req: &ModbusProbeRequest) -> ModbusProbeResult {
     let started = Instant::now();
     let timeout = request_timeout(config);
+    let inter_frame = Duration::from_millis(config.inter_frame_delay_ms.unwrap_or(0) as u64);
     let mut client = match establish(&config.transport, config.slave_id, timeout).await {
         Ok(c) => c,
         Err(e) => {
@@ -1938,6 +2123,17 @@ pub async fn probe_modbus(config: &ModbusConfig, req: &ModbusProbeRequest) -> Mo
 
     if let (Some(kind), Some(address)) = (req.kind, req.address) {
         let count = req.count.unwrap_or(1).clamp(1, MAX_REGS_PER_READ);
+        if u32::from(address) + u32::from(count) > 65_536 {
+            return ModbusProbeResult {
+                ok: false,
+                rtt_ms: started.elapsed().as_millis() as u32,
+                error: Some(format!(
+                    "probe range {address}..+{} exceeds 16-bit Modbus address space",
+                    count
+                )),
+                channels: vec![],
+            };
+        }
         match kind {
             ModbusChannelKind::Coil | ModbusChannelKind::DiscreteInput => {
                 let res = match kind {
@@ -1947,9 +2143,15 @@ pub async fn probe_modbus(config: &ModbusConfig, req: &ModbusProbeRequest) -> Mo
                     _ => request(timeout, client.read_discrete_inputs(address, count)).await,
                 };
                 match res {
+                    Ok(bits) if bits.len() < count as usize => {
+                        any_error = Some(format!(
+                            "short modbus bit response at {address}: expected {count}, got {}",
+                            bits.len()
+                        ));
+                    }
                     Ok(bits) => {
                         for (i, b) in bits.into_iter().take(count as usize).enumerate() {
-                            let addr = address.saturating_add(i as u16);
+                            let addr = address + i as u16;
                             results.push(ModbusProbeChannelResult {
                                 name: format!("{kind:?}@{addr}"),
                                 kind,
@@ -1975,9 +2177,15 @@ pub async fn probe_modbus(config: &ModbusConfig, req: &ModbusProbeRequest) -> Mo
                     _ => request(timeout, client.read_input_registers(address, count)).await,
                 };
                 match res {
+                    Ok(words) if words.len() < count as usize => {
+                        any_error = Some(format!(
+                            "short modbus register response at {address}: expected {count}, got {}",
+                            words.len()
+                        ));
+                    }
                     Ok(words) => {
-                        for i in 0..words.len() {
-                            let addr = address.saturating_add(i as u16);
+                        for i in 0..count as usize {
+                            let addr = address + i as u16;
                             let slice = &words[i..words.len().min(i + 2)];
                             let raw_hex = format!("0x{:04X}", words[i]);
                             results.push(ModbusProbeChannelResult {
@@ -2013,7 +2221,21 @@ pub async fn probe_modbus(config: &ModbusConfig, req: &ModbusProbeRequest) -> Mo
             }
         }
     } else {
-        for ch in &config.channels {
+        for (idx, ch) in config.channels.iter().enumerate() {
+            if started.elapsed() >= PROBE_TOTAL_BUDGET {
+                any_error.get_or_insert_with(|| {
+                    format!(
+                        "probe aborted after {}s budget ({}/{} channels read)",
+                        PROBE_TOTAL_BUDGET.as_secs(),
+                        idx,
+                        config.channels.len()
+                    )
+                });
+                break;
+            }
+            if idx > 0 && !inter_frame.is_zero() {
+                tokio::time::sleep(inter_frame).await;
+            }
             let len = unit_len(ch);
             match ch.kind {
                 ModbusChannelKind::Coil | ModbusChannelKind::DiscreteInput => {
@@ -2024,8 +2246,21 @@ pub async fn probe_modbus(config: &ModbusConfig, req: &ModbusProbeRequest) -> Mo
                         _ => request(timeout, client.read_discrete_inputs(ch.address, 1)).await,
                     };
                     match res {
+                        Ok(bits) if bits.is_empty() => {
+                            let msg = format!("short modbus bit response at {}", ch.address);
+                            any_error.get_or_insert_with(|| msg.clone());
+                            results.push(ModbusProbeChannelResult {
+                                name: ch.name.clone(),
+                                kind: ch.kind,
+                                address: ch.address,
+                                raw_hex: String::new(),
+                                decoded: String::new(),
+                                decodings: None,
+                                error: Some(msg),
+                            });
+                        }
                         Ok(bits) => {
-                            let b = bits.first().copied().unwrap_or(false);
+                            let b = bits[0];
                             results.push(ModbusProbeChannelResult {
                                 name: ch.name.clone(),
                                 kind: ch.kind,
@@ -2037,6 +2272,7 @@ pub async fn probe_modbus(config: &ModbusConfig, req: &ModbusProbeRequest) -> Mo
                             });
                         }
                         Err(e) => {
+                            let is_transport = matches!(e, XferError::Transport(_));
                             let msg = annotate_rtu_connect_failure(&config.transport, e.into_io())
                                 .to_string();
                             any_error.get_or_insert_with(|| msg.clone());
@@ -2049,6 +2285,9 @@ pub async fn probe_modbus(config: &ModbusConfig, req: &ModbusProbeRequest) -> Mo
                                 decodings: None,
                                 error: Some(msg),
                             });
+                            if is_transport {
+                                break;
+                            }
                         }
                     }
                 }
@@ -2060,6 +2299,23 @@ pub async fn probe_modbus(config: &ModbusConfig, req: &ModbusProbeRequest) -> Mo
                         _ => request(timeout, client.read_input_registers(ch.address, len)).await,
                     };
                     match res {
+                        Ok(words) if words.len() < len as usize => {
+                            let msg = format!(
+                                "short modbus register response at {}: expected {len}, got {}",
+                                ch.address,
+                                words.len()
+                            );
+                            any_error.get_or_insert_with(|| msg.clone());
+                            results.push(ModbusProbeChannelResult {
+                                name: ch.name.clone(),
+                                kind: ch.kind,
+                                address: ch.address,
+                                raw_hex: String::new(),
+                                decoded: String::new(),
+                                decodings: None,
+                                error: Some(msg),
+                            });
+                        }
                         Ok(words) => {
                             let val = decode_regs(ch, &words);
                             let raw_hex = words
@@ -2078,6 +2334,7 @@ pub async fn probe_modbus(config: &ModbusConfig, req: &ModbusProbeRequest) -> Mo
                             });
                         }
                         Err(e) => {
+                            let is_transport = matches!(e, XferError::Transport(_));
                             let msg = annotate_rtu_connect_failure(&config.transport, e.into_io())
                                 .to_string();
                             any_error.get_or_insert_with(|| msg.clone());
@@ -2090,6 +2347,9 @@ pub async fn probe_modbus(config: &ModbusConfig, req: &ModbusProbeRequest) -> Mo
                                 decodings: None,
                                 error: Some(msg),
                             });
+                            if is_transport {
+                                break;
+                            }
                         }
                     }
                 }
@@ -2696,5 +2956,51 @@ mod poll_task_death {
             !dev.is_healthy(),
             "the poll task is dead (failsafe: {failsafe:?}) yet is_healthy() is still true"
         );
+    }
+
+    #[test]
+    fn connect_validation_and_span_planning_guard_boundaries_and_nan() {
+        let mk_reg = |name: &str, addr: u16, dt: ModbusDataType| ModbusChannel {
+            name: name.into(),
+            kind: ModbusChannelKind::HoldingRegister,
+            address: addr,
+            data_type: dt,
+            word_order: ModbusWordOrder::HiLo,
+            access: ModbusAccess::Write,
+            scale: None,
+            bit: None,
+            deadband: None,
+            failsafe: None,
+        };
+        // Address 65535 + 2-register F32 overflows 16-bit Modbus space.
+        let overflow = mk_reg("ovf", 65535, ModbusDataType::F32);
+        assert!(validate_modbus_channels("m", &[overflow]).is_err());
+
+        // Bit index >= 16 rejected.
+        let mut bad_bit = mk_reg("b", 10, ModbusDataType::U16);
+        bad_bit.bit = Some(16);
+        assert!(validate_modbus_channels("m", &[bad_bit]).is_err());
+
+        // Single register at 65535 is valid and produces a 1-register span (not 0).
+        let last = mk_reg("last", 65535, ModbusDataType::U16);
+        assert!(validate_modbus_channels("m", std::slice::from_ref(&last)).is_ok());
+        let spans = plan_spans_with_gap(&[last], 8);
+        assert_eq!(spans.len(), 1);
+        assert_eq!((spans[0].start, spans[0].count), (65535, 1));
+
+        // NaN written to a Coil must be rejected (never coerced to true).
+        let coil = ModbusChannel {
+            name: "c".into(),
+            kind: ModbusChannelKind::Coil,
+            address: 0,
+            data_type: Default::default(),
+            word_order: Default::default(),
+            access: ModbusAccess::Write,
+            scale: None,
+            bit: None,
+            deadband: None,
+            failsafe: None,
+        };
+        assert!(encode_wire(&coil, ChannelValue::Real(f32::NAN)).is_err());
     }
 }

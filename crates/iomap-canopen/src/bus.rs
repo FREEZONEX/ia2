@@ -162,10 +162,14 @@ impl SimSlave {
                             let mut used = 0usize;
                             for (off, len, idx, sub) in entries {
                                 if let Some(bytes) = self.od.get(&(*idx, *sub)) {
-                                    let end = (*off as usize + len).min(8);
-                                    data[*off as usize..end]
-                                        .copy_from_slice(&bytes[..end - *off as usize]);
-                                    used = used.max(end);
+                                    let start = *off as usize;
+                                    if start < 8 {
+                                        let end = (start + *len).min(8);
+                                        let copy_len = (end - start).min(bytes.len());
+                                        data[start..start + copy_len]
+                                            .copy_from_slice(&bytes[..copy_len]);
+                                        used = used.max(start + copy_len);
+                                    }
                                 }
                             }
                             let f = CanFrame::new(

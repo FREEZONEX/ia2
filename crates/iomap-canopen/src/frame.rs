@@ -224,21 +224,60 @@ pub fn type_len(ty: CanopenDataType) -> usize {
     }
 }
 
-/// Encode a channel value as its little-endian wire bytes.
-pub fn value_to_bytes(value: ChannelValue, ty: CanopenDataType) -> ([u8; 4], usize) {
+/// Encode a channel value as its little-endian wire bytes, rejecting
+/// non-finite floats and saturating out-of-range integer/unsigned lanes.
+pub fn encode_value(
+    channel: &str,
+    value: ChannelValue,
+    ty: CanopenDataType,
+) -> Result<([u8; 4], usize), iocore::IoError> {
+    let n = value.to_f64();
+    if !n.is_finite() {
+        return Err(iocore::IoError::TypeMismatch {
+            channel: channel.into(),
+            value,
+        });
+    }
     let mut out = [0u8; 4];
     let len = type_len(ty);
     match ty {
-        CanopenDataType::Bool => out[0] = (value.to_i32() != 0) as u8,
-        CanopenDataType::U8 => out[0] = value.to_i32() as u8,
-        CanopenDataType::I8 => out[0] = value.to_i32() as i8 as u8,
-        CanopenDataType::U16 => out[..2].copy_from_slice(&(value.to_i32() as u16).to_le_bytes()),
-        CanopenDataType::I16 => out[..2].copy_from_slice(&(value.to_i32() as i16).to_le_bytes()),
-        CanopenDataType::U32 => out.copy_from_slice(&(value.to_i32() as u32).to_le_bytes()),
-        CanopenDataType::I32 => out.copy_from_slice(&value.to_i32().to_le_bytes()),
-        CanopenDataType::F32 => out.copy_from_slice(&value.to_f32().to_le_bytes()),
+        CanopenDataType::Bool => out[0] = (n != 0.0) as u8,
+        CanopenDataType::U8 => out[0] = n.round().clamp(0.0, u8::MAX as f64) as u8,
+        CanopenDataType::I8 => out[0] = n.round().clamp(i8::MIN as f64, i8::MAX as f64) as i8 as u8,
+        CanopenDataType::U16 => {
+            let v = n.round().clamp(0.0, u16::MAX as f64) as u16;
+            out[..2].copy_from_slice(&v.to_le_bytes());
+        }
+        CanopenDataType::I16 => {
+            let v = n.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+            out[..2].copy_from_slice(&v.to_le_bytes());
+        }
+        CanopenDataType::U32 => {
+            let v = n.round().clamp(0.0, u32::MAX as f64) as u32;
+            out.copy_from_slice(&v.to_le_bytes());
+        }
+        CanopenDataType::I32 => {
+            let v = n.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+            out.copy_from_slice(&v.to_le_bytes());
+        }
+        CanopenDataType::F32 => {
+            let f = n as f32;
+            if !f.is_finite() {
+                return Err(iocore::IoError::TypeMismatch {
+                    channel: channel.into(),
+                    value,
+                });
+            }
+            out.copy_from_slice(&f.to_le_bytes());
+        }
     }
-    (out, len)
+    Ok((out, len))
+}
+
+/// Encode a channel value as its little-endian wire bytes (infallible helper
+/// for tests / finite inputs).
+pub fn value_to_bytes(value: ChannelValue, ty: CanopenDataType) -> ([u8; 4], usize) {
+    encode_value("", value, ty).unwrap_or(([0u8; 4], type_len(ty)))
 }
 
 /// Decode little-endian wire bytes into the channel-lane value for the
@@ -254,13 +293,17 @@ pub fn bytes_to_value(bytes: &[u8], ty: CanopenDataType) -> Option<ChannelValue>
         CanopenDataType::U16 => ChannelValue::U16(u16::from_le_bytes([bytes[0], bytes[1]])),
         CanopenDataType::I16 => ChannelValue::I32(i16::from_le_bytes([bytes[0], bytes[1]]) as i32),
         CanopenDataType::U32 => {
-            ChannelValue::I32(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as i32)
+            ChannelValue::U32(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
         }
         CanopenDataType::I32 => {
             ChannelValue::I32(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
         }
         CanopenDataType::F32 => {
-            ChannelValue::Real(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+            let f = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            if !f.is_finite() {
+                return None;
+            }
+            ChannelValue::Real(f)
         }
     })
 }
@@ -389,7 +432,7 @@ mod tests {
             (ChannelValue::I32(-5), CanopenDataType::I8),
             (ChannelValue::U16(0xBEEF), CanopenDataType::U16),
             (ChannelValue::I32(-1234), CanopenDataType::I16),
-            (ChannelValue::I32(70000), CanopenDataType::U32),
+            (ChannelValue::U32(70000), CanopenDataType::U32),
             (ChannelValue::I32(-70000), CanopenDataType::I32),
             (ChannelValue::Real(12.75), CanopenDataType::F32),
         ];

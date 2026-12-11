@@ -153,7 +153,7 @@ pub fn read_value(
         EthercatDataType::I8 | EthercatDataType::I16 => {
             ChannelValue::I32(sign_extend(raw, bit_length))
         }
-        EthercatDataType::U32 => ChannelValue::I32(raw as i32),
+        EthercatDataType::U32 => ChannelValue::U32(raw),
         EthercatDataType::I32 => ChannelValue::I32(sign_extend(raw, bit_length)),
         EthercatDataType::Real => {
             // REAL is IEEE-754 f32 on the wire; carry it as a true float
@@ -191,11 +191,18 @@ pub fn write_value(
 
     check_width(data_type, bit_length).map_err(IoError::Transport)?;
 
+    if !value.to_f64().is_finite() {
+        return Err(IoError::TypeMismatch {
+            channel: format!("pdi@{byte_offset}.{bit_offset}"),
+            value,
+        });
+    }
+
     // Bool / single-bit fast path.
     if matches!(data_type, EthercatDataType::Bool) || bit_length == 1 {
         let bit = match value {
             ChannelValue::Bool(b) => b as u8,
-            _ => (value.to_i32() != 0) as u8,
+            _ => (value.to_f64() != 0.0) as u8,
         };
         let mask = 1u8 << bit_offset;
         let cell = &mut pdi[byte_offset];
@@ -210,10 +217,62 @@ pub fn write_value(
     }
 
     let raw = match data_type {
-        // IEEE-754 on the wire; the numeric view keeps the fraction when the
-        // value is already a Real and converts by value otherwise.
-        EthercatDataType::Real => value.to_f32().to_bits(),
-        _ => value.to_i32() as u32,
+        // IEEE-754 on the wire; reject overflow to ±Inf so a corrupt float
+        // cannot drive a servo/analog output to infinity.
+        EthercatDataType::Real => {
+            let f = value.to_f32();
+            if !f.is_finite() {
+                return Err(IoError::TypeMismatch {
+                    channel: format!("pdi@{byte_offset}"),
+                    value,
+                });
+            }
+            f.to_bits()
+        }
+        // Saturate unsigned lanes into [0, 2^bit_length - 1] so negative PID
+        // outputs never wrap to full-scale and U32 values > i32::MAX survive.
+        EthercatDataType::U8 | EthercatDataType::U16 | EthercatDataType::U32 => {
+            let max: u32 = if bit_length >= 32 {
+                u32::MAX
+            } else {
+                (1u32 << bit_length) - 1
+            };
+            match value {
+                ChannelValue::U16(v) => u32::from(v).min(max),
+                ChannelValue::U32(v) => v.min(max),
+                ChannelValue::Bool(b) => u32::from(b).min(max),
+                ChannelValue::I32(v) => (v.max(0) as u32).min(max),
+                ChannelValue::Real(_) | ChannelValue::F64(_) => {
+                    value.to_f64().round().clamp(0.0, max as f64) as u32
+                }
+            }
+        }
+        // Signed lanes clamp to the representable two's-complement window.
+        EthercatDataType::I8 | EthercatDataType::I16 | EthercatDataType::I32 => {
+            let (min, max): (i64, i64) = if bit_length >= 32 {
+                (i32::MIN as i64, i32::MAX as i64)
+            } else {
+                let half = 1i64 << (bit_length - 1);
+                (-half, half - 1)
+            };
+            let clamped = match value {
+                ChannelValue::I32(v) => i64::from(v).clamp(min, max),
+                ChannelValue::U16(v) if matches!(data_type, EthercatDataType::I16) => {
+                    i64::from(v as i16).clamp(min, max)
+                }
+                ChannelValue::U16(v) => i64::from(v).clamp(min, max),
+                ChannelValue::U32(v) if matches!(data_type, EthercatDataType::I32) => {
+                    i64::from(v as i32).clamp(min, max)
+                }
+                ChannelValue::U32(v) => i64::from(v).clamp(min, max),
+                ChannelValue::Bool(b) => i64::from(b).clamp(min, max),
+                ChannelValue::Real(_) | ChannelValue::F64(_) => {
+                    value.to_f64().round().clamp(min as f64, max as f64) as i64
+                }
+            };
+            clamped as i32 as u32
+        }
+        EthercatDataType::Bool => unreachable!("handled above"),
     };
     let bytes_needed = bit_length.div_ceil(8) as usize;
 
@@ -509,7 +568,7 @@ mod tests {
     fn a_24_bit_entry_read_as_u32_yields_its_own_bits() {
         let pdi = [0x78u8, 0x56, 0x34, 0xff];
         let v = read_value(&pdi, 0, 0, 24, EthercatDataType::U32).expect("24 bits fit a u32 lane");
-        assert_eq!(v, ChannelValue::I32(0x345678), "the 4th byte is not ours");
+        assert_eq!(v, ChannelValue::U32(0x345678), "the 4th byte is not ours");
     }
 
     /// A sloppy ESI naming an 8-bit entry `UINT` maps to U16 at bit_len 8.
@@ -621,8 +680,8 @@ mod tests {
             (
                 32,
                 EthercatDataType::U32,
-                ChannelValue::I32(0x1234_5678),
-                ChannelValue::I32(0x1234_5678),
+                ChannelValue::U32(0x1234_5678),
+                ChannelValue::U32(0x1234_5678),
             ),
             (
                 32,

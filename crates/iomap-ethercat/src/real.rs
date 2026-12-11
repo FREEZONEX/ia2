@@ -944,7 +944,8 @@ impl RealEthercat {
                 }
                 problems.extend(validate::validate_gear_offsets(&config.gear, &discovered));
                 if !problems.is_empty() {
-                    device.stop_worker().await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(3), device.stop_worker()).await;
                     return Err(IoError::Connect(format!(
                         "ethercat bus validation failed: {}",
                         problems.join("; ")
@@ -972,11 +973,11 @@ impl RealEthercat {
                 Ok(device)
             }
             Ok(InitResult::Err(error)) => {
-                device.stop_worker().await;
+                let _ = tokio::time::timeout(Duration::from_secs(3), device.stop_worker()).await;
                 Err(IoError::Connect(format!("ethercat init: {error}")))
             }
             Err(error) => {
-                device.stop_worker().await;
+                let _ = tokio::time::timeout(Duration::from_secs(3), device.stop_worker()).await;
                 Err(error)
             }
         }
@@ -1019,6 +1020,11 @@ impl Drop for RealEthercat {
     fn drop(&mut self) {
         self.outputs_inhibited.store(true, Ordering::Release);
         self.shutdown.store(true, Ordering::Relaxed);
+        if let Some(clock) = &self.cycle {
+            if !clock.is_faulted() {
+                clock.trip("ethercat device dropped");
+            }
+        }
         // Don't join here — drop can run mid-teardown and must never block
         // the runtime. The worker exits on the next cycle tick. A clean
         // stop goes through `shutdown()` instead, which DOES join (after
@@ -1094,25 +1100,32 @@ impl IoDevice for RealEthercat {
             .get(channel)
             .ok_or_else(|| IoError::UnknownChannel(channel.into()))?
             .clone();
-        let pdi = self.pdi.lock().expect("pdi mirror poisoned");
-        let pdi = self.staged.as_ref().map(|(_, image)| image).unwrap_or(&pdi);
-        let map = match meta.direction {
-            EthercatPdoDirection::TxPdo => &pdi.inputs,
-            EthercatPdoDirection::RxPdo => &pdi.outputs,
+        // When scan_sync holds a staged snapshot, read straight from it without
+        // acquiring the shared PDI mutex (avoids blocking the RT cyclic worker).
+        let read_from = |pdi: &PdiMirror| -> Result<ChannelValue, IoError> {
+            let map = match meta.direction {
+                EthercatPdoDirection::TxPdo => &pdi.inputs,
+                EthercatPdoDirection::RxPdo => &pdi.outputs,
+            };
+            let buffer = map.get(&meta.slave_index).ok_or_else(|| {
+                IoError::Transport(format!(
+                    "slave_index={} not present in discovered bus",
+                    meta.slave_index
+                ))
+            })?;
+            bits::read_value(
+                buffer,
+                meta.pdi_byte_offset as usize,
+                meta.pdi_bit_offset,
+                meta.bit_length,
+                meta.data_type,
+            )
         };
-        let buffer = map.get(&meta.slave_index).ok_or_else(|| {
-            IoError::Transport(format!(
-                "slave_index={} not present in discovered bus",
-                meta.slave_index
-            ))
-        })?;
-        bits::read_value(
-            buffer,
-            meta.pdi_byte_offset as usize,
-            meta.pdi_bit_offset,
-            meta.bit_length,
-            meta.data_type,
-        )
+        if let Some((_, image)) = &self.staged {
+            return read_from(image);
+        }
+        let pdi = self.pdi.lock().expect("pdi mirror poisoned");
+        read_from(&pdi)
     }
 
     async fn write_channel(&mut self, channel: &str, value: ChannelValue) -> Result<(), IoError> {
@@ -1137,32 +1150,32 @@ impl IoDevice for RealEthercat {
                 value,
             });
         }
-        let mut pdi = self.pdi.lock().expect("pdi mirror poisoned");
-        let image = if self.cycle.is_some() {
-            &mut self
-                .staged
-                .as_mut()
-                .ok_or_else(|| {
-                    IoError::Protocol("scan_sync outputs require an active cycle".into())
-                })?
-                .1
-        } else {
-            &mut *pdi
+        let write_into = |image: &mut PdiMirror| -> Result<(), IoError> {
+            let buffer = image.outputs.get_mut(&meta.slave_index).ok_or_else(|| {
+                IoError::Transport(format!(
+                    "slave_index={} not present in discovered bus",
+                    meta.slave_index
+                ))
+            })?;
+            bits::write_value(
+                buffer,
+                meta.pdi_byte_offset as usize,
+                meta.pdi_bit_offset,
+                meta.bit_length,
+                meta.data_type,
+                value,
+            )
         };
-        let buffer = image.outputs.get_mut(&meta.slave_index).ok_or_else(|| {
-            IoError::Transport(format!(
-                "slave_index={} not present in discovered bus",
-                meta.slave_index
-            ))
-        })?;
-        bits::write_value(
-            buffer,
-            meta.pdi_byte_offset as usize,
-            meta.pdi_bit_offset,
-            meta.bit_length,
-            meta.data_type,
-            value,
-        )
+        // In scan_sync mode, write only to the private staged image and never
+        // contend on the RT cyclic worker's `self.pdi` mutex.
+        if self.cycle.is_some() {
+            let (_, image) = self.staged.as_mut().ok_or_else(|| {
+                IoError::Protocol("scan_sync outputs require an active cycle".into())
+            })?;
+            return write_into(image);
+        }
+        let mut pdi = self.pdi.lock().expect("pdi mirror poisoned");
+        write_into(&mut pdi)
     }
 
     fn inhibit_outputs(&mut self) {
@@ -1452,15 +1465,43 @@ impl Drop for SocketPump {
 
 /// Build a freshly leaked PduStorage, MainDevice and owned TX/RX pump.
 /// A dead pump needs fresh storage because PduStorage can only be split once.
+fn pdi_layout_mismatch(baseline: &[SlaveDiscovery], rewalked: &[SlaveDiscovery]) -> Option<String> {
+    if baseline.len() != rewalked.len() {
+        return Some(format!(
+            "re-walked bus has {} subdevices, baseline had {}",
+            rewalked.len(),
+            baseline.len()
+        ));
+    }
+    for (b, r) in baseline.iter().zip(rewalked.iter()) {
+        if b.input_bytes != r.input_bytes || b.output_bytes != r.output_bytes {
+            return Some(format!(
+                "slave {} PDI layout changed across re-walk: found in={}B out={}B, baseline in={}B out={}B",
+                r.index, r.input_bytes, r.output_bytes, b.input_bytes, b.output_bytes
+            ));
+        }
+    }
+    None
+}
+
 fn build_transport(
     nic: &str,
     dc_static_sync_iterations: u32,
     local_executor: Option<Arc<smol::Executor<'static>>>,
 ) -> Result<(Arc<MainDevice<'static>>, SocketPump), String> {
-    let storage: &'static Storage = Box::leak(Box::new(Storage::new()));
-    let (tx, rx, pdu_loop) = storage
-        .try_split()
-        .map_err(|_| "PduStorage split failed on a freshly leaked storage".to_string())?;
+    let storage_ptr: *mut Storage = Box::into_raw(Box::new(Storage::new()));
+    // SAFETY: `storage_ptr` stays leaked for `'static` on the Ok path; on any
+    // Err path below, every value borrowing from `storage` (`tx`, `rx`,
+    // `pdu_loop`, `maindevice`) is explicitly dropped before reclaiming the Box.
+    let storage: &'static Storage = unsafe { &*storage_ptr };
+    let (tx, rx, pdu_loop) = match storage.try_split() {
+        Ok(parts) => parts,
+        Err(_) => {
+            // SAFETY: `try_split` failed, so no live references escape.
+            unsafe { drop(Box::from_raw(storage_ptr)) };
+            return Err("PduStorage split failed on a freshly leaked storage".to_string());
+        }
+    };
     let maindevice = Arc::new(MainDevice::new(
         pdu_loop,
         Timeouts {
@@ -1468,19 +1509,23 @@ fn build_transport(
             mailbox_response: Duration::from_millis(1000),
             ..Default::default()
         },
-        // dc_static_sync_iterations is configurable because the right
-        // value depends on the bus: 0 (our default) skips the init-time
-        // FRMW burst entirely — on a short bus / non-RT host any one of
-        // those frames timing out aborts init with Timeout(Pdu). Longer
-        // DC buses that care about clock convergence at OP-entry can
-        // raise it from the device config.
         MainDeviceConfig {
             dc_static_sync_iterations,
             ..MainDeviceConfig::default()
         },
     ));
-    let tx_rx = ethercrab::std::tx_rx_task(nic, tx, rx)
-        .map_err(|e| format!("tx_rx_task on {nic}: {e} (need CAP_NET_RAW + real NIC)"))?;
+    let tx_rx = match ethercrab::std::tx_rx_task(nic, tx, rx) {
+        Ok(task) => task,
+        Err(e) => {
+            drop(maindevice);
+            // SAFETY: `tx`, `rx` were consumed/dropped by `tx_rx_task`, and
+            // `maindevice` (holding `pdu_loop`) was dropped above.
+            unsafe { drop(Box::from_raw(storage_ptr)) };
+            return Err(format!(
+                "tx_rx_task on {nic}: {e} (need CAP_NET_RAW + real NIC)"
+            ));
+        }
+    };
     let pump = SocketPump::spawn_on(async move { tx_rx.await.map(|_| ()) }, local_executor);
     Ok((maindevice, pump))
 }
@@ -1640,20 +1685,30 @@ fn smol_main(
         reinits,
         mut engines,
     } = shared;
-    // Flip `stopped` on EVERY exit path (init failure or loop end) via a
-    // drop guard, so health can detect a worker that's already gone.
-    // Created first thing so even the early `try_split` error returns
-    // flag completion.
-    struct DoneGuard(Arc<AtomicBool>);
+    // Flip `stopped` AND trip any `scan_sync` cycle gate on EVERY exit path
+    // (init failure, panic unwind, or normal loop end) so `begin_cycle().await`
+    // can never deadlock waiting on a dead worker.
+    struct DoneGuard {
+        stopped: Arc<AtomicBool>,
+        cycle: Option<Arc<crate::cycle::Gate<PdiMirror>>>,
+    }
     impl Drop for DoneGuard {
         fn drop(&mut self) {
-            self.0.store(true, Ordering::Relaxed);
+            self.stopped.store(true, Ordering::Release);
+            if let Some(clock) = &self.cycle {
+                if !clock.is_faulted() {
+                    clock.trip("ethercat cyclic worker stopped");
+                }
+            }
         }
     }
     let executor = Arc::new(smol::Executor::new());
     let run_local = cfg!(target_os = "linux") && cycle.is_some();
     let local_pump = run_local.then(|| executor.clone());
-    let _done = DoneGuard(stopped.clone());
+    let _done = DoneGuard {
+        stopped: stopped.clone(),
+        cycle: cycle.clone(),
+    };
 
     let nic_owned = nic.to_string();
     let master = std::pin::pin!(async move {
@@ -1693,10 +1748,11 @@ fn smol_main(
         // a SAFE-OP+ERROR latch is cleared by the walk itself.
         let mut first_init = true;
         let mut reinit_attempt: u64 = 0;
-        // Set after every successful walk; re-walks must match it (F6:
-        // ethercrab's init returns Ok even on an EMPTY bus, and re-walk
-        // iterations bypass connect-time validation entirely).
-        let mut expected_subdevices: Option<usize> = None;
+        // Set after the first successful walk; re-walks must match the exact
+        // discovered topology (count, vendor/product identity, AND PDI byte
+        // extents), catching both wildcard configs (`vendor_id == 0`) and
+        // swapped/reconfigured slaves.
+        let mut baseline_discovered: Option<Vec<SlaveDiscovery>> = None;
         let mut health = HealthTracker::with_flag(UNHEALTHY_AFTER_TX_ERRORS, healthy.clone());
         'supervise: loop {
             if shutdown.load(Ordering::Relaxed) {
@@ -1746,8 +1802,8 @@ fn smol_main(
             // Read-only census first: do not reset surviving slaves when
             // the known topology is absent. Backoff/shutdown handling is
             // identical to a failed walk, and health stays unhealthy.
-            if let Some(expected) = expected_subdevices {
-                if let Err(msg) = probe_rewalk_topology(&maindevice, expected).await {
+            if let Some(baseline) = &baseline_discovered {
+                if let Err(msg) = probe_rewalk_topology(&maindevice, baseline.len()).await {
                     walk_fail(false, &init_tx, &mut reinit_attempt, msg);
                     continue 'supervise;
                 }
@@ -1802,14 +1858,15 @@ fn smol_main(
             // until the expected composition returns (or the process is
             // restarted against a new config).
             let found_subdevices = group.iter(&maindevice).count();
-            if let Some(expected) = expected_subdevices {
-                if found_subdevices != expected {
+            if let Some(baseline) = &baseline_discovered {
+                if found_subdevices != baseline.len() {
                     if walk_fail(
                         first_init,
                         &init_tx,
                         &mut reinit_attempt,
                         format!(
-                            "re-walked bus has {found_subdevices} subdevices, expected {expected}"
+                            "re-walked bus has {found_subdevices} subdevices, expected {}",
+                            baseline.len()
                         ),
                     ) {
                         return;
@@ -1818,11 +1875,22 @@ fn smol_main(
                 }
                 let mut identity_mismatch: Option<String> = None;
                 for (pos, sd) in group.iter(&maindevice).enumerate() {
+                    let id = sd.identity();
+                    let expected = &baseline[pos];
+                    if id.vendor_id != expected.vendor_id || id.product_id != expected.product_id {
+                        identity_mismatch = Some(format!(
+                            "slave {pos} identity changed across re-walk: \
+                             found {:#010x}/{:#010x}, baseline {:#010x}/{:#010x}",
+                            id.vendor_id, id.product_id, expected.vendor_id, expected.product_id
+                        ));
+                        break;
+                    }
                     if let Some(cfg) = slaves.iter().find(|s| s.index == pos as u16) {
-                        let id = sd.identity();
-                        if id.vendor_id != cfg.vendor_id || id.product_id != cfg.product_id {
+                        let vendor_bad = cfg.vendor_id != 0 && id.vendor_id != cfg.vendor_id;
+                        let product_bad = cfg.product_id != 0 && id.product_id != cfg.product_id;
+                        if vendor_bad || product_bad {
                             identity_mismatch = Some(format!(
-                                "slave {pos} identity changed across re-walk: \
+                                "slave {pos} identity mismatch across re-walk: \
                                  found {:#010x}/{:#010x}, configured {:#010x}/{:#010x}",
                                 id.vendor_id, id.product_id, cfg.vendor_id, cfg.product_id
                             ));
@@ -1844,11 +1912,17 @@ fn smol_main(
             // these are things like 0x6060 = 8 (CSP) — silently running a
             // drive in the wrong mode is worse than not starting.
             for (pos, sd) in group.iter(&maindevice).enumerate() {
+                if shutdown.load(Ordering::Relaxed) {
+                    break 'supervise;
+                }
                 let Some(cfg) = slaves.iter().find(|s| s.index == pos as u16) else {
                     continue;
                 };
                 if verify_init_sdo {
                     for cmd in crate::sdo::final_assignments(&cfg.init_sdo) {
+                        if shutdown.load(Ordering::Relaxed) {
+                            break 'supervise;
+                        }
                         let result = sd
                             .sdo_read::<crate::sdo::Scalar>(cmd.index, cmd.sub_index)
                             .await;
@@ -1875,6 +1949,9 @@ fn smol_main(
                     continue;
                 }
                 for cmd in &cfg.init_sdo {
+                    if shutdown.load(Ordering::Relaxed) {
+                        break 'supervise;
+                    }
                     let res = match cmd.bits {
                         8 => {
                             sd.sdo_write(cmd.index, cmd.sub_index, cmd.value as u8)
@@ -1922,6 +1999,9 @@ fn smol_main(
             // the logs, so iomap channels are configured off the real layout
             // rather than guessed. Reads happen in PRE-OP where CoE is available.
             for sd in group.iter(&maindevice) {
+                if shutdown.load(Ordering::Relaxed) {
+                    break 'supervise;
+                }
                 for (assign, dir) in [(0x1C12u16, "out/rxpdo"), (0x1C13u16, "in/txpdo")] {
                     let count: u8 = sd.sdo_read(assign, 0u8).await.unwrap_or(0);
                     let mut bit_off: u32 = 0;
@@ -2058,13 +2138,19 @@ fn smol_main(
                     // Capture discovery before confirming OP so the topology is
                     // visible even if OP never settles.
                     let discovered = capture_discovery!(group, maindevice, pdi, pdi_poisoned);
-                    // The synchronized path initially supports one LRW PDI chunk.
-                    // This makes its expected working counter unambiguous even
-                    // when some slaves have only input or only output data.
-                    let expected_wkc: u16 = discovered
+                    if let Some(baseline) = &baseline_discovered {
+                        if let Some(mismatch) = pdi_layout_mismatch(baseline, &discovered) {
+                            if walk_fail(first_init, &init_tx, &mut reinit_attempt, mismatch) {
+                                return;
+                            }
+                            continue 'supervise;
+                        }
+                    }
+                    let layout: Vec<(usize, usize)> = discovered
                         .iter()
-                        .map(|d| u16::from(d.input_bytes > 0) + 2 * u16::from(d.output_bytes > 0))
-                        .sum();
+                        .map(|d| (usize::from(d.input_bytes), usize::from(d.output_bytes)))
+                        .collect();
+                    let expected_wkc = final_exchange_wkc(&layout, true);
                     let pdi_bytes: usize = discovered
                         .iter()
                         .map(|d| usize::from(d.input_bytes) + usize::from(d.output_bytes))
@@ -2158,6 +2244,7 @@ fn smol_main(
                         "EtherCAT DC cycle timer"
                     );
                     if first_init {
+                        baseline_discovered = Some(discovered.clone());
                         if init_tx.send(InitResult::Ok { discovered }).is_err() {
                             break 'supervise;
                         }
@@ -2170,7 +2257,6 @@ fn smol_main(
                         );
                     }
                     reinit_attempt = 0;
-                    expected_subdevices = Some(found_subdevices);
                     reinitializing.store(false, Ordering::Relaxed);
 
                     let capture_session = capture.as_ref().and_then(|capture| {
@@ -2363,15 +2449,18 @@ fn smol_main(
                                         }
                                     }
                                 }
-                                // Capture the last valid inputs first —
-                                // SAFE-OP still serves them — then decide.
-                                copy_inputs_from_bus!(
-                                    group,
-                                    maindevice,
-                                    pdi,
-                                    pdi_poisoned,
-                                    input_changes
-                                );
+                                let wkc_ok = resp.working_counter == expected_wkc;
+                                if wkc_ok {
+                                    // Capture inputs only when every expected LRW
+                                    // participant acknowledged the exchange.
+                                    copy_inputs_from_bus!(
+                                        group,
+                                        maindevice,
+                                        pdi,
+                                        pdi_poisoned,
+                                        input_changes
+                                    );
+                                }
                                 if resp
                                     .subdevice_states
                                     .iter()
@@ -2387,12 +2476,23 @@ fn smol_main(
                                     demoted = true;
                                     break;
                                 }
-                                if health.record_success() == HealthTransition::Recovered {
-                                    tracing::info!(
-                                        "ethercat recovered; cyclic exchange running again"
+                                if !wkc_ok {
+                                    note_txrx_failure(
+                                        &mut health,
+                                        &format!(
+                                            "working counter {} != expected {}",
+                                            resp.working_counter, expected_wkc
+                                        ),
                                     );
+                                    bus_ok = false;
+                                } else {
+                                    if health.record_success() == HealthTransition::Recovered {
+                                        tracing::info!(
+                                            "ethercat recovered; cyclic exchange running again"
+                                        );
+                                    }
+                                    bus_ok = true;
                                 }
-                                bus_ok = true;
                                 if let Some(clock) = &cycle {
                                     let image = lock_pdi_for_cycle(&pdi, &pdi_poisoned).clone();
                                     if pdi_poisoned.load(Ordering::Relaxed) {
@@ -2489,7 +2589,21 @@ fn smol_main(
                     };
 
                     let discovered = capture_discovery!(group, maindevice, pdi, pdi_poisoned);
+                    if let Some(baseline) = &baseline_discovered {
+                        if let Some(mismatch) = pdi_layout_mismatch(baseline, &discovered) {
+                            if walk_fail(first_init, &init_tx, &mut reinit_attempt, mismatch) {
+                                return;
+                            }
+                            continue 'supervise;
+                        }
+                    }
+                    let layout: Vec<(usize, usize)> = discovered
+                        .iter()
+                        .map(|d| (usize::from(d.input_bytes), usize::from(d.output_bytes)))
+                        .collect();
+                    let expected_wkc = final_exchange_wkc(&layout, false);
                     if first_init {
+                        baseline_discovered = Some(discovered.clone());
                         if init_tx.send(InitResult::Ok { discovered }).is_err() {
                             break 'supervise;
                         }
@@ -2502,7 +2616,6 @@ fn smol_main(
                         );
                     }
                     reinit_attempt = 0;
-                    expected_subdevices = Some(found_subdevices);
                     reinitializing.store(false, Ordering::Relaxed);
 
                     let mut tick = smol::Timer::interval(sync0);
@@ -2535,24 +2648,42 @@ fn smol_main(
                                             &resp.subdevice_states,
                                             resp.working_counter,
                                         );
+                                        let wkc_ok = resp.working_counter == expected_wkc;
+                                        if wkc_ok {
+                                            copy_inputs_from_bus!(
+                                                group,
+                                                maindevice,
+                                                pdi,
+                                                pdi_poisoned,
+                                                input_changes
+                                            );
+                                        }
                                         if resp
                                             .subdevice_states
                                             .iter()
                                             .any(|s| *s != ethercrab::SubDeviceState::Op)
                                         {
-                                            // Break is deferred until after the input
-                                            // copy below — the last snapshot is still
-                                            // worth capturing.
                                             healthy.store(false, Ordering::Relaxed);
                                             demoted = true;
-                                        } else if health.record_success()
-                                            == HealthTransition::Recovered
-                                        {
-                                            tracing::info!(
-                                                "ethercat recovered; cyclic exchange running again"
+                                        } else if !wkc_ok {
+                                            note_txrx_failure(
+                                                &mut health,
+                                                &format!(
+                                                    "working counter {} != expected {}",
+                                                    resp.working_counter, expected_wkc
+                                                ),
                                             );
+                                            bus_ok = false;
+                                        } else {
+                                            if health.record_success()
+                                                == HealthTransition::Recovered
+                                            {
+                                                tracing::info!(
+                                                    "ethercat recovered; cyclic exchange running again"
+                                                );
+                                            }
+                                            bus_ok = true;
                                         }
-                                        bus_ok = true;
                                     }
                                     Err(e) => {
                                         note_txrx_failure(&mut health, &e);
@@ -2563,13 +2694,6 @@ fn smol_main(
                                         bus_ok = false;
                                     }
                                 }
-                                copy_inputs_from_bus!(
-                                    group,
-                                    maindevice,
-                                    pdi,
-                                    pdi_poisoned,
-                                    input_changes
-                                );
                                 if demoted {
                                     break;
                                 }

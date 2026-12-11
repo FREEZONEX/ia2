@@ -90,8 +90,14 @@ impl CamTable {
             if w[1].x <= w[0].x {
                 return Err(CamError::NonMonotonicX);
             }
+            if !(w[1].x - w[0].x).is_finite() || !(w[1].y - w[0].y).is_finite() {
+                return Err(CamError::NonFinite);
+            }
         }
         let period = knots[knots.len() - 1].x - knots[0].x;
+        if !period.is_finite() || period <= 0.0 {
+            return Err(CamError::NonFinite);
+        }
         // period > 0 follows from strictly-increasing x with >= 2 knots.
         if mode == CamMode::Cyclic && knots[0].y != knots[knots.len() - 1].y {
             return Err(CamError::CyclicEndpointMismatch);
@@ -129,8 +135,18 @@ impl CamTable {
             CamMode::OneShot => x.clamp(x0, self.knots[self.knots.len() - 1].x),
             CamMode::Cyclic => {
                 // rem_euclid on the offset keeps the result in [0, period)
-                // for positive AND negative x.
-                x0 + (x - x0).rem_euclid(self.period)
+                // for positive AND negative x. Guard against x - x0 overflowing
+                // to ±Inf for extreme finite inputs.
+                let offset = x - x0;
+                if !offset.is_finite() {
+                    return x0;
+                }
+                let wrapped = x0 + offset.rem_euclid(self.period);
+                if wrapped.is_finite() {
+                    wrapped
+                } else {
+                    x0
+                }
             }
         }
     }

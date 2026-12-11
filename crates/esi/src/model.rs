@@ -133,8 +133,18 @@ pub struct Entry {
     pub data_type: String,
 }
 
+/// Maximum ESI XML size accepted by [`parse`] (16 MiB handles large vendor
+/// catalogs while rejecting runaway files before XML DOM allocation).
+pub const MAX_ESI_XML_BYTES: usize = 16 * 1024 * 1024;
+
 /// Parse an ESI XML document into the typed model.
 pub fn parse(xml: &str) -> Result<Esi, ParseError> {
+    if xml.len() > MAX_ESI_XML_BYTES {
+        return Err(ParseError::Value(format!(
+            "ESI XML size ({} bytes) exceeds limit ({MAX_ESI_XML_BYTES} bytes)",
+            xml.len()
+        )));
+    }
     let raw: raw::EtherCatInfo =
         quick_xml::de::from_str(xml).map_err(|e| ParseError::Xml(e.to_string()))?;
     raw.into_typed()
@@ -398,6 +408,11 @@ mod raw {
                 parse_u8(&self.sub_index).map_err(v)?
             };
             let bit_len = parse_u8(&self.bit_len).map_err(v)?;
+            if index != 0 && bit_len == 0 {
+                return Err(ParseError::Value(format!(
+                    "PDO entry {index:#06x}:{sub_index:02x} has zero BitLen"
+                )));
+            }
             Ok(Entry {
                 index,
                 sub_index,

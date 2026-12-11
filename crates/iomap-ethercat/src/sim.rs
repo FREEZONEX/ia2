@@ -40,8 +40,10 @@ pub struct SimEthercat {
     /// surface as the real device).
     gear_routing: crate::gear::GearRouting,
     outputs_inhibited: Arc<AtomicBool>,
-    /// Stops the sim gear ticker thread on drop/shutdown.
+    /// Stops the sim gear/cycle ticker threads on drop/shutdown.
     gear_stop: Arc<AtomicBool>,
+    gear_thread: Option<std::thread::JoinHandle<()>>,
+    cycle_thread: Option<std::thread::JoinHandle<()>>,
     discovered: Vec<crate::SlaveDiscovery>,
 }
 
@@ -97,7 +99,7 @@ impl SimEthercat {
                         .channels
                         .iter()
                         .filter(|c| c.slave_index == s.index && c.direction == dir)
-                        .map(|c| c.pdi_byte_offset + byte_size(c.bit_length))
+                        .map(|c| c.pdi_byte_offset.saturating_add(byte_size(c.bit_length)))
                         .max()
                         .unwrap_or(0)
                 };
@@ -140,7 +142,7 @@ impl SimEthercat {
         let (engines, gear_routing) = crate::gear::build(&config.gear);
         let outputs_inhibited = Arc::new(AtomicBool::new(false));
         let gear_stop = Arc::new(AtomicBool::new(false));
-        if !engines.is_empty() {
+        let gear_thread = if !engines.is_empty() {
             // Surface each engine's live target through its follower's
             // target_position RxPDO channel (matched by slave + offset) so
             // /status and iomap inputs can observe it, like the real PDI echo.
@@ -192,8 +194,10 @@ impl SimEthercat {
                         std::thread::sleep(cycle);
                     }
                 })
-                .ok();
-        }
+                .ok()
+        } else {
+            None
+        };
 
         tracing::info!(
             name = %name,
@@ -203,7 +207,7 @@ impl SimEthercat {
             "ethercat device ready (sim mode)"
         );
         let capture = Recorder::new(&name, config, true);
-        if let Some(clock) = cycle.clone() {
+        let cycle_thread = if let Some(clock) = cycle.clone() {
             let values = values.clone();
             let stop = gear_stop.clone();
             let outputs: Vec<_> = channels
@@ -234,63 +238,67 @@ impl SimEthercat {
                 .map(|sd| usize::from(sd.input_bytes > 0) + 2 * usize::from(sd.output_bytes > 0))
                 .sum::<usize>();
             let cycle_ns = u64::from(config.cycle_us) * 1_000;
-            std::thread::Builder::new()
-                .name("ec-sim-cycle".into())
-                .spawn(move || {
-                    let capture_session = capture_worker.as_ref().and_then(|capture| {
-                        capture.open_session(u16::try_from(expected_wkc).ok()?, capture_slaves)
-                    });
-                    let mut sequence = 0;
-                    while !stop.load(Ordering::Relaxed) {
-                        let now = std::time::Instant::now();
-                        let selected_ticket = clock.consume(|image| {
-                            let mut live = values.lock().expect("sim values poisoned");
-                            for (name, ty) in &outputs {
-                                live.insert(
-                                    name.clone(),
-                                    image
-                                        .and_then(|v| v.get(name))
-                                        .copied()
-                                        .unwrap_or_else(|| zero_for(*ty)),
+            Some(
+                std::thread::Builder::new()
+                    .name("ec-sim-cycle".into())
+                    .spawn(move || {
+                        let capture_session = capture_worker.as_ref().and_then(|capture| {
+                            capture.open_session(u16::try_from(expected_wkc).ok()?, capture_slaves)
+                        });
+                        let mut sequence = 0;
+                        while !stop.load(Ordering::Relaxed) {
+                            let now = std::time::Instant::now();
+                            let selected_ticket = clock.consume(|image| {
+                                let mut live = values.lock().expect("sim values poisoned");
+                                for (name, ty) in &outputs {
+                                    live.insert(
+                                        name.clone(),
+                                        image
+                                            .and_then(|v| v.get(name))
+                                            .copied()
+                                            .unwrap_or_else(|| zero_for(*ty)),
+                                    );
+                                }
+                            });
+                            let deadline = now + clock.period;
+                            let image = values.lock().expect("sim values poisoned").clone();
+                            sequence += 1;
+                            if let Some((session, attempt)) =
+                                capture_session.as_ref().and_then(|session| {
+                                    session
+                                        .begin(sequence, now)
+                                        .map(|attempt| (session, attempt))
+                                })
+                            {
+                                let tx = std::time::Instant::now();
+                                let (command, feedback) = attempt.sim_pdo(&image).unzip();
+                                let reply = Reply::Received {
+                                    dc_ns: sequence * cycle_ns,
+                                    wkc: session.expected_wkc(),
+                                    all_op: true,
+                                    feedback,
+                                };
+                                session.finish(
+                                    attempt,
+                                    tx,
+                                    std::time::Instant::now(),
+                                    selected_ticket,
+                                    command,
+                                    reply,
                                 );
                             }
-                        });
-                        let deadline = now + clock.period;
-                        let image = values.lock().expect("sim values poisoned").clone();
-                        sequence += 1;
-                        if let Some((session, attempt)) =
-                            capture_session.as_ref().and_then(|session| {
-                                session
-                                    .begin(sequence, now)
-                                    .map(|attempt| (session, attempt))
-                            })
-                        {
-                            let tx = std::time::Instant::now();
-                            let (command, feedback) = attempt.sim_pdo(&image).unzip();
-                            let reply = Reply::Received {
-                                dc_ns: sequence * cycle_ns,
-                                wkc: session.expected_wkc(),
-                                all_op: true,
-                                feedback,
-                            };
-                            session.finish(
-                                attempt,
-                                tx,
-                                std::time::Instant::now(),
-                                selected_ticket,
-                                command,
-                                reply,
+                            clock.publish(image, deadline);
+                            std::thread::sleep(
+                                deadline.saturating_duration_since(std::time::Instant::now()),
                             );
                         }
-                        clock.publish(image, deadline);
-                        std::thread::sleep(
-                            deadline.saturating_duration_since(std::time::Instant::now()),
-                        );
-                    }
-                    clock.trip("sim clock stopped");
-                })
-                .map_err(|e| IoError::Connect(e.to_string()))?;
-        }
+                        clock.trip("sim clock stopped");
+                    })
+                    .map_err(|e| IoError::Connect(e.to_string()))?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             capture,
             cycle,
@@ -301,6 +309,8 @@ impl SimEthercat {
             gear_routing,
             outputs_inhibited,
             gear_stop,
+            gear_thread,
+            cycle_thread,
             discovered,
         })
     }
@@ -322,6 +332,19 @@ impl IoDevice for SimEthercat {
     async fn shutdown(&mut self) -> Result<(), IoError> {
         self.enter_failsafe().await?;
         self.gear_stop.store(true, Ordering::Relaxed);
+        let gear = self.gear_thread.take();
+        let cycle = self.cycle_thread.take();
+        if gear.is_some() || cycle.is_some() {
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(t) = gear {
+                    let _ = t.join();
+                }
+                if let Some(t) = cycle {
+                    let _ = t.join();
+                }
+            })
+            .await;
+        }
         Ok(())
     }
     fn is_healthy(&self) -> bool {

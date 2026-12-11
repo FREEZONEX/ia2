@@ -87,6 +87,12 @@ impl GearShared {
             ChannelValue::Real(v) => v as f64,
             ChannelValue::F64(v) => v,
         };
+        // Reject non-finite values at the door for ALL params (including
+        // Engage/RatioApply, where `NaN != 0.0` would otherwise evaluate true
+        // and unexpectedly engage motion).
+        if !as_f64.is_finite() {
+            return;
+        }
         if matches!(param, GearParam::Engage | GearParam::RatioApply) {
             let flag = match param {
                 GearParam::Engage => &self.engage,
@@ -101,14 +107,6 @@ impl GearShared {
             // the edge latch can't capture a stale (ratio, phase) against a
             // fresh request on a weakly-ordered CPU.
             flag.store(as_f64 != 0.0, Ordering::Release);
-            return;
-        }
-        // Reject non-finite numeric params at the door: a slow-plane NaN/inf
-        // (e.g. an ST `0.0/0.0` while composing a ratio) must never reach the
-        // fast-plane law, where it would poison the target and silently
-        // bypass the max_travel trip. Dropping the write keeps the last good
-        // value in force.
-        if !as_f64.is_finite() {
             return;
         }
         match param {
@@ -329,8 +327,13 @@ impl GearEngine {
             }
             // Virtual master: software accumulator, advances every tick.
             None => {
-                self.master_pos += master_vel;
-                master_vel
+                let next_master = self.master_pos + master_vel;
+                if next_master.is_finite() {
+                    self.master_pos = next_master;
+                    master_vel
+                } else {
+                    0.0
+                }
             }
         };
 
@@ -362,7 +365,12 @@ impl GearEngine {
                 self.ratio_num_l = GearShared::load_f64(&self.shared.ratio_num);
                 self.ratio_den_l = GearShared::load_f64(&self.shared.ratio_den);
                 self.phase_l = GearShared::load_f64(&self.shared.phase_ofs);
-                self.target += self.phase_l;
+                let phased = self.target + self.phase_l;
+                if phased.is_finite() {
+                    self.target = phased;
+                } else {
+                    self.trip = true;
+                }
             }
             // Mid-run ratio apply: change the gear ratio on the fly, phase-
             // continuously. Because the law integrates INCREMENTALLY
@@ -383,32 +391,41 @@ impl GearEngine {
                 self.ack = self.ack.wrapping_add(1);
             }
             self.was_engaged = engage;
-            if engage {
+            if engage && !self.trip {
                 let tgt_ratio = if self.ratio_den_l == 0.0 {
                     0.0
                 } else {
                     self.ratio_num_l / self.ratio_den_l
                 };
+                if !tgt_ratio.is_finite() || !ratio_step.is_finite() {
+                    // Subnormal denominator or extreme ratio overflowed f64:
+                    // trip and hold the last finite target instead of poisoning
+                    // the clamp or panicking on the RT thread.
+                    self.trip = true;
+                    return self.emit();
+                }
                 let d = (tgt_ratio - self.ratio).clamp(-ratio_step, ratio_step);
-                self.ratio += d;
-                // Incremental integration: the follower advances by
-                // ratio × (this tick's master delta). Identical to the
-                // absolute lever form `s0 + ratio*(master-m0)` at constant
-                // ratio, but during a ratio ramp the follower velocity is
-                // exactly ratio×master_vel (monotonic) rather than
-                // overshooting by ratiȯ × lever — which is what makes an
-                // on-the-fly ratio change clean.
-                let raw_target = self.target + self.ratio * self.last_master_delta;
+                let next_ratio = self.ratio + d;
+                let raw_target = self.target + next_ratio * self.last_master_delta;
+                let lo = self.clamp_origin - max_travel;
+                let hi = self.clamp_origin + max_travel;
+                if !next_ratio.is_finite()
+                    || !raw_target.is_finite()
+                    || !lo.is_finite()
+                    || !hi.is_finite()
+                    || lo > hi
+                {
+                    self.trip = true;
+                    return self.emit();
+                }
+                self.ratio = next_ratio;
                 // Hard travel bound: clamp the commanded position to
                 // ±max_travel about the engage origin, so max_travel is a
                 // true limit on what reaches the wire — not just a
                 // fire-after-the-fact trip. A wild ratio or any other
                 // over-range demand is capped, and the trip latches to hold
                 // there until engage drops.
-                self.target = raw_target.clamp(
-                    self.clamp_origin - max_travel,
-                    self.clamp_origin + max_travel,
-                );
+                self.target = raw_target.clamp(lo, hi);
                 if (raw_target - self.clamp_origin).abs() >= max_travel {
                     self.trip = true;
                 }
@@ -1450,5 +1467,32 @@ mod tests {
         // Intra-gear collision.
         a.phase_channel = "ratio_num".into();
         assert!(validate_channels(std::slice::from_ref(&a), &empty).is_err());
+    }
+
+    #[test]
+    fn nan_engage_and_subnormal_ratio_overflow_never_engage_or_panic() {
+        let (mut e, s) = engine_virtual();
+        set(&s, GearParam::RatioNum, 1.0);
+        set(&s, GearParam::RatioDen, 1.0);
+        set(&s, GearParam::RatioStep, 1.0);
+        set(&s, GearParam::MasterVel, 100.0);
+        set(&s, GearParam::MaxTravel, 1000.0);
+
+        // Prime target at 50 while disabled (shadowing follower_actual),
+        // then NaN written to Engage must NOT turn into true!
+        assert_eq!(e.tick(RDY_ONLY, 50, None, true), 50);
+        s.write(GearParam::Engage, &ChannelValue::F64(f64::NAN));
+        let t0 = e.tick(OP_ENABLED, 50, None, true);
+        assert_eq!(t0, 50);
+        assert_eq!(s.read(GearReadback::Engaged), ChannelValue::Bool(false));
+
+        // Subnormal denominator causing ratio_num / ratio_den == Inf must trip
+        // cleanly and hold target rather than panicking in clamp().
+        set(&s, GearParam::RatioNum, f64::MAX);
+        set(&s, GearParam::RatioDen, f64::MIN_POSITIVE);
+        s.write(GearParam::Engage, &ChannelValue::Bool(true));
+        let t1 = e.tick(OP_ENABLED, 50, None, true);
+        assert_eq!(t1, 50);
+        assert_eq!(s.read(GearReadback::Trip), ChannelValue::Bool(true));
     }
 }

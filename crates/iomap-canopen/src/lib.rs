@@ -66,13 +66,28 @@ fn is_sim(interface: &str) -> bool {
     interface == SIM_INTERFACE || interface.is_empty()
 }
 
+/// Maximum wait on a single `bus.send()` frame write before failing it.
+const BUS_SEND_TIMEOUT: Duration = Duration::from_millis(500);
+/// Minimum spacing between automatic NMT Start retries if a node reboots.
+const NMT_RESTART_COOLDOWN: Duration = Duration::from_millis(500);
+
 pub struct CanopenDevice {
     name: String,
     channels: HashMap<String, CanopenChannel>,
     mirror: Arc<RwLock<HashMap<String, ChannelValue>>>,
     healthy: Arc<AtomicBool>,
+    outputs_inhibited: Arc<AtomicBool>,
     cmd_tx: mpsc::Sender<Cmd>,
     io_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for CanopenDevice {
+    fn drop(&mut self) {
+        self.outputs_inhibited.store(true, Ordering::Release);
+        if let Some(t) = self.io_task.take() {
+            t.abort();
+        }
+    }
 }
 
 enum Cmd {
@@ -117,13 +132,30 @@ impl CanopenDevice {
         }
         let mut channels = HashMap::new();
         for ch in &config.channels {
-            if let CanopenTransport::Tpdo { slot, .. } | CanopenTransport::Rpdo { slot, .. } =
-                ch.transport
+            if let Some(fs) = ch.failsafe {
+                if !fs.is_finite() {
+                    return Err(IoError::Connect(format!(
+                        "device '{name}' channel '{}': failsafe value must be finite",
+                        ch.name
+                    )));
+                }
+            }
+            if let CanopenTransport::Tpdo { slot, byte_offset }
+            | CanopenTransport::Rpdo { slot, byte_offset } = ch.transport
             {
                 if !(1..=4).contains(&slot) {
                     return Err(IoError::Connect(format!(
                         "channel '{}': PDO slot {} out of range 1-4",
                         ch.name, slot
+                    )));
+                }
+                let end = usize::from(byte_offset) + frame::type_len(ch.data_type);
+                if end > 8 {
+                    return Err(IoError::Connect(format!(
+                        "channel '{}': PDO byte_offset {} + {} bytes exceeds 8-byte CAN frame",
+                        ch.name,
+                        byte_offset,
+                        frame::type_len(ch.data_type)
                     )));
                 }
             }
@@ -151,6 +183,7 @@ impl CanopenDevice {
 
         let mirror = Arc::new(RwLock::new(HashMap::new()));
         let healthy = Arc::new(AtomicBool::new(true));
+        let outputs_inhibited = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
 
         let io = IoTask::new(
@@ -176,6 +209,7 @@ impl CanopenDevice {
             channels,
             mirror,
             healthy,
+            outputs_inhibited,
             cmd_tx,
             io_task: Some(io_task),
         })
@@ -188,7 +222,7 @@ impl CanopenDevice {
     }
 
     async fn write_raw(&self, ch: &CanopenChannel, value: ChannelValue) -> Result<(), IoError> {
-        let (bytes, len) = frame::value_to_bytes(value, ch.data_type);
+        let (bytes, len) = frame::encode_value(&ch.name, value, ch.data_type)?;
         let (tx, rx) = oneshot::channel();
         let cmd = match ch.transport {
             CanopenTransport::Sdo => Cmd::SdoWrite {
@@ -248,6 +282,11 @@ impl IoDevice for CanopenDevice {
     }
 
     async fn write_channel(&mut self, channel: &str, value: ChannelValue) -> Result<(), IoError> {
+        if self.outputs_inhibited.load(Ordering::Acquire) {
+            return Err(IoError::Transport(
+                "canopen ordinary outputs are inhibited".into(),
+            ));
+        }
         let ch = self.channel(channel)?.clone();
         if ch.access != CanopenAccess::Write {
             return Err(IoError::TypeMismatch {
@@ -262,27 +301,67 @@ impl IoDevice for CanopenDevice {
         self.healthy.load(Ordering::Relaxed)
     }
 
+    fn inhibit_outputs(&mut self) {
+        self.outputs_inhibited.store(true, Ordering::Release);
+    }
+
     /// Only channels with an explicit `failsafe` are written — the node
     /// keeps authority over everything else (see module docs).
     async fn enter_failsafe(&mut self) -> Result<(), IoError> {
-        let targets: Vec<CanopenChannel> = self
+        self.inhibit_outputs();
+        let mut targets: Vec<CanopenChannel> = self
             .channels
             .values()
             .filter(|c| c.access == CanopenAccess::Write && c.failsafe.is_some())
             .cloned()
             .collect();
+        targets.sort_by(|a, b| a.name.cmp(&b.name));
         let mut first_err = None;
         for ch in targets {
             let fs = ch.failsafe.expect("filtered Some");
+            if !fs.is_finite() {
+                first_err.get_or_insert_with(|| {
+                    IoError::Protocol(format!(
+                        "canopen channel '{}' has non-finite failsafe value",
+                        ch.name
+                    ))
+                });
+                continue;
+            }
             let value = match ch.data_type {
+                project::CanopenDataType::Bool => ChannelValue::Bool(fs != 0.0),
+                project::CanopenDataType::U8 => {
+                    ChannelValue::U16(fs.round().clamp(0.0, u8::MAX as f64) as u16)
+                }
+                project::CanopenDataType::U16 => {
+                    ChannelValue::U16(fs.round().clamp(0.0, u16::MAX as f64) as u16)
+                }
+                project::CanopenDataType::U32 => {
+                    ChannelValue::U32(fs.round().clamp(0.0, u32::MAX as f64) as u32)
+                }
+                project::CanopenDataType::I8 => {
+                    ChannelValue::I32(fs.round().clamp(i8::MIN as f64, i8::MAX as f64) as i32)
+                }
+                project::CanopenDataType::I16 => {
+                    ChannelValue::I32(fs.round().clamp(i16::MIN as f64, i16::MAX as f64) as i32)
+                }
+                project::CanopenDataType::I32 => {
+                    ChannelValue::I32(fs.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32)
+                }
                 project::CanopenDataType::F32 => ChannelValue::Real(fs as f32),
-                _ => ChannelValue::I32(fs as i32),
             };
-            if let Err(e) = self.write_raw(&ch, value).await {
-                tracing::warn!(channel = %ch.name, %e, "canopen failsafe write failed");
-                first_err.get_or_insert(e);
-            } else {
-                tracing::info!(channel = %ch.name, value = fs, "canopen failsafe applied");
+            match self.write_raw(&ch, value).await {
+                Ok(()) => {
+                    tracing::info!(channel = %ch.name, value = fs, "canopen failsafe applied");
+                }
+                Err(e @ IoError::Transport(_)) => {
+                    tracing::warn!(channel = %ch.name, %e, "canopen failsafe aborted: transport failed");
+                    return Err(e);
+                }
+                Err(e) => {
+                    tracing::warn!(channel = %ch.name, %e, "canopen failsafe write failed");
+                    first_err.get_or_insert(e);
+                }
             }
         }
         match first_err {
@@ -292,6 +371,7 @@ impl IoDevice for CanopenDevice {
     }
 
     async fn shutdown(&mut self) -> Result<(), IoError> {
+        self.inhibit_outputs();
         if let Some(t) = self.io_task.take() {
             t.abort();
         }
@@ -347,6 +427,7 @@ struct IoTask {
     poll_interval: Duration,
     heartbeat_timeout: Option<Duration>,
     last_heartbeat: Instant,
+    last_nmt_start: Option<Instant>,
     hb_ok: bool,
     sdo_health: HealthTracker,
 }
@@ -398,15 +479,28 @@ impl IoTask {
             heartbeat_timeout: (config.heartbeat_timeout_ms > 0)
                 .then(|| Duration::from_millis(config.heartbeat_timeout_ms as u64)),
             last_heartbeat: Instant::now(),
+            last_nmt_start: None,
             hb_ok: true,
             sdo_health: HealthTracker::new(UNHEALTHY_AFTER_FAILURES),
         }
     }
 
+    async fn send_bounded(&mut self, frame: CanFrame) -> Result<(), IoError> {
+        tokio::time::timeout(BUS_SEND_TIMEOUT, self.bus.send(frame))
+            .await
+            .map_err(|_| {
+                IoError::Transport(format!(
+                    "canopen bus send timed out after {}ms",
+                    BUS_SEND_TIMEOUT.as_millis()
+                ))
+            })?
+    }
+
     async fn run(mut self) {
         if self.start_on_connect {
             let f = frame::nmt_frame(frame::NmtCommand::Start, self.node);
-            if let Err(e) = self.bus.send(f).await {
+            self.last_nmt_start = Some(Instant::now());
+            if let Err(e) = self.send_bounded(f).await {
                 tracing::warn!(device = %self.device, %e, "canopen NMT start failed");
             }
         }
@@ -416,15 +510,36 @@ impl IoTask {
         // the poll rate.
         let mut house = tokio::time::interval(Duration::from_millis(50));
         house.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut recv_backoff = Duration::from_millis(100);
 
         loop {
             tokio::select! {
                 res = self.bus.recv() => match res {
-                    Ok(f) => self.on_frame(f).await,
+                    Ok(f) => {
+                        recv_backoff = Duration::from_millis(100);
+                        self.on_frame(f).await;
+                    }
                     Err(e) => {
-                        tracing::error!(device = %self.device, %e, "canopen bus receive failed; io task exiting");
+                        let closed = e.to_string().contains("sim bus closed");
                         self.set_healthy(false);
-                        return;
+                        if closed {
+                            tracing::error!(device = %self.device, %e, "canopen bus closed; io task exiting");
+                            return;
+                        }
+                        tracing::error!(
+                            device = %self.device,
+                            %e,
+                            retry_ms = recv_backoff.as_millis() as u64,
+                            "canopen bus receive error; backing off"
+                        );
+                        tokio::select! {
+                            maybe = self.cmd_rx.recv() => match maybe {
+                                Some(cmd) => self.on_cmd(cmd).await,
+                                None => return,
+                            },
+                            _ = tokio::time::sleep(recv_backoff) => {}
+                        }
+                        recv_backoff = (recv_backoff * 2).min(Duration::from_secs(2));
                     }
                 },
                 maybe = self.cmd_rx.recv() => match maybe {
@@ -446,7 +561,8 @@ impl IoTask {
         // those values look fresh; subsequent real samples refill the map.
         if !up {
             let mut mirror = self.mirror.write().expect("mirror poisoned");
-            if self.healthy.swap(false, Ordering::Relaxed) {
+            self.healthy.store(false, Ordering::Relaxed);
+            if !mirror.is_empty() {
                 mirror.clear();
             }
         } else {
@@ -459,14 +575,50 @@ impl IoTask {
     }
 
     async fn on_frame(&mut self, f: CanFrame) {
-        // Heartbeat → watchdog + health.
+        // Heartbeat → watchdog + NMT operational health check.
         if f.id == frame::cob::heartbeat(self.node) {
-            if frame::parse_heartbeat(&f).is_some() {
+            if let Some(state) = frame::parse_heartbeat(&f) {
                 self.last_heartbeat = Instant::now();
-                if !self.hb_ok {
-                    self.hb_ok = true;
-                    tracing::info!(device = %self.device, "canopen heartbeat recovered");
+                let state_ok = match state {
+                    frame::NmtState::Operational => true,
+                    frame::NmtState::PreOperational => !self.start_on_connect,
+                    frame::NmtState::BootUp
+                    | frame::NmtState::Stopped
+                    | frame::NmtState::Unknown(_) => false,
+                };
+                if state_ok {
+                    if !self.hb_ok {
+                        self.hb_ok = true;
+                        tracing::info!(device = %self.device, ?state, "canopen heartbeat recovered");
+                        self.recompute_health();
+                    }
+                } else {
+                    if self.hb_ok {
+                        self.hb_ok = false;
+                        tracing::error!(
+                            device = %self.device,
+                            ?state,
+                            "canopen node left Operational state; marking unhealthy and clearing mirror"
+                        );
+                    }
                     self.recompute_health();
+                    // If the node rebooted back to BootUp / PreOperational and
+                    // we own NMT startup, re-issue NMT Start (rate-limited).
+                    if self.start_on_connect
+                        && matches!(
+                            state,
+                            frame::NmtState::BootUp | frame::NmtState::PreOperational
+                        )
+                        && self
+                            .last_nmt_start
+                            .is_none_or(|t| t.elapsed() >= NMT_RESTART_COOLDOWN)
+                    {
+                        self.last_nmt_start = Some(Instant::now());
+                        let start = frame::nmt_frame(frame::NmtCommand::Start, self.node);
+                        if let Err(e) = self.send_bounded(start).await {
+                            tracing::warn!(device = %self.device, %e, "canopen NMT re-start failed");
+                        }
+                    }
                 }
             }
             return;
@@ -518,8 +670,17 @@ impl IoTask {
                         .write()
                         .expect("mirror poisoned")
                         .insert(channel, v);
+                    self.record_sdo(true);
+                } else {
+                    tracing::warn!(
+                        device = %self.device,
+                        %channel,
+                        len,
+                        expected = frame::type_len(ty),
+                        "SDO upload payload shorter than declared type or non-finite"
+                    );
+                    self.record_sdo(false);
                 }
-                self.record_sdo(true);
             }
             (SdoResponse::DownloadOk { .. }, PendingKind::Write { resp, .. }) => {
                 let _ = resp.send(Ok(()));
@@ -534,7 +695,7 @@ impl IoTask {
                 );
                 match kind {
                     PendingKind::Write { resp, .. } => {
-                        let _ = resp.send(Err(IoError::Transport(msg)));
+                        let _ = resp.send(Err(IoError::Protocol(msg)));
                     }
                     PendingKind::Read { channel, .. } => {
                         tracing::warn!(device = %self.device, %channel, "{msg}; keeping last value");
@@ -551,7 +712,7 @@ impl IoTask {
                 );
                 match kind {
                     PendingKind::Write { resp, .. } => {
-                        let _ = resp.send(Err(IoError::Transport(msg)));
+                        let _ = resp.send(Err(IoError::Protocol(msg)));
                     }
                     PendingKind::Read { channel, .. } => {
                         tracing::warn!(device = %self.device, %channel, "{msg}");
@@ -594,16 +755,21 @@ impl IoTask {
                 data,
                 resp,
             } => {
-                let (shadow, used) = self
-                    .rpdo_shadow
-                    .entry(slot)
-                    .or_insert(([0u8; 8], (byte_offset as usize + data.len()).min(8)));
                 let start = byte_offset as usize;
-                let end = (start + data.len()).min(8);
-                shadow[start..end].copy_from_slice(&data[..end - start]);
-                let payload_len = (*used).max(end).min(8);
+                let end = start.saturating_add(data.len());
+                if end > 8 {
+                    let _ = resp.send(Err(IoError::Protocol(format!(
+                        "RPDO{slot} write at byte_offset {byte_offset} + {} bytes exceeds 8-byte CAN frame",
+                        data.len()
+                    ))));
+                    return;
+                }
+                let (shadow, used) = self.rpdo_shadow.entry(slot).or_insert(([0u8; 8], end));
+                shadow[start..end].copy_from_slice(&data);
+                *used = (*used).max(end).min(8);
+                let payload_len = *used;
                 let f = CanFrame::new(frame::cob::rpdo(slot, self.node), &shadow[..payload_len]);
-                let _ = resp.send(self.bus.send(f).await);
+                let _ = resp.send(self.send_bounded(f).await);
             }
         }
     }
@@ -704,7 +870,7 @@ impl IoTask {
                 frame::sdo_download_request(self.node, next.index, next.sub, data)
             }
         };
-        match self.bus.send(f).await {
+        match self.send_bounded(f).await {
             Ok(()) => self.in_flight = Some(next),
             Err(e) => {
                 match next.kind {
@@ -818,5 +984,52 @@ mod quality_tests {
         })
         .await;
         assert_eq!(dev.read_channel("sdo").await.unwrap().to_i32(), 77);
+    }
+
+    #[tokio::test]
+    async fn pdo_overflow_is_rejected_and_bootup_reboot_marks_unhealthy() {
+        let mut cfg = CanopenConfig {
+            interface: "_sim".into(),
+            node_id: 5,
+            bitrate: None,
+            poll_interval_ms: 40,
+            heartbeat_timeout_ms: 400,
+            start_on_connect: true,
+            channels: vec![CanopenChannel {
+                name: "bad_pdo".into(),
+                index: 0x2000,
+                sub_index: 0,
+                data_type: CanopenDataType::U32,
+                access: CanopenAccess::Write,
+                transport: CanopenTransport::Rpdo {
+                    slot: 1,
+                    byte_offset: 6, // 6 + 4 > 8!
+                },
+                failsafe: None,
+            }],
+        };
+        assert!(CanopenDevice::connect("n".into(), &cfg).await.is_err());
+
+        cfg.channels[0].transport = CanopenTransport::Sdo;
+        let mut dev = CanopenDevice::connect("n".into(), &cfg).await.unwrap();
+        dev.shutdown().await.unwrap();
+        let (_cmd_tx, cmd_rx) = mpsc::channel(1);
+        let mut io = IoTask::new(
+            "n".into(),
+            &cfg,
+            Box::new(bus::SimBus::connect(&cfg)),
+            dev.mirror.clone(),
+            dev.healthy.clone(),
+            cmd_rx,
+        );
+        dev.mirror
+            .write()
+            .unwrap()
+            .insert("bad_pdo".into(), ChannelValue::U32(99));
+        // Node reboots -> emits BootUp (0x00): must mark unhealthy & clear mirror.
+        io.on_frame(CanFrame::new(frame::cob::heartbeat(5), &[0x00]))
+            .await;
+        assert!(!dev.is_healthy());
+        assert!(dev.read_channel("bad_pdo").await.is_err());
     }
 }

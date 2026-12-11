@@ -47,6 +47,10 @@ use project::{OpcuaAccess, OpcuaAuth, OpcuaChannel, OpcuaConfig, OpcuaDataType};
 /// retry populate it once the endpoint comes up. Bounded so a momentarily
 /// unreachable endpoint can't wedge the whole runtime.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound on any single OPC UA Read / Write / Browse service call so a
+/// half-open TCP socket can never hang the scan loop, failsafe, or browser.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Consecutive failed mirror refreshes before the device is flagged
 /// unhealthy (one ERROR log per outage, not one per poll) — same
@@ -65,14 +69,32 @@ struct ResolvedChannel {
 pub struct OpcuaDevice {
     name: String,
     channels: HashMap<String, ResolvedChannel>,
-    /// Last-known value per readable channel, refreshed by the poll task.
+    /// Last-known valid value per readable channel, refreshed by the poll task.
     mirror: Arc<RwLock<HashMap<String, ChannelValue>>>,
     session: Arc<Session>,
     /// `false` once the poll task has seen `UNHEALTHY_AFTER_FAILURES`
     /// consecutive failed refreshes, `true` again on the first success.
     healthy: Arc<AtomicBool>,
+    outputs_inhibited: Arc<AtomicBool>,
     poll_task: Option<tokio::task::JoinHandle<()>>,
     event_loop_task: Option<tokio::task::JoinHandle<StatusCode>>,
+}
+
+struct AbortTaskOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+impl<T> AbortTaskOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+    fn disarm(mut self) -> tokio::task::JoinHandle<T> {
+        self.0.take().expect("handle present")
+    }
+}
+impl<T> Drop for AbortTaskOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
 }
 
 impl OpcuaDevice {
@@ -94,6 +116,14 @@ impl OpcuaDevice {
         }
         let mut channels = HashMap::new();
         for ch in &config.channels {
+            if let Some(fs) = ch.failsafe {
+                if !fs.is_finite() {
+                    return Err(IoError::Connect(format!(
+                        "device '{name}' channel '{}': failsafe value must be finite",
+                        ch.name
+                    )));
+                }
+            }
             let node = NodeId::from_str(&ch.node_id).map_err(|e| {
                 IoError::Connect(format!(
                     "channel '{}': bad node_id '{}': {e}",
@@ -168,7 +198,7 @@ impl OpcuaDevice {
             }
         };
 
-        let event_loop_task = tokio::spawn(event_loop.run());
+        let event_loop_guard = AbortTaskOnDrop::new(tokio::spawn(event_loop.run()));
         let mirror = Arc::new(RwLock::new(HashMap::new()));
         let readable: Vec<ResolvedChannel> = channels.values().cloned().collect();
 
@@ -195,7 +225,7 @@ impl OpcuaDevice {
         })??;
         {
             let mut m = mirror.write().expect("mirror poisoned");
-            for (name, value) in seed {
+            for (name, value) in seed.good {
                 m.insert(name, value);
             }
         }
@@ -212,6 +242,7 @@ impl OpcuaDevice {
         // its own, but without this the bridge (and the monitor) would keep
         // reporting a dead DCS link as healthy while serving stale tags.
         let healthy = Arc::new(AtomicBool::new(true));
+        let outputs_inhibited = Arc::new(AtomicBool::new(false));
         let poll_task = {
             let session = session.clone();
             let mirror = mirror.clone();
@@ -224,29 +255,36 @@ impl OpcuaDevice {
                 loop {
                     tick.tick().await;
                     match bulk_read(&session, &readable).await {
-                        Ok(values) => {
+                        Ok(batch) => {
+                            {
+                                let mut m = mirror.write().expect("mirror poisoned");
+                                for bad_name in batch.bad {
+                                    m.remove(&bad_name);
+                                }
+                                for (name, value) in batch.good {
+                                    m.insert(name, value);
+                                }
+                            }
                             if health.record_success() == HealthTransition::Recovered {
                                 tracing::info!(device = %device, "opcua device recovered; tag mirror refreshing again");
                             }
-                            let mut m = mirror.write().expect("mirror poisoned");
-                            for (name, value) in values {
-                                m.insert(name, value);
-                            }
                         }
                         Err(e) => {
-                            // Session retry handles reconnection; keep
-                            // last-known values and keep trying.
+                            // Session retry handles reconnection; invalidate
+                            // mirror on unhealthy transition so stale samples
+                            // are never silently treated as fresh on recovery.
                             match health.record_failure() {
                                 HealthTransition::BecameUnhealthy => {
+                                    mirror.write().expect("mirror poisoned").clear();
                                     tracing::error!(
                                         device = %device,
                                         consecutive_failures = health.consecutive_failures(),
                                         error = %e,
-                                        "opcua device unhealthy; serving last-known values until it recovers"
+                                        "opcua device unhealthy; mirror cleared until fresh samples arrive"
                                     );
                                 }
                                 _ if health.is_healthy() => {
-                                    tracing::warn!(device = %device, %e, "opcua poll failed; serving last-known values");
+                                    tracing::warn!(device = %device, %e, "opcua poll failed");
                                 }
                                 _ => {
                                     tracing::debug!(device = %device, %e, "opcua poll still failing");
@@ -264,8 +302,9 @@ impl OpcuaDevice {
             mirror,
             session,
             healthy,
+            outputs_inhibited,
             poll_task: Some(poll_task),
-            event_loop_task: Some(event_loop_task),
+            event_loop_task: Some(event_loop_guard.disarm()),
         })
     }
 
@@ -276,21 +315,26 @@ impl OpcuaDevice {
     }
 
     async fn write_node(&self, ch: &ResolvedChannel, value: ChannelValue) -> Result<(), IoError> {
-        let variant = to_variant(value, ch.meta.data_type);
+        let variant = to_variant(&ch.meta.name, value, ch.meta.data_type)?;
         let write = WriteValue {
             node_id: ch.node.clone(),
             attribute_id: AttributeId::Value as u32,
             index_range: Default::default(),
             value: DataValue::value_only(variant),
         };
-        let results = self
-            .session
-            .write(&[write])
+        let results = tokio::time::timeout(REQUEST_TIMEOUT, self.session.write(&[write]))
             .await
+            .map_err(|_| {
+                IoError::Transport(format!(
+                    "opcua write '{}' timed out after {}s",
+                    ch.meta.name,
+                    REQUEST_TIMEOUT.as_secs()
+                ))
+            })?
             .map_err(|e| IoError::Transport(format!("opcua write: {e}")))?;
         match results.first() {
             Some(code) if code.is_good() => Ok(()),
-            Some(code) => Err(IoError::Transport(format!(
+            Some(code) => Err(IoError::Protocol(format!(
                 "opcua write '{}' rejected: {code}",
                 ch.meta.name
             ))),
@@ -299,14 +343,22 @@ impl OpcuaDevice {
     }
 }
 
-/// One Read service call for every channel; returns (name, value) pairs
-/// for the ones that came back Good.
+struct ReadBatch {
+    good: Vec<(String, ChannelValue)>,
+    bad: Vec<String>,
+}
+
+/// One Read service call for every channel; returns Good values and Bad tag
+/// names to evict from the mirror.
 async fn bulk_read(
     session: &Arc<Session>,
     channels: &[ResolvedChannel],
-) -> Result<Vec<(String, ChannelValue)>, IoError> {
+) -> Result<ReadBatch, IoError> {
     if channels.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ReadBatch {
+            good: Vec::new(),
+            bad: Vec::new(),
+        });
     }
     let reads: Vec<ReadValueId> = channels
         .iter()
@@ -317,32 +369,35 @@ async fn bulk_read(
             data_encoding: Default::default(),
         })
         .collect();
-    let results = session
-        .read(&reads, TimestampsToReturn::Neither, 0.0)
-        .await
-        .map_err(|e| IoError::Transport(format!("opcua bulk read: {e}")))?;
-    pair_results(channels, results)
+    let results = tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        session.read(&reads, TimestampsToReturn::Neither, 0.0),
+    )
+    .await
+    .map_err(|_| {
+        IoError::Transport(format!(
+            "opcua bulk read timed out after {}s",
+            REQUEST_TIMEOUT.as_secs()
+        ))
+    })?
+    .map_err(|e| IoError::Transport(format!("opcua bulk read: {e}")))?;
+    pair_results_batch(channels, results)
 }
 
-/// Pair a Read response with the channels that asked for it, positionally —
-/// which is the only correspondence the service defines.
-///
-/// The count is checked first. A `zip` alone would have accepted a short
-/// response as a *success*: the tags past the cut keep whatever the mirror
-/// held (0 for any tag whose very first read was already short), health stays
-/// green because the call returned `Ok`, and nothing is logged. A PV frozen at
-/// zero that the system insists is healthy is the worst shape a supervisory
-/// read can take, so a response that does not line up with the request is
-/// treated as a failed refresh instead: last-known values are served and the
-/// health tracker flips after `UNHEALTHY_AFTER_FAILURES`.
-///
-/// The realistic cause is a server `MaxNodesPerRead` smaller than the tag
-/// count — this adapter issues one Read for every readable channel — so the
-/// message names it.
+#[cfg(test)]
 fn pair_results(
     channels: &[ResolvedChannel],
     results: Vec<DataValue>,
 ) -> Result<Vec<(String, ChannelValue)>, IoError> {
+    pair_results_batch(channels, results).map(|b| b.good)
+}
+
+/// Pair a Read response with the channels that asked for it, positionally —
+/// which is the only correspondence the service defines.
+fn pair_results_batch(
+    channels: &[ResolvedChannel],
+    results: Vec<DataValue>,
+) -> Result<ReadBatch, IoError> {
     if results.len() != channels.len() {
         return Err(IoError::Transport(format!(
             "opcua bulk read: asked for {} nodes, got {} results — the response cannot be \
@@ -351,28 +406,41 @@ fn pair_results(
             results.len()
         )));
     }
-    let mut out = Vec::with_capacity(results.len());
+    let mut good = Vec::with_capacity(results.len());
+    let mut bad = Vec::new();
     for (ch, dv) in channels.iter().zip(results) {
-        let good = dv.status.map(|s| s.is_good()).unwrap_or(true);
-        if !good {
-            tracing::debug!(tag = %ch.meta.name, status = ?dv.status, "opcua tag read not good; keeping last value");
+        let is_good = dv.status.map(|s| s.is_good()).unwrap_or(true);
+        if !is_good {
+            tracing::debug!(tag = %ch.meta.name, status = ?dv.status, "opcua tag read not good; invalidating sample");
+            bad.push(ch.meta.name.clone());
             continue;
         }
         if let Some(variant) = dv.value {
             if let Some(value) = from_variant(&variant, ch.meta.data_type) {
-                out.push((ch.meta.name.clone(), value));
+                good.push((ch.meta.name.clone(), value));
             } else {
-                tracing::debug!(tag = %ch.meta.name, got = ?variant.type_id(), "opcua tag type mismatch; skipping");
+                tracing::debug!(tag = %ch.meta.name, got = ?variant.type_id(), "opcua tag type mismatch or non-finite; invalidating sample");
+                bad.push(ch.meta.name.clone());
             }
+        } else {
+            bad.push(ch.meta.name.clone());
         }
     }
-    Ok(out)
+    if !channels.is_empty() && good.is_empty() {
+        return Err(IoError::Transport(
+            "opcua bulk read: every tag returned Bad/unusable status".into(),
+        ));
+    }
+    Ok(ReadBatch { good, bad })
 }
 
 /// Server variant → channel lane, honouring the *declared* channel type
 /// (the server may legitimately report a wider/narrower numeric).
 fn from_variant(v: &Variant, ty: OpcuaDataType) -> Option<ChannelValue> {
-    fn as_f64(v: &Variant) -> Option<f64> {
+    fn as_f64(v: &Variant, depth: u8) -> Option<f64> {
+        if depth > 8 {
+            return None;
+        }
         match v {
             Variant::Boolean(b) => Some(*b as i32 as f64),
             Variant::SByte(x) => Some(*x as f64),
@@ -386,38 +454,81 @@ fn from_variant(v: &Variant, ty: OpcuaDataType) -> Option<ChannelValue> {
             Variant::Float(x) => Some(*x as f64),
             Variant::Double(x) => Some(*x),
             // Some servers hand back container-wrapped scalars; unwrap
-            // rather than skipping the tag (seen in the wild and from
-            // naive `set_value(DataValue)` implementations).
-            Variant::Variant(inner) => as_f64(inner),
-            Variant::DataValue(dv) => dv.value.as_ref().and_then(as_f64),
+            // with bounded recursion depth.
+            Variant::Variant(inner) => as_f64(inner, depth + 1),
+            Variant::DataValue(dv) => dv.value.as_ref().and_then(|v| as_f64(v, depth + 1)),
             _ => None,
         }
     }
-    let n = as_f64(v)?;
+    let n = as_f64(v, 0)?;
+    if !n.is_finite() {
+        return None;
+    }
     Some(match ty {
         OpcuaDataType::Bool => ChannelValue::Bool(n != 0.0),
-        OpcuaDataType::U16 => ChannelValue::U16(n as i64 as u16),
-        // Int16 is signed: carry it on the I32 lane so a negative tag
-        // survives. As `U16` a -40 setpoint arrived as 65496 in any
-        // variable wider than 16 bits.
-        OpcuaDataType::I16 => ChannelValue::I32(n as i64 as i16 as i32),
-        OpcuaDataType::I32 | OpcuaDataType::U32 => ChannelValue::I32(n as i64 as i32),
-        OpcuaDataType::F32 => ChannelValue::Real(n as f32),
+        OpcuaDataType::U16 => ChannelValue::U16(n.round().clamp(0.0, u16::MAX as f64) as u16),
+        // Int16 is signed: carry it on the I32 lane so a negative tag survives.
+        OpcuaDataType::I16 => {
+            ChannelValue::I32(n.round().clamp(i16::MIN as f64, i16::MAX as f64) as i32)
+        }
+        OpcuaDataType::I32 => {
+            ChannelValue::I32(n.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32)
+        }
+        OpcuaDataType::U32 => ChannelValue::U32(n.round().clamp(0.0, u32::MAX as f64) as u32),
+        OpcuaDataType::F32 => {
+            let f = n as f32;
+            if !f.is_finite() {
+                return None;
+            }
+            ChannelValue::Real(f)
+        }
         // Double tags ride the 64-bit lane end to end (→ LREAL vars).
         OpcuaDataType::F64 => ChannelValue::F64(n),
     })
 }
 
 /// Channel lane → server variant of the declared type.
-fn to_variant(value: ChannelValue, ty: OpcuaDataType) -> Variant {
-    match ty {
-        OpcuaDataType::Bool => Variant::Boolean(value.to_i32() != 0),
-        OpcuaDataType::I16 => Variant::Int16(value.to_i32() as i16),
-        OpcuaDataType::U16 => Variant::UInt16(value.to_i32() as u16),
-        OpcuaDataType::I32 => Variant::Int32(value.to_i32()),
-        OpcuaDataType::U32 => Variant::UInt32(value.to_i32() as u32),
-        OpcuaDataType::F32 => Variant::Float(value.to_f32()),
-        OpcuaDataType::F64 => Variant::Double(value.to_f64()),
+fn to_variant(channel: &str, value: ChannelValue, ty: OpcuaDataType) -> Result<Variant, IoError> {
+    let n = value.to_f64();
+    if !n.is_finite() {
+        return Err(IoError::TypeMismatch {
+            channel: channel.into(),
+            value,
+        });
+    }
+    Ok(match ty {
+        OpcuaDataType::Bool => Variant::Boolean(n != 0.0),
+        OpcuaDataType::I16 => {
+            Variant::Int16(n.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16)
+        }
+        OpcuaDataType::U16 => Variant::UInt16(n.round().clamp(0.0, u16::MAX as f64) as u16),
+        OpcuaDataType::I32 => {
+            Variant::Int32(n.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32)
+        }
+        OpcuaDataType::U32 => Variant::UInt32(n.round().clamp(0.0, u32::MAX as f64) as u32),
+        OpcuaDataType::F32 => {
+            let f = n as f32;
+            if !f.is_finite() {
+                return Err(IoError::TypeMismatch {
+                    channel: channel.into(),
+                    value,
+                });
+            }
+            Variant::Float(f)
+        }
+        OpcuaDataType::F64 => Variant::Double(n),
+    })
+}
+
+impl Drop for OpcuaDevice {
+    fn drop(&mut self) {
+        self.outputs_inhibited.store(true, Ordering::Release);
+        if let Some(t) = self.poll_task.take() {
+            t.abort();
+        }
+        if let Some(t) = self.event_loop_task.take() {
+            t.abort();
+        }
     }
 }
 
@@ -428,18 +539,23 @@ impl IoDevice for OpcuaDevice {
     }
 
     async fn read_channel(&mut self, channel: &str) -> Result<ChannelValue, IoError> {
-        let ch = self.channel(channel)?;
-        let zero = default_for(ch.meta.data_type);
-        Ok(self
-            .mirror
+        self.channel(channel)?;
+        self.mirror
             .read()
             .expect("mirror poisoned")
             .get(channel)
             .copied()
-            .unwrap_or(zero))
+            .ok_or_else(|| {
+                IoError::Transport(format!("opcua channel '{channel}' has no valid sample"))
+            })
     }
 
     async fn write_channel(&mut self, channel: &str, value: ChannelValue) -> Result<(), IoError> {
+        if self.outputs_inhibited.load(Ordering::Acquire) {
+            return Err(IoError::Transport(
+                "opcua ordinary outputs are inhibited".into(),
+            ));
+        }
         let ch = self.channel(channel)?.clone();
         if ch.meta.access != OpcuaAccess::Write {
             return Err(IoError::TypeMismatch {
@@ -458,27 +574,62 @@ impl IoDevice for OpcuaDevice {
         self.healthy.load(Ordering::Relaxed)
     }
 
+    fn inhibit_outputs(&mut self) {
+        self.outputs_inhibited.store(true, Ordering::Release);
+    }
+
     /// Only channels with an explicit `failsafe` value are written —
     /// the DCS below keeps authority over everything else.
     async fn enter_failsafe(&mut self) -> Result<(), IoError> {
+        self.inhibit_outputs();
         let mut first_err = None;
-        let targets: Vec<ResolvedChannel> = self
+        let mut targets: Vec<ResolvedChannel> = self
             .channels
             .values()
             .filter(|c| c.meta.access == OpcuaAccess::Write && c.meta.failsafe.is_some())
             .cloned()
             .collect();
+        targets.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
         for ch in targets {
             let fs = ch.meta.failsafe.expect("filtered Some");
+            if !fs.is_finite() {
+                first_err.get_or_insert_with(|| {
+                    IoError::Protocol(format!(
+                        "opcua channel '{}' has non-finite failsafe value",
+                        ch.meta.name
+                    ))
+                });
+                continue;
+            }
             let value = match ch.meta.data_type {
+                OpcuaDataType::Bool => ChannelValue::Bool(fs != 0.0),
+                OpcuaDataType::U16 => {
+                    ChannelValue::U16(fs.round().clamp(0.0, u16::MAX as f64) as u16)
+                }
+                OpcuaDataType::U32 => {
+                    ChannelValue::U32(fs.round().clamp(0.0, u32::MAX as f64) as u32)
+                }
+                OpcuaDataType::I16 => {
+                    ChannelValue::I32(fs.round().clamp(i16::MIN as f64, i16::MAX as f64) as i32)
+                }
+                OpcuaDataType::I32 => {
+                    ChannelValue::I32(fs.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32)
+                }
+                OpcuaDataType::F32 => ChannelValue::Real(fs as f32),
                 OpcuaDataType::F64 => ChannelValue::F64(fs),
-                _ => ChannelValue::Real(fs as f32),
             };
-            if let Err(e) = self.write_node(&ch, value).await {
-                tracing::warn!(tag = %ch.meta.name, %e, "opcua failsafe write failed");
-                first_err.get_or_insert(e);
-            } else {
-                tracing::info!(tag = %ch.meta.name, value = fs, "opcua failsafe applied");
+            match self.write_node(&ch, value).await {
+                Ok(()) => {
+                    tracing::info!(tag = %ch.meta.name, value = fs, "opcua failsafe applied");
+                }
+                Err(e @ IoError::Transport(_)) => {
+                    tracing::warn!(tag = %ch.meta.name, %e, "opcua failsafe aborted: transport failed");
+                    return Err(e);
+                }
+                Err(e) => {
+                    tracing::warn!(tag = %ch.meta.name, %e, "opcua failsafe write failed");
+                    first_err.get_or_insert(e);
+                }
             }
         }
         match first_err {
@@ -488,28 +639,18 @@ impl IoDevice for OpcuaDevice {
     }
 
     async fn shutdown(&mut self) -> Result<(), IoError> {
+        self.inhibit_outputs();
         if let Some(t) = self.poll_task.take() {
             t.abort();
         }
         // Graceful UA disconnect (CloseSession + CloseSecureChannel),
-        // then stop the connection event loop.
-        let _ = self.session.disconnect().await;
+        // bounded so a half-open socket can never hang shutdown.
+        let _ = tokio::time::timeout(DISCONNECT_TIMEOUT, self.session.disconnect()).await;
         if let Some(t) = self.event_loop_task.take() {
             t.abort();
         }
         tracing::info!(device = %self.name, "opcua session closed");
         Ok(())
-    }
-}
-
-fn default_for(ty: OpcuaDataType) -> ChannelValue {
-    match ty {
-        OpcuaDataType::Bool => ChannelValue::Bool(false),
-        OpcuaDataType::U16 => ChannelValue::U16(0),
-        OpcuaDataType::I16 => ChannelValue::I32(0),
-        OpcuaDataType::I32 | OpcuaDataType::U32 => ChannelValue::I32(0),
-        OpcuaDataType::F32 => ChannelValue::Real(0.0),
-        OpcuaDataType::F64 => ChannelValue::F64(0.0),
     }
 }
 
@@ -587,9 +728,9 @@ pub async fn browse_endpoint(
         ))
     })?
     .map_err(|e| IoError::Connect(format!("opcua connect {}: {e}", config.endpoint_url)))?;
-    let event_loop_task = tokio::spawn(event_loop.run());
+    let _event_loop_guard = AbortTaskOnDrop::new(tokio::spawn(event_loop.run()));
 
-    let result = async {
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
         if !session.wait_for_connection().await {
             return Err(IoError::Connect(format!(
                 "opcua session to {} failed",
@@ -666,11 +807,16 @@ pub async fn browse_endpoint(
                 .then_with(|| a.display_name.cmp(&b.display_name))
         });
         Ok(nodes)
-    }
-    .await;
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(IoError::Transport(format!(
+            "opcua browse on {} timed out after 10s",
+            config.endpoint_url
+        )))
+    });
 
-    let _ = session.disconnect().await;
-    event_loop_task.abort();
+    let _ = tokio::time::timeout(DISCONNECT_TIMEOUT, session.disconnect()).await;
     result
 }
 
@@ -797,5 +943,27 @@ mod tests {
         )
         .expect("counts still match");
         assert_eq!(out, vec![("pv2".to_string(), ChannelValue::F64(2.5))]);
+    }
+
+    #[test]
+    fn non_finite_variants_and_all_bad_batch_are_rejected_and_unsigned_clamps() {
+        assert!(from_variant(&Variant::Float(f32::NAN), OpcuaDataType::Bool).is_none());
+        assert!(from_variant(&Variant::Double(f64::INFINITY), OpcuaDataType::F64).is_none());
+        assert!(to_variant("x", ChannelValue::Real(f32::NAN), OpcuaDataType::Bool).is_err());
+        assert_eq!(
+            to_variant("u", ChannelValue::I32(-10), OpcuaDataType::U16).unwrap(),
+            Variant::UInt16(0)
+        );
+        assert_eq!(
+            from_variant(&Variant::UInt32(3_000_000_000), OpcuaDataType::U32).unwrap(),
+            ChannelValue::U32(3_000_000_000)
+        );
+        let channels = vec![ch("pv1", OpcuaDataType::F64)];
+        let mut bad = DataValue::value_only(Variant::Double(1.0));
+        bad.status = Some(opcua::types::StatusCode::BadNotConnected);
+        assert!(
+            pair_results_batch(&channels, vec![bad]).is_err(),
+            "all-Bad read must fail health instead of looking green"
+        );
     }
 }
