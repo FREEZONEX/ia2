@@ -50,6 +50,10 @@ export function useHmiDocument(
   const spawnRef = useRef<SpawnAnimations>(new Map())
   const [, bumpAnim] = useState(0)
   useEffect(() => {
+    spawnRef.current.clear()
+    bumpAnim((n) => n + 1)
+  }, [path])
+  useEffect(() => {
     if (!mutation || mutation.path !== path) return
     void load()
     if (mutation.touched.length > 0) {

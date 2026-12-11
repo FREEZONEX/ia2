@@ -17,7 +17,10 @@ function value(p: EngineeringParameter | undefined): string {
   return p.data_type.startsWith("i") ? p.reading.signed : p.reading.unsigned
 }
 function stamp(ms: number): string {
-  return `${new Date(ms + 8 * 60 * 60 * 1000).toISOString().slice(0, 23).replace("T", " ")} UTC+8`
+  if (!Number.isFinite(ms)) return "Unknown time"
+  const date = new Date(ms + 8 * 60 * 60 * 1000)
+  if (Number.isNaN(date.getTime())) return "Unknown time"
+  return `${date.toISOString().slice(0, 23).replace("T", " ")} UTC+8`
 }
 
 export function EngineeringState({ device, slaves }: { device: string; slaves: number[] }) {

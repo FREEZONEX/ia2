@@ -609,6 +609,10 @@ export function layoutSfc(prog: SfcProgram, readOnly = false): SfcLayout {
           const spread = (localIdx - (outs.length - 1) / 2) * 140
           bx = Math.round(src.cx + spread)
         }
+        // Keep branch bars clear of the left return-lane margin even when
+        // fanning out many branches symmetrically around a left-column step.
+        const minBranchX = CANVAS_PAD_X + returnMargin + TRANS_BAR_W / 2 + 8
+        bx = Math.max(minBranchX, bx)
         // Ensure minimum separation from any sibling transition on the same divergence rail.
         while (usedXs.some((u) => Math.abs(u - bx) < 96)) {
           bx += 108
@@ -655,7 +659,7 @@ export function layoutSfc(prog: SfcProgram, readOnly = false): SfcLayout {
         const laneIdx = backLaneByIndex.get(index) ?? 0
         const laneX = Math.max(20, minStepX - 32 - laneIdx * RETURN_LANE_PITCH)
         const dropY = barY + 26 + laneIdx * 10
-        const entryY = dst.y - 20 - Math.min(laneIdx, 2) * 6
+        const entryY = Math.max(12, dst.y - 20 - Math.min(laneIdx, 2) * 6)
         // If multiple back-edges return to the same target (e.g. IDLE), stagger
         // their entry X slightly around dst.cx so arrowheads stay crisp.
         const entryOffset = (laneIdx % 3 === 0 ? 0 : laneIdx % 2 === 1 ? -14 : 14)

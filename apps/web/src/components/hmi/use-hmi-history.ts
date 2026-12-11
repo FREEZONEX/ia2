@@ -9,14 +9,35 @@ import type { HmiHost } from "./host"
 /** One timed buffer per variable, retained for the widest requested window. */
 export function useHmiHistory(host: HmiHost, doc: HmiDoc | null, snapshot: VarSnapshot | null) {
   const historyRef = useRef<Map<string, TimedSample[]>>(new Map())
+  const lastTimestampUsRef = useRef<bigint | null>(null)
   const [, bumpSeed] = useState(0)
   // Memoize the trend/sparkline variable window map per doc instead of
   // re-walking the whole HMI tree on every 10 Hz snapshot tick.
   const windows = useMemo(() => (doc ? trendWindows(doc) : null), [doc])
 
+  // Prune variables no longer referenced by the active HMI screen.
+  useEffect(() => {
+    if (!windows || windows.size === 0) {
+      historyRef.current.clear()
+      lastTimestampUsRef.current = null
+      return
+    }
+    for (const key of [...historyRef.current.keys()]) {
+      if (!windows.has(key)) historyRef.current.delete(key)
+    }
+  }, [windows])
+
   useEffect(() => {
     if (!snapshot || !windows || windows.size === 0) return
     if (snapshot.timestamp_us <= 0n) return
+    if (
+      lastTimestampUsRef.current !== null &&
+      snapshot.timestamp_us < lastTimestampUsRef.current
+    ) {
+      // Program restarted or timebase rolled back — drop stale traces.
+      historyRef.current.clear()
+    }
+    lastTimestampUsRef.current = snapshot.timestamp_us
     const t = Number(snapshot.timestamp_us) / 1e6
     for (const [name, windowS] of windows) {
       const found = lookupVar(snapshot, name)

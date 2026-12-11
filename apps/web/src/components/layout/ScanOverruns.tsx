@@ -41,13 +41,19 @@ export function useScanOverruns() {
 }
 
 export function ScanOverruns({ observation }: { observation: Observation | null }) {
+  // Silence = healthy: only surface overruns when deadlines are actually missed.
+  if (!observation || (observation.total === 0 && !observation.delta)) return null
+  const detail =
+    observation.delta != null && observation.seconds != null
+      ? `${observation.delta} in ${observation.seconds.toFixed(1)} s · ${observation.total.toLocaleString()} total`
+      : `${observation.total.toLocaleString()} total`
   return (
-    <span className="flex flex-wrap items-baseline gap-x-1.5 text-xs text-muted-foreground" aria-label="Scan overruns">
-      Scan overruns
-      <span className={observation?.delta ? "font-mono text-warn" : "font-mono"}>
-        {observation?.delta != null && observation.seconds != null && `${observation.delta} in ${observation.seconds.toFixed(1)} s · `}
-        {observation ? `${observation.total.toLocaleString()} total` : "unavailable"}
-      </span>
+    <span
+      className="font-mono text-xs text-warn"
+      aria-label="Scan overruns"
+      title={`Scan overruns: ${detail}`}
+    >
+      {observation.total.toLocaleString()} {observation.total === 1 ? "overrun" : "overruns"}
     </span>
   )
 }

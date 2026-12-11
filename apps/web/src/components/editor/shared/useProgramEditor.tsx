@@ -21,7 +21,7 @@
  * parse memo only re-runs when `value` changes.
  */
 
-import { useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 
 import { checkProgram } from "@/lib/api"
 import { onlineScope, onlineVars, type OnlineVars } from "@/lib/online-vars"
@@ -46,6 +46,8 @@ export interface ProgramEditorShell<P> {
   online: OnlineVars | null
   /** Serialise + `onChange`, unless the editor is read-only. */
   commit: (next: P) => void
+  /** Increments ONLY when `value` changes externally (not from our own `commit`). */
+  externalRevision: number
 }
 
 export function useProgramEditor<P extends { name: string; pou_type: LdPouType }>(opts: {
@@ -94,26 +96,50 @@ export function useProgramEditor<P extends { name: string; pou_type: LdPouType }
       setDiagnostics([])
       return
     }
+    let cancelled = false
     const handle = setTimeout(async () => {
       try {
-        setDiagnostics(await checkProgram(value, language, path))
+        const next = await checkProgram(value, language, path)
+        if (!cancelled) setDiagnostics(next)
       } catch (e) {
         // Network errors aren't program errors — keep the last good
         // snapshot; logging is enough.
-        console.warn(`${language} diagnostics fetch failed:`, e)
+        if (!cancelled) console.warn(`${language} diagnostics fetch failed:`, e)
       }
     }, 350)
-    return () => clearTimeout(handle)
+    return () => {
+      cancelled = true
+      clearTimeout(handle)
+    }
     // projectEpoch: a library import/remove can (un)resolve this POU's
     // FB references without the buffer changing — re-check.
   }, [value, parsed.kind, path, projectEpoch, language])
 
-  const commit = (next: P) => {
-    if (readOnly) return
-    onChange(serialize(next))
-  }
+  const lastCommittedRef = useRef<string | null>(null)
+  const prevValueRef = useRef<string>(value)
+  const [externalRevision, setExternalRevision] = useState(0)
+  useEffect(() => {
+    if (prevValueRef.current === value) return
+    prevValueRef.current = value
+    if (lastCommittedRef.current !== null && value === lastCommittedRef.current) {
+      lastCommittedRef.current = null
+      return
+    }
+    lastCommittedRef.current = null
+    setExternalRevision((n) => n + 1)
+  }, [value])
 
-  return { parsed, diagnostics, online, commit }
+  const commit = useCallback(
+    (next: P) => {
+      if (readOnly) return
+      const serialized = serialize(next)
+      lastCommittedRef.current = serialized
+      onChange(serialized)
+    },
+    [readOnly, serialize, onChange],
+  )
+
+  return { parsed, diagnostics, online, commit, externalRevision }
 }
 
 /** The parse-error fallback all three editors rendered identically

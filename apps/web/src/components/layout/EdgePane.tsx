@@ -113,6 +113,15 @@ function Editor({
   const [attachmentPending, setAttachmentPending] = useState(false)
   const [deployLog, setDeployLog] = useState<DeployReport | null>(null)
   const [deployError, setDeployError] = useState<string | null>(null)
+  const mountedRef = useRef(true)
+  const probeSeqRef = useRef(0)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      probeSeqRef.current++
+    }
+  }, [])
 
   useEffect(() => {
     setProbe(null)
@@ -171,10 +180,14 @@ function Editor({
   const update = (patch: Partial<Edge>) => setDraft({ ...draft, ...patch })
 
   const probeNow = async () => {
+    const seq = ++probeSeqRef.current
     setProbing(true)
     try {
-      setProbe(await probeEdge(edge.name))
+      const next = await probeEdge(edge.name)
+      if (!mountedRef.current || seq !== probeSeqRef.current) return
+      setProbe(next)
     } catch (e) {
+      if (!mountedRef.current || seq !== probeSeqRef.current) return
       setProbe({
         reachable: false,
         scan_count: null,
@@ -191,7 +204,7 @@ function Editor({
         error: String(e),
       })
     } finally {
-      setProbing(false)
+      if (mountedRef.current && seq === probeSeqRef.current) setProbing(false)
     }
   }
 
@@ -202,7 +215,7 @@ function Editor({
       if (attached) await onDetach()
       else await onAttach()
     } finally {
-      setAttachmentPending(false)
+      if (mountedRef.current) setAttachmentPending(false)
     }
   }
 
@@ -218,13 +231,14 @@ function Editor({
     setDeployLog(null)
     try {
       const report = await deployEdge(edge.name)
+      if (!mountedRef.current) return
       setDeployLog(report)
       // Re-probe so the user sees the new uptime + scan count climb.
       await probeNow()
     } catch (e) {
-      setDeployError(String(e))
+      if (mountedRef.current) setDeployError(String(e))
     } finally {
-      setDeploying(false)
+      if (mountedRef.current) setDeploying(false)
     }
   }
 
@@ -487,21 +501,26 @@ function DiscoverPanel({ name }: { name: string }) {
   const [devs, setDevs] = useState<DeviceReport[] | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const load = async () => {
+  const reqSeqRef = useRef(0)
+  const load = useCallback(async () => {
+    const seq = ++reqSeqRef.current
     setLoading(true)
     setError(null)
     try {
-      setDevs(await discoverEdge(name))
+      const next = await discoverEdge(name)
+      if (seq === reqSeqRef.current) setDevs(next)
     } catch (e) {
-      setError(String(e))
+      if (seq === reqSeqRef.current) setError(String(e))
     } finally {
-      setLoading(false)
+      if (seq === reqSeqRef.current) setLoading(false)
     }
-  }
+  }, [name])
   useEffect(() => {
     void load()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [name])
+    return () => {
+      reqSeqRef.current++
+    }
+  }, [load])
   return (
     <div className="flex-1 space-y-4 overflow-auto p-4">
       <div className="flex items-center justify-between">
@@ -590,21 +609,26 @@ function SystemPanel({ name }: { name: string }) {
   const [sys, setSys] = useState<EdgeSystem | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const load = async () => {
+  const reqSeqRef = useRef(0)
+  const load = useCallback(async () => {
+    const seq = ++reqSeqRef.current
     setLoading(true)
     setError(null)
     try {
-      setSys(await fetchEdgeSystem(name))
+      const next = await fetchEdgeSystem(name)
+      if (seq === reqSeqRef.current) setSys(next)
     } catch (e) {
-      setError(String(e))
+      if (seq === reqSeqRef.current) setError(String(e))
     } finally {
-      setLoading(false)
+      if (seq === reqSeqRef.current) setLoading(false)
     }
-  }
+  }, [name])
   useEffect(() => {
     void load()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [name])
+    return () => {
+      reqSeqRef.current++
+    }
+  }, [load])
   return (
     <div className="flex-1 space-y-4 overflow-auto p-4">
       <div className="flex items-center justify-between">
@@ -725,6 +749,14 @@ function DebugPanel({ name }: { name: string }) {
     }
   }, [refresh, observe])
 
+  const opMountedRef = useRef(true)
+  useEffect(() => {
+    opMountedRef.current = true
+    return () => {
+      opMountedRef.current = false
+    }
+  }, [])
+
   const op = async (
     o: "pause" | "resume" | "step" | "force" | "unforce",
     body?: Record<string, unknown>,
@@ -732,11 +764,11 @@ function DebugPanel({ name }: { name: string }) {
     setBusy(true)
     try {
       await edgeRuntimeOp(name, o, body)
-      await refresh()
+      if (opMountedRef.current) await refresh()
     } catch (e) {
-      setError(String(e))
+      if (opMountedRef.current) setError(String(e))
     } finally {
-      setBusy(false)
+      if (opMountedRef.current) setBusy(false)
     }
   }
 

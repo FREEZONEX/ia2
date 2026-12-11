@@ -10,6 +10,9 @@ export function useDocumentDraft<T extends object>(incoming: T, identity: string
   const [state, setState] = useState({ base: incoming, draft: incoming, identity, acknowledged: incoming })
   const currentIdentity = useRef(identity)
   currentIdentity.current = identity
+  const incomingRef = useRef(incoming)
+  incomingRef.current = incoming
+  const reloadSeqRef = useRef(0)
   useEffect(() => {
     setState((current) => {
       if (current.identity !== identity || sameContent(current.draft, current.base) ||
@@ -28,8 +31,11 @@ export function useDocumentDraft<T extends object>(incoming: T, identity: string
   }))
   const reload = async (load: () => Promise<T>) => {
     if (dirty && !window.confirm("Discard local changes and reload the latest document from disk?")) return
+    const seq = ++reloadSeqRef.current
     const fresh = await load()
-    if (currentIdentity.current === identity) setState({ base: fresh, draft: fresh, identity, acknowledged: incoming })
+    if (currentIdentity.current === identity && seq === reloadSeqRef.current) {
+      setState({ base: fresh, draft: fresh, identity, acknowledged: incomingRef.current })
+    }
   }
   return { draft: state.draft, setDraft, dirty, conflict, reload }
 }

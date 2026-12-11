@@ -51,7 +51,13 @@ async function jget<T>(url: string): Promise<T> {
  *  when opened straight off a vite dev server. */
 function slugFromLocation(): string | null {
   const m = window.location.pathname.match(/^\/hmi\/(.+)$/)
-  if (m) return decodeURIComponent(m[1])
+  if (m) {
+    try {
+      return decodeURIComponent(m[1])
+    } catch {
+      return m[1]
+    }
+  }
   return new URLSearchParams(window.location.search).get("screen")
 }
 
@@ -82,7 +88,7 @@ export function HmiStandalone() {
     return () => window.removeEventListener("popstate", onPop)
   }, [])
 
-  useEffect(() => {
+  const loadScreens = useCallback(() => {
     void jget<HmiListEntry[]>("/api/hmi")
       .then((rows) => {
         setScreens(rows)
@@ -90,6 +96,17 @@ export function HmiStandalone() {
       })
       .catch((e) => setListError(String(e)))
   }, [])
+
+  useEffect(() => {
+    loadScreens()
+  }, [loadScreens])
+
+  // Recover screen index automatically when comms come back after a startup race or restart.
+  useEffect(() => {
+    if (connected && (screens === null || listError !== null)) {
+      loadScreens()
+    }
+  }, [connected, screens, listError, loadScreens])
 
   // Shell-level /status poll: the header must distinguish running /
   // paused / fault / comms-lost on its own — the alarmbar is per-screen
@@ -116,8 +133,11 @@ export function HmiStandalone() {
         setFailedPolls(0)
       } catch {
         if (!cancelled && generation === liveFeedStore.getGeneration()) setFailedPolls((n) => n + 1)
+      } finally {
+        // Always reschedule even when generation changed mid-flight (e.g. SSE
+        // reconnected during a poll) so the /status heartbeat never dies.
+        if (!cancelled) timer = setTimeout(() => void tick(), 2000)
       }
-      if (!cancelled) timer = setTimeout(() => void tick(), 2000)
     }
     void tick()
     return () => {
@@ -285,6 +305,7 @@ export function HmiStandalone() {
         <div className="min-h-0 flex-1">
           <HmiHostProvider value={host}>
             <HmiCanvas
+              key={slug}
               path={slug}
               mode="operate"
               selected={null}

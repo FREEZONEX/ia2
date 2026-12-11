@@ -222,13 +222,24 @@ function describeLocation(loc: LdLocation | null | undefined): string {
 
 function safeParse(source: string): ParseResult<LdProgram> {
   try {
-    const program = parseProgram(source)
-    if (!program || typeof program !== "object") {
+    const obj = JSON.parse(source)
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
       return { kind: "error", message: "top-level value is not an object" }
     }
-    if (!Array.isArray(program.rungs)) {
+    if (!Array.isArray(obj.rungs)) {
       return { kind: "error", message: "missing `rungs` array" }
     }
+    if (!obj.rungs.every((r: unknown) => r && typeof r === "object" && !Array.isArray(r))) {
+      return { kind: "error", message: "invalid entry in `rungs` array" }
+    }
+    if (!Array.isArray(obj.variables)) obj.variables = []
+    if (!obj.variables.every((v: unknown) => v && typeof v === "object" && !Array.isArray(v))) {
+      return { kind: "error", message: "invalid entry in `variables` array" }
+    }
+    for (const r of obj.rungs) {
+      if (!Array.isArray(r.coils)) r.coils = []
+    }
+    const program = parseProgram(JSON.stringify(obj))
     return { kind: "ok", program }
   } catch (e) {
     return { kind: "error", message: String(e) }

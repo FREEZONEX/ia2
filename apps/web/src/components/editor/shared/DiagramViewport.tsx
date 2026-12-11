@@ -6,7 +6,7 @@
  * scale no CSS transform is applied, preserving exact 1:1 SVG/client pointer
  * coordinates for dragging and wiring.
  */
-import { useCallback, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { cn } from "@/lib/utils"
 
 const MIN_ZOOM = 0.35
@@ -42,12 +42,20 @@ export function DiagramViewport({
     setZoom(clampZoom(fit))
   }, [contentWidth, contentHeight])
 
-  const handleWheel = (e: React.WheelEvent) => {
-    if (!e.ctrlKey && !e.metaKey) return
-    e.preventDefault()
-    const delta = e.deltaY < 0 ? ZOOM_STEP : -ZOOM_STEP
-    setZoom((z) => clampZoom(z + delta))
-  }
+  // Attach a non-passive wheel listener so Ctrl/Cmd+wheel zoom actually blocks
+  // browser page zoom without triggering passive-event warnings.
+  useEffect(() => {
+    const el = scrollerRef.current
+    if (!el) return
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return
+      e.preventDefault()
+      const delta = e.deltaY < 0 ? ZOOM_STEP : -ZOOM_STEP
+      setZoom((z) => clampZoom(z + delta))
+    }
+    el.addEventListener("wheel", onWheel, { passive: false })
+    return () => el.removeEventListener("wheel", onWheel)
+  }, [])
 
   const isScaled = Math.abs(zoom - 1) > 0.001
 
@@ -97,7 +105,6 @@ export function DiagramViewport({
 
       <div
         ref={scrollerRef}
-        onWheel={handleWheel}
         className="ia2-diagram-grid flex-1 overflow-auto p-6"
       >
         {isScaled ? (

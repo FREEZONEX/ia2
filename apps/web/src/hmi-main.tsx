@@ -6,6 +6,7 @@ import { StrictMode } from "react"
 import { createRoot } from "react-dom/client"
 
 import { HmiStandalone } from "./components/hmi/HmiStandalone"
+import { ErrorBoundary } from "./components/ui/error-boundary"
 import "./lib/dark-mode" // applies the persisted theme class pre-paint
 import "./styles.css"
 
@@ -15,6 +16,8 @@ if (!container) {
 }
 createRoot(container).render(
   <StrictMode>
-    <HmiStandalone />
+    <ErrorBoundary label="Operator HMI" fullScreen>
+      <HmiStandalone />
+    </ErrorBoundary>
   </StrictMode>,
 )

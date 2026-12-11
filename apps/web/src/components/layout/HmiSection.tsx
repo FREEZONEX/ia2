@@ -20,7 +20,8 @@ import { useRuntime } from "@/state/runtime"
 import type { HmiListEntry } from "@/types/generated/HmiListEntry"
 
 export function HmiSection() {
-  const { view, currentHmi, selectHmi, projectEpoch } = useRuntime()
+  const { view, currentHmi, selectHmi, project, projectEpoch } = useRuntime()
+  const projectName = project?.name
   const [expanded, setOpen] = useState<boolean | null>(null)
   const [screens, setScreens] = useState<HmiListEntry[]>([])
   const [loading, setLoading] = useState(true)
@@ -30,7 +31,7 @@ export function HmiSection() {
   const open = expanded ?? (screens.length > 0 || !!error)
   const request = useRef(0)
   const deletePending = useRef(false)
-  const mutation = useHmiMutation()
+  const mutation = useHmiMutation(projectName)
 
   const refresh = useCallback(async () => {
     const id = ++request.current
@@ -49,11 +50,11 @@ export function HmiSection() {
   useEffect(() => {
     setScreens([])
     setDialogOpen(false)
-  }, [projectEpoch])
+  }, [projectEpoch, projectName])
   useEffect(() => {
     void refresh()
     return () => { request.current += 1 }
-  }, [projectEpoch, mutation, refresh])
+  }, [projectEpoch, projectName, mutation, refresh])
 
   const remove = async (path: string) => {
     if (deletePending.current || !confirm(`Delete screen "${path}"?`)) return

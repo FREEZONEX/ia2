@@ -60,6 +60,7 @@ type Listener = () => void
 class AgentActivityStore {
   private state: AgentActivityState = initialState
   private listeners = new Set<Listener>()
+  private overrideTimer: ReturnType<typeof setTimeout> | null = null
 
   getSnapshot = (): AgentActivityState => this.state
 
@@ -99,13 +100,39 @@ class AgentActivityStore {
     this.fire()
   }
 
-  /** User clicked "Take over" — hide the overlay for OVERRIDE_MS. */
+  /** Clear live activity when the server SSE connection drops so a stale
+   *  banner cannot remain stuck after a backend restart. */
+  clear(): void {
+    if (!this.state.active && !this.state.session && !this.state.command) return
+    if (this.overrideTimer !== null) {
+      clearTimeout(this.overrideTimer)
+      this.overrideTimer = null
+    }
+    this.state = {
+      ...this.state,
+      active: false,
+      command: null,
+      session: null,
+      sessionLabel: null,
+      overrideUntil: 0,
+    }
+    this.fire()
+  }
+
+  /** User clicked "Take over" — hide the overlay for OVERRIDE_MS and
+   *  schedule a repaint when the window expires even if no SSE arrives. */
   requestUserOverride(): void {
+    if (this.overrideTimer !== null) clearTimeout(this.overrideTimer)
     this.state = {
       ...this.state,
       overrideUntil: Date.now() + OVERRIDE_MS,
     }
     this.fire()
+    this.overrideTimer = setTimeout(() => {
+      this.overrideTimer = null
+      this.state = { ...this.state, overrideUntil: 0 }
+      this.fire()
+    }, OVERRIDE_MS + 50)
   }
 
   private appendRecent(command: string, ts: number): AgentActivityState["recent"] {

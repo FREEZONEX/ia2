@@ -12,11 +12,13 @@ import { cn } from "@/lib/utils"
 export function Field({
   label,
   hint,
+  title,
   className,
   children,
 }: {
   label: string
   hint?: string
+  title?: string
   className?: string
   children: React.ReactNode
 }) {
@@ -25,7 +27,7 @@ export function Field({
     ? children : null
   const id = child?.props.id ?? generated
   return (
-    <div className={cn("min-w-0 space-y-1.5", className)}>
+    <div className={cn("min-w-0 space-y-1.5", className)} title={title}>
       <Label id={`${id}-label`} htmlFor={id} className="text-sm font-medium text-foreground">
         {label}
       </Label>

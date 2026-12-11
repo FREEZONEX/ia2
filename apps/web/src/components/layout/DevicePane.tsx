@@ -28,7 +28,10 @@ export function DevicePane() {
 
   // Pre-fetch project variables in one HTTP call (excluding read-only library blocks).
   useEffect(() => {
-    if (!project) return
+    if (!project) {
+      setVarsByApp({})
+      return
+    }
     let cancelled = false
     fetchProjectVariables(project.name)
       .then((res) => {
@@ -71,24 +74,28 @@ export function DevicePane() {
     <main className="ia2-pane">
       {currentDevice.protocol === "modbus" ? (
         <ModbusDeviceEditor
+          key={currentDevice.name}
           device={currentDevice}
           onSave={saveDevice}
           link={linkProps}
         />
       ) : currentDevice.protocol === "opcua" ? (
         <OpcuaDeviceEditor
+          key={currentDevice.name}
           device={currentDevice}
           onSave={saveDevice}
           link={linkProps}
         />
       ) : currentDevice.protocol === "canopen" ? (
         <CanopenDeviceEditor
+          key={currentDevice.name}
           device={currentDevice}
           onSave={saveDevice}
           link={linkProps}
         />
       ) : (
         <EthercatDeviceEditor
+          key={currentDevice.name}
           device={currentDevice}
           onSave={saveDevice}
           link={linkProps}

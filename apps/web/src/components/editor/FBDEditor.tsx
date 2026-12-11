@@ -56,7 +56,7 @@ export function FBDEditor({
    *  from double-counting the on-disk copy. */
   path?: string
 }) {
-  const { parsed, diagnostics, online, commit } =
+  const { parsed, diagnostics, online, commit, externalRevision } =
     useProgramEditor<FbdProgram>({
       value,
       onChange,
@@ -95,12 +95,13 @@ export function FBDEditor({
   // ---- Wire-drag (port-to-port) state ----
   const [wireDrag, setWireDrag] = useState<WireDrag | null>(null)
 
-  // Reset selection if the source changed externally.
+  // Reset selection only when the source changed externally (revert, POU switch,
+  // disk reload) — never drop selection on our own block drags or edits.
   useEffect(() => {
     setSelectedBlockId(null)
     setSelectedWire(null)
     setWireDrag(null)
-  }, [value])
+  }, [externalRevision])
 
   // Every hook runs before the parse-error return below.
   const layout = useMemo(
@@ -300,18 +301,23 @@ function describeLocation(
 function safeParse(source: string): ParseResult<FbdProgram> {
   try {
     const obj = JSON.parse(source)
-    if (!obj || typeof obj !== "object" || !Array.isArray(obj.blocks)) {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj) || !Array.isArray(obj.blocks)) {
       return { kind: "error", message: "missing `blocks` array" }
     }
+    if (!obj.blocks.every((b: unknown) => b && typeof b === "object" && !Array.isArray(b))) {
+      return { kind: "error", message: "invalid entry in `blocks` array" }
+    }
     if (!Array.isArray(obj.outputs)) obj.outputs = []
-    if (Array.isArray(obj.blocks)) {
-      for (const b of obj.blocks) {
-        if (b && typeof b === "object" && !Array.isArray(b.inputs)) {
-          b.inputs = []
-        }
-      }
+    if (!obj.outputs.every((o: unknown) => o && typeof o === "object" && !Array.isArray(o))) {
+      return { kind: "error", message: "invalid entry in `outputs` array" }
+    }
+    for (const b of obj.blocks) {
+      if (!Array.isArray(b.inputs)) b.inputs = []
     }
     if (!Array.isArray(obj.variables)) obj.variables = []
+    if (!obj.variables.every((v: unknown) => v && typeof v === "object" && !Array.isArray(v))) {
+      return { kind: "error", message: "invalid entry in `variables` array" }
+    }
     return { kind: "ok", program: parseProgram(JSON.stringify(obj)) }
   } catch (e) {
     return { kind: "error", message: String(e) }

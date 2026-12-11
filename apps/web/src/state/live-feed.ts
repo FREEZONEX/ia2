@@ -176,6 +176,11 @@ class LiveFeedStore {
   }
 
   setSnapshot(snap: VarSnapshot | null): void {
+    // Reject malformed payloads (e.g. truncated SSE frames) rather than letting
+    // downstream `.vars` iterations throw during render.
+    if (snap !== null && (typeof snap !== "object" || !Array.isArray(snap.vars))) {
+      return
+    }
     const previous = this.snapshot
     if (!snap) {
       this.resetCadence()

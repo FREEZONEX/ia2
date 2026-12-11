@@ -349,6 +349,13 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const externalChangeRef = useRef<Pou | null>(null)
   externalChangeRef.current = externalChange
   const pouSelectionRef = useRef(0)
+  // Unified navigation token across POU / Device / Edge / HMI / IO Map / Tasks
+  // so an earlier slow fetch can never jump the center pane over a newer click.
+  const navSeqRef = useRef(0)
+  // Serializes overlapping saveCurrentBuffer calls (e.g. rapid Cmd+S or Save+Run).
+  const saveInFlightRef = useRef<Promise<"saved" | "cancelled" | "conflict"> | null>(null)
+  const iomapRevisionRef = useRef(0)
+  const tasksRevisionRef = useRef(0)
   // Keep the read covered from the initial GET (or create) through the
   // commit that installs the editor's live subscription. Coalesce any
   // intervening mutations of this particular file into one catch-up read.
@@ -402,6 +409,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
 
   const clearEditorState = useCallback(() => {
     ++pouSelectionRef.current
+    ++navSeqRef.current
     finishOpeningPou()
     setCurrentPou(null)
     setCurrentDevice(null)
@@ -491,32 +499,42 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       cancelled = true
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [fbSignature])
+  }, [fbSignature, project?.name])
 
   // ---------------- Bootstrap ----------------
 
-  const refreshProjectInFlight = useRef<Promise<void> | null>(null)
+  const refreshProjectInFlight = useRef<{ project: string | null; promise: Promise<void> } | null>(null)
   const refreshProject = useCallback(async () => {
-    if (refreshProjectInFlight.current) {
-      return refreshProjectInFlight.current
+    const targetProject = currentProject() ?? displayedProjectRef.current
+    if (
+      refreshProjectInFlight.current &&
+      refreshProjectInFlight.current.project === targetProject
+    ) {
+      return refreshProjectInFlight.current.promise
     }
-    const p = (async () => {
+    let p: Promise<void> | undefined
+    p = (async () => {
       try {
         const tree = await fetchProject()
+        // Ignore stale refresh if the window switched to another project while in flight.
+        const nowProject = currentProject() ?? displayedProjectRef.current
+        if (targetProject && nowProject && targetProject !== nowProject) return
         setProject(tree)
         setProjectEpoch((e) => e + 1)
         const cur = currentPouRef.current
-        if (tree && cur && !tree.pous.some((p) => p.path === cur.path)) {
+        if (tree && cur && !tree.pous.some((pou) => pou.path === cur.path)) {
           setCurrentPou(null)
           setSource("")
         }
       } catch (e) {
         setError(String(e))
       } finally {
-        refreshProjectInFlight.current = null
+        if (refreshProjectInFlight.current?.promise === p) {
+          refreshProjectInFlight.current = null
+        }
       }
     })()
-    refreshProjectInFlight.current = p
+    refreshProjectInFlight.current = { project: targetProject, promise: p }
     return p
   }, [])
 
@@ -605,6 +623,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     // A stream can outlive several runs. Its identity alone cannot reject
     // a status response sampled before a stop or a newer started event.
     let runGeneration = 0
+    let openedOnce = false
     es.onopen = () => {
       liveFeedStore.setConnected(true)
       if (attached) {
@@ -614,9 +633,34 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         setIsRunning(true)
         setRunning({ kind: "remote", edge: attached.name })
         setError(null)
+      } else if (openedOnce) {
+        // Reconnected after a drop or backend restart — reconcile running
+        // status, project tree, iomap, and tasks so missed SSE events never
+        // leave the UI out of sync.
+        const generation = ++runGeneration
+        void fetchRuntimeStatus()
+          .then((status) => {
+            if (esRef.current !== es || generation !== runGeneration) return
+            setIsRunning(!!status.running)
+            setRunning(status.running && status.running_info ? runningFromWire(status.running_info) : null)
+          })
+          .catch(() => {})
+        void refreshProjectRef.current()
+        const ioRev = ++iomapRevisionRef.current
+        void fetchIomap()
+          .then((m) => { if (ioRev === iomapRevisionRef.current) setIomap(m) })
+          .catch(() => {})
+        const taskRev = ++tasksRevisionRef.current
+        void fetchTasks()
+          .then((t) => { if (taskRev === tasksRevisionRef.current) setTasks(t) })
+          .catch(() => {})
       }
+      openedOnce = true
     }
-    es.onerror = () => liveFeedStore.setConnected(false)
+    es.onerror = () => {
+      liveFeedStore.setConnected(false)
+      if (!attached) agentActivityStore.clear()
+    }
     es.onmessage = (msg) => {
       try {
         if (attached) {
@@ -811,10 +855,16 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         void refreshProjects()
       }),
       invalidationBus.subscribe(Topic.IOMAP, () => {
-        void fetchIomap().then(setIomap).catch(() => {})
+        const rev = ++iomapRevisionRef.current
+        void fetchIomap()
+          .then((m) => { if (rev === iomapRevisionRef.current) setIomap(m) })
+          .catch(() => {})
       }),
       invalidationBus.subscribe(Topic.TASKS, () => {
-        void fetchTasks().then(setTasks).catch(() => {})
+        const rev = ++tasksRevisionRef.current
+        void fetchTasks()
+          .then((t) => { if (rev === tasksRevisionRef.current) setTasks(t) })
+          .catch(() => {})
       }),
       invalidationBus.subscribe(Topic.DEVICES, () => {
         // Devices show up in the project tree; refresh that. Per-
@@ -917,22 +967,38 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const name = currentDevice?.name
     if (!name) return
-    return invalidationBus.subscribe(Topic.device(name), () => {
+    let rev = 0
+    const unsub = invalidationBus.subscribe(Topic.device(name), () => {
+      const req = ++rev
       void fetchDevice(name)
-        .then((fresh) => setCurrentDevice((cur) => (cur?.name === name ? fresh : cur)))
+        .then((fresh) => {
+          if (req === rev) setCurrentDevice((cur) => (cur?.name === name ? fresh : cur))
+        })
         .catch(() => {})
     })
-  }, [currentDevice?.name])
+    return () => {
+      ++rev
+      unsub()
+    }
+  }, [currentDevice?.name, project?.name])
 
   useEffect(() => {
     const name = currentEdge?.name
     if (!name) return
-    return invalidationBus.subscribe(Topic.edge(name), () => {
+    let rev = 0
+    const unsub = invalidationBus.subscribe(Topic.edge(name), () => {
+      const req = ++rev
       void fetchEdge(name)
-        .then((fresh) => setCurrentEdge((cur) => (cur?.name === name ? fresh : cur)))
+        .then((fresh) => {
+          if (req === rev) setCurrentEdge((cur) => (cur?.name === name ? fresh : cur))
+        })
         .catch(() => {})
     })
-  }, [currentEdge?.name])
+    return () => {
+      ++rev
+      unsub()
+    }
+  }, [currentEdge?.name, project?.name])
 
   // ---------------- Project actions ----------------
 
@@ -986,6 +1052,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
 
   const selectPou = useCallback(async (path: string) => {
     if (currentPouRef.current?.path === path) {
+      ++navSeqRef.current
       if (openingPou.current && openingPou.current.path !== path) {
         ++pouSelectionRef.current
         finishOpeningPou()
@@ -994,18 +1061,19 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       return
     }
     if (!await confirmDiscard()) return
+    const navSeq = ++navSeqRef.current
     const selection = beginOpeningPou(path)
     setError(null)
     try {
       const pou = await fetchPou(path)
-      if (selection !== pouSelectionRef.current) return
+      if (selection !== pouSelectionRef.current || navSeq !== navSeqRef.current) return
       setCurrentPou(pou)
       setSource(pou.source)
       setView("app")
     } catch (e) {
       if (selection === pouSelectionRef.current) {
         finishOpeningPou()
-        setError(String(e))
+        if (navSeq === navSeqRef.current) setError(String(e))
       }
     }
   }, [confirmDiscard, beginOpeningPou, finishOpeningPou])
@@ -1017,45 +1085,54 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   }, [selectPou])
 
   const selectDevice = useCallback(async (name: string) => {
+    const navSeq = ++navSeqRef.current
     setError(null)
     try {
       const device = await fetchDevice(name)
+      if (navSeq !== navSeqRef.current) return
       setCurrentDevice(device)
       setView("device")
     } catch (e) {
-      setError(String(e))
+      if (navSeq === navSeqRef.current) setError(String(e))
     }
   }, [])
 
   const selectHmi = useCallback(async (path: string) => {
+    ++navSeqRef.current
     setError(null)
     setCurrentHmi(path)
     setView("hmi")
   }, [])
 
   const selectEdge = useCallback(async (name: string) => {
+    const navSeq = ++navSeqRef.current
     setError(null)
     try {
       const edge = await fetchEdge(name)
+      if (navSeq !== navSeqRef.current) return
       setCurrentEdge(edge)
       setView("edge")
     } catch (e) {
-      setError(String(e))
+      if (navSeq === navSeqRef.current) setError(String(e))
     }
   }, [])
 
   const openIoMap = useCallback(async () => {
+    const navSeq = ++navSeqRef.current
     setError(null)
     try {
+      const rev = ++iomapRevisionRef.current
       const m = await fetchIomap()
-      setIomap(m)
+      if (rev === iomapRevisionRef.current) setIomap(m)
+      if (navSeq !== navSeqRef.current) return
       setView("iomap")
     } catch (e) {
-      setError(String(e))
+      if (navSeq === navSeqRef.current) setError(String(e))
     }
   }, [])
 
   const openTasks = useCallback(async () => {
+    ++navSeqRef.current
     setError(null)
     setView("tasks")
   }, [])
@@ -1127,28 +1204,41 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   // survive this response. Only clear the version approved before saving,
   // or an echo whose contents are exactly what this request wrote.
   const saveCurrentBuffer = useCallback(async (): Promise<"saved" | "cancelled" | "conflict"> => {
-    if (!currentPou) return "cancelled"
-    const approvedExternal = await settleExternalChange()
-    if (approvedExternal === false) return "cancelled"
-    let saved
-    try {
-      saved = await savePou(currentPou.path, source, approvedExternal ?? currentPou)
-    } catch (error) {
-      if (error instanceof DocumentConflictError) {
-        // Catch changes whose SSE event was delayed or lost, without replacing
-        // the user's buffer or retrying the write against a newer version.
-        const fresh = await fetchPou(currentPou.path).catch(() => null)
-        if (fresh && currentPouRef.current?.path === currentPou.path) setExternalDisk(fresh)
+    if (saveInFlightRef.current) return saveInFlightRef.current
+    const job = (async (): Promise<"saved" | "cancelled" | "conflict"> => {
+      const pou = currentPouRef.current
+      if (!pou) return "cancelled"
+      const approvedExternal = await settleExternalChange()
+      if (approvedExternal === false) return "cancelled"
+      const textToSave = sourceRef.current
+      let saved
+      try {
+        saved = await savePou(pou.path, textToSave, approvedExternal ?? pou)
+      } catch (error) {
+        if (error instanceof DocumentConflictError) {
+          // Catch changes whose SSE event was delayed or lost, without replacing
+          // the user's buffer or retrying the write against a newer version.
+          const fresh = await fetchPou(pou.path).catch(() => null)
+          if (fresh && currentPouRef.current?.path === pou.path) setExternalDisk(fresh)
+        }
+        throw error
       }
-      throw error
+      const latestExternal = externalChangeRef.current
+      if (currentPouRef.current?.path === pou.path) {
+        setCurrentPou(withDocumentVersion({ ...pou, source: textToSave }, saved))
+      }
+      setExternalDisk((disk) => disk === approvedExternal || disk?.source === textToSave ? null : disk)
+      return latestExternal && latestExternal !== approvedExternal && latestExternal.source !== textToSave
+        ? "conflict"
+        : "saved"
+    })()
+    saveInFlightRef.current = job
+    try {
+      return await job
+    } finally {
+      if (saveInFlightRef.current === job) saveInFlightRef.current = null
     }
-    const latestExternal = externalChangeRef.current
-    setCurrentPou(withDocumentVersion({ ...currentPou, source }, saved))
-    setExternalDisk((disk) => disk === approvedExternal || disk?.source === source ? null : disk)
-    return latestExternal && latestExternal !== approvedExternal && latestExternal.source !== source
-      ? "conflict"
-      : "saved"
-  }, [currentPou, source, settleExternalChange])
+  }, [settleExternalChange])
 
   const saveCurrentPou = useCallback(async () => {
     try {
@@ -1191,7 +1281,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       setError(null)
       try {
         await apiDeletePou(path)
-        if (currentPou?.path === path) {
+        if (currentPouRef.current?.path === path) {
           setCurrentPou(null)
           setSource("")
         }
@@ -1200,7 +1290,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         setError(String(e))
       }
     },
-    [currentPou, refreshProject],
+    [refreshProject],
   )
 
   const createDevice = useCallback(
@@ -1352,10 +1442,18 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       setError(String(e))
     }
     setAttached(null)
-    // Detaching means we're back on the local bridge, which may or may
-    // not be running. Until a "started" comes through, no running info.
+    // Detaching returns us to the local bridge — reconcile whether a local
+    // program is already running instead of leaving the Monitor blank.
     setRunning(null)
     setIsRunning(false)
+    void fetchRuntimeStatus()
+      .then((status) => {
+        if (status.running) {
+          setIsRunning(true)
+          if (status.running_info) setRunning(runningFromWire(status.running_info))
+        }
+      })
+      .catch(() => {})
   }, [attached])
 
   // ---------------- Run / Stop ----------------

@@ -71,29 +71,57 @@ export class LspClient {
   private opts: LspClientOptions
   private initialized = false
   private opened = false
+  private disposed = false
+  private reconnectAttempts = 0
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private version = 0
   private currentSource: string | null = null
   private nextId = 1
 
   constructor(opts: LspClientOptions) {
     this.opts = opts
+    this.connect()
+  }
+
+  private connect() {
+    if (this.disposed) return
     const proto = window.location.protocol === "https:" ? "wss" : "ws"
     const url = `${proto}://${window.location.host}/api/lsp`
     const ws = new WebSocket(url)
     this.ws = ws
-    ws.onopen = () => this.initialize()
-    ws.onmessage = (ev) => this.onMessage(ev.data)
+    ws.onopen = () => {
+      if (this.disposed || this.ws !== ws) return
+      this.reconnectAttempts = 0
+      this.initialize()
+    }
+    ws.onmessage = (ev) => {
+      if (this.disposed || this.ws !== ws) return
+      this.onMessage(ev.data)
+    }
     ws.onclose = (ev) => {
+      if (this.ws !== ws) return
       this.initialized = false
       this.opened = false
+      this.ws = null
       // An abnormal close with a server-supplied reason means the LSP
       // sidecar couldn't start (incomplete install). Surface it once —
       // the editor itself keeps working; squiggles come from /api/check.
       if (ev.code !== 1000 && ev.reason) {
         console.warn(`LSP unavailable (editor still works): ${ev.reason}`)
       }
+      // Reconnect with bounded exponential backoff after transient disconnects
+      // (e.g. server restart), unless disposed, cleanly closed, or missing sidecar (1011).
+      if (!this.disposed && ev.code !== 1000 && ev.code !== 1011 && this.reconnectAttempts < 5) {
+        const delayMs = Math.min(15_000, 1000 * 2 ** this.reconnectAttempts)
+        this.reconnectAttempts += 1
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null
+          this.connect()
+        }, delayMs)
+      }
     }
     ws.onerror = () => {
+      if (this.ws !== ws) return
       this.initialized = false
       this.opened = false
     }
@@ -107,15 +135,29 @@ export class LspClient {
   }
 
   dispose() {
-    if (this.ws && this.ws.readyState <= WebSocket.OPEN) {
-      // Polite shutdown — server already kills the child on WS close.
-      try {
-        this.ws.close(1000, "client disposed")
-      } catch {
-        /* ignore */
+    this.disposed = true
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
+    const ws = this.ws
+    this.ws = null
+    this.initialized = false
+    this.opened = false
+    if (ws) {
+      ws.onopen = null
+      ws.onmessage = null
+      ws.onclose = null
+      ws.onerror = null
+      if (ws.readyState <= WebSocket.OPEN) {
+        // Polite shutdown — server already kills the child on WS close.
+        try {
+          ws.close(1000, "client disposed")
+        } catch {
+          /* ignore */
+        }
       }
     }
-    this.ws = null
   }
 
   private initialize() {

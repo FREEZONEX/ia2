@@ -16,8 +16,18 @@ export function AgentStatusBar() {
     setPending(true)
     setError(null)
     try {
-      if (inSession) await apiFetch("/api/agent/session/end", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })
-      else agentActivityStore.requestUserOverride()
+      if (inSession) {
+        const res = await apiFetch("/api/agent/session/end", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        })
+        if (!res.ok) {
+          throw new Error(`${res.status}: ${(await res.text()) || "could not end agent session"}`)
+        }
+      } else {
+        agentActivityStore.requestUserOverride()
+      }
     } catch (e) { setError(String(e)) } finally { setPending(false) }
   }
   useEffect(() => {

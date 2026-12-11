@@ -1,5 +1,5 @@
 import { Table } from "@/components/ui/table"
-import { Plus, Save, Settings, Trash2 } from "@/components/ui/icons"
+import { Cable, Plus, Save, Settings, Table2, Trash2 } from "@/components/ui/icons"
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react"
 
 import { Button } from "@/components/ui/button"
@@ -24,14 +24,16 @@ import type { Direction } from "@/types/generated/Direction"
 import type { Mapping } from "@/types/generated/Mapping"
 import type { VarSnapshot } from "@/types/generated/VarSnapshot"
 import type { VariableInfo } from "@/types/generated/VariableInfo"
+import { IoPatchbay } from "./IoPatchbay"
 
 export function IoMapPane() {
-  const { project, iomap, isRunning, saveIomap } = useRuntime()
+  const { project, iomap, isRunning, saveIomap, selectDevice } = useRuntime()
   const lastSnapshot = useLastSnapshot()
   const { draft, setDraft, dirty, conflict, reload } = useDocumentDraft(iomap, project?.name ?? "")
   const [saving, setSaving] = useState(false)
   const [vars, setVars] = useState<Record<string, VariableInfo[]>>({})
   const [expandedRow, setExpandedRow] = useState<number | null>(null)
+  const [mode, setMode] = useState<"wire" | "table">("wire")
 
   // Single HTTP call fetches every variable across the project's own POUs.
   useEffect(() => {
@@ -90,7 +92,15 @@ export function IoMapPane() {
     setDraft({ ...draft, mappings: next })
   }
 
+  const addMapping = useCallback(
+    (mapping: Mapping) => {
+      setDraft((prev) => ({ ...prev, mappings: [...prev.mappings, mapping] }))
+    },
+    [setDraft],
+  )
+
   const add = () => {
+    setMode("table")
     setDraft({
       ...draft,
       mappings: [
@@ -116,10 +126,43 @@ export function IoMapPane() {
     <main className="ia2-pane">
       <PaneHeader
         title="IO Mapping"
-        description="Bind program variables to device channels"
-        meta={dirty ? <span className="text-warn">Unsaved changes</span> : `${draft.mappings.length} mappings`}
+        meta={dirty ? <span className="text-warn">Unsaved changes</span> : `${draft.mappings.length} bindings`}
         actions={
           <>
+            <div
+              className="inline-flex items-center rounded border border-border bg-secondary/40 p-0.5 text-xs"
+              role="group"
+              aria-label="IO Mapping view"
+            >
+              <button
+                type="button"
+                aria-pressed={mode === "wire"}
+                onClick={() => setMode("wire")}
+                className={cn(
+                  "inline-flex h-7 items-center gap-1.5 rounded px-2.5 transition-colors",
+                  mode === "wire"
+                    ? "bg-background font-medium text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <Cable className="size-3.5" />
+                Wire
+              </button>
+              <button
+                type="button"
+                aria-pressed={mode === "table"}
+                onClick={() => setMode("table")}
+                className={cn(
+                  "inline-flex h-7 items-center gap-1.5 rounded px-2.5 transition-colors",
+                  mode === "table"
+                    ? "bg-background font-medium text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <Table2 className="size-3.5" />
+                Table
+              </button>
+            </div>
             <DocumentReloadButton reload={() => reload(fetchIomap)} conflict={conflict} />
             <Button size="sm" variant="outline" onClick={add}>
               <Plus className="size-4" /> Add mapping
@@ -130,57 +173,71 @@ export function IoMapPane() {
           </>
         }
       />
-      <div className="min-h-0 flex-1 overflow-auto px-4 pb-6 md:px-6">
-        {draft.mappings.length === 0 ? (
-          <EmptyState
-            title="No variable bindings"
-            description="Add a mapping, then choose a program variable and the device channel it reads or writes."
-            actions={
-              <Button size="sm" onClick={add}>
-                <Plus className="size-4" /> Add mapping
-              </Button>
-            }
-          />
-        ) : (
-          <div className="min-w-0 overflow-x-auto">
-            <Table className="ia2-table w-full min-w-[740px]">
-              <thead className="text-xs text-muted-foreground">
-                <tr className="border-b border-border">
-                  <th className="px-2 py-1.5 text-left">Application</th>
-                  <th className="px-2 py-1.5 text-left">Variable</th>
-                  <th className="px-2 py-1.5 text-left">Direction</th>
-                  <th className="px-2 py-1.5 text-left">Device</th>
-                  <th className="px-2 py-1.5 text-left">Channel</th>
-                  <th className="px-2 py-1.5 text-left">Current</th>
-                  <th className="px-2 py-1.5 text-left">Meta</th>
-                  <th className="px-2 py-1.5"></th>
-                </tr>
-              </thead>
-              <tbody>
-                {draft.mappings.map((m, i) => {
-                  const expanded = expandedRow === i
-                  return (
-                    <MappingRow
-                      key={i}
-                      mapping={m}
-                      appVars={vars[m.application] ?? []}
-                      channelNames={channelsOf(project, m.device)}
-                      live={liveMappingValue(m, lastSnapshot)}
-                      applications={applications}
-                      devices={project?.devices.map((d) => d.name) ?? []}
-                      isRunning={isRunning}
-                      expanded={expanded}
-                      onToggleExpand={() => setExpandedRow(expanded ? null : i)}
-                      onChange={(patch) => set(i, patch)}
-                      onRemove={() => remove(i)}
-                    />
-                  )
-                })}
-              </tbody>
-            </Table>
-          </div>
-        )}
-      </div>
+      {mode === "wire" ? (
+        <IoPatchbay
+          applications={applications}
+          varsByApp={vars}
+          devices={project?.devices ?? []}
+          mappings={draft.mappings}
+          lastSnapshot={lastSnapshot}
+          isRunning={isRunning}
+          onAddMapping={addMapping}
+          onUpdateMapping={set}
+          onRemoveMapping={remove}
+          onSelectDevice={(name) => void selectDevice(name)}
+        />
+      ) : (
+        <div className="min-h-0 flex-1 overflow-auto px-4 pb-6 md:px-6">
+          {draft.mappings.length === 0 ? (
+            <EmptyState
+              title="No variable bindings"
+              actions={
+                <Button size="sm" onClick={add}>
+                  <Plus className="size-4" /> Add mapping
+                </Button>
+              }
+            />
+          ) : (
+            <div className="min-w-0 overflow-x-auto">
+              <Table className="ia2-table w-full min-w-[740px]">
+                <thead className="text-xs text-muted-foreground">
+                  <tr className="border-b border-border">
+                    <th className="px-2 py-1.5 text-left">Application</th>
+                    <th className="px-2 py-1.5 text-left">Variable</th>
+                    <th className="px-2 py-1.5 text-left">Direction</th>
+                    <th className="px-2 py-1.5 text-left">Device</th>
+                    <th className="px-2 py-1.5 text-left">Channel</th>
+                    <th className="px-2 py-1.5 text-left">Current</th>
+                    <th className="px-2 py-1.5 text-left">Meta</th>
+                    <th className="px-2 py-1.5"></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {draft.mappings.map((m, i) => {
+                    const expanded = expandedRow === i
+                    return (
+                      <MappingRow
+                        key={i}
+                        mapping={m}
+                        appVars={vars[m.application] ?? []}
+                        channelNames={channelsOf(project, m.device)}
+                        live={liveMappingValue(m, lastSnapshot)}
+                        applications={applications}
+                        devices={project?.devices.map((d) => d.name) ?? []}
+                        isRunning={isRunning}
+                        expanded={expanded}
+                        onToggleExpand={() => setExpandedRow(expanded ? null : i)}
+                        onChange={(patch) => set(i, patch)}
+                        onRemove={() => remove(i)}
+                      />
+                    )
+                  })}
+                </tbody>
+              </Table>
+            </div>
+          )}
+        </div>
+      )}
     </main>
   )
 }
@@ -268,12 +325,12 @@ function MappingRow({
             value={mapping.direction}
             onValueChange={(v) => onChange({ direction: v as Direction })}
           >
-            <SelectTrigger className="h-8 w-36">
+            <SelectTrigger className="h-8 w-28">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="input">input (bus → var)</SelectItem>
-              <SelectItem value="output">output (var → bus)</SelectItem>
+              <SelectItem value="input">← input</SelectItem>
+              <SelectItem value="output">→ output</SelectItem>
             </SelectContent>
           </Select>
         </td>

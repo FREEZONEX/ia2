@@ -65,9 +65,6 @@ export function Toolbar({
         <RotateCw className="size-3" />
         Auto-layout
       </Button>
-      <span className="text-xs text-muted-foreground">
-        drag block to move (Shift to snap) · drag output dot to wire · click wire to disconnect
-      </span>
     </div>
   )
 }

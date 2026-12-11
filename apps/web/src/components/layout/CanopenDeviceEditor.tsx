@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react"
 import { Plus, Trash2 } from "@/components/ui/icons"
 
 import { Button } from "@/components/ui/button"
@@ -124,12 +125,9 @@ export function CanopenDeviceEditor({ device, onSave, link }: DeviceEditorProps)
               />
             </Field>
             <Field label="Bitrate (informational)">
-              <Input
-                value={draft.bitrate ?? ""}
-                onChange={(e) => {
-                  const t = e.target.value.trim()
-                  update({ bitrate: t === "" ? null : Number(t) })
-                }}
+              <OptionalNumberCell
+                value={draft.bitrate ?? null}
+                onChange={(n) => update({ bitrate: n == null ? null : Math.max(0, Math.round(n)) })}
                 placeholder="500000"
                 className="font-mono"
               />
@@ -284,14 +282,9 @@ export function CanopenDeviceEditor({ device, onSave, link }: DeviceEditorProps)
                         </div>
                       </td>
                       <td className="px-2 py-1.5">
-                        <Input
-                          value={ch.failsafe ?? ""}
-                          onChange={(e) => {
-                            const t = e.target.value.trim()
-                            setChannel(i, {
-                              failsafe: t === "" ? null : Number(t),
-                            })
-                          }}
+                        <OptionalNumberCell
+                          value={ch.failsafe ?? null}
+                          onChange={(n) => setChannel(i, { failsafe: n })}
                           className="h-8 w-20"
                           placeholder="—"
                         />
@@ -325,15 +318,74 @@ export function CanopenDeviceEditor({ device, onSave, link }: DeviceEditorProps)
 /** Hex-rendered u16 field (object indexes read as hex everywhere in
  *  CANopen literature; storing decimal but showing 0x keeps both). */
 function HexCell({ value, onChange }: { value: number; onChange: (n: number) => void }) {
+  const format = (v: number) => `0x${v.toString(16).toUpperCase().padStart(4, "0")}`
+  const [raw, setRaw] = useState(() => format(value))
+  const focusedRef = useRef(false)
+  useEffect(() => {
+    if (!focusedRef.current) setRaw(format(value))
+  }, [value])
   return (
     <Input
-      value={`0x${value.toString(16).toUpperCase().padStart(4, "0")}`}
+      value={raw}
+      onFocus={() => {
+        focusedRef.current = true
+      }}
       onChange={(e) => {
-        const t = e.target.value.trim().replace(/^0x/i, "")
+        const next = e.target.value
+        setRaw(next)
+        const t = next.trim().replace(/^0x/i, "")
+        if (!/^[0-9a-fA-F]{1,4}$/.test(t)) return
         const n = parseInt(t, 16)
         if (!Number.isNaN(n) && n >= 0 && n <= 0xffff) onChange(n)
       }}
+      onBlur={() => {
+        focusedRef.current = false
+        setRaw(format(value))
+      }}
       className="h-8 w-24 font-mono"
+    />
+  )
+}
+
+function OptionalNumberCell({
+  value,
+  onChange,
+  className,
+  placeholder,
+}: {
+  value: number | null
+  onChange: (n: number | null) => void
+  className?: string
+  placeholder?: string
+}) {
+  const [raw, setRaw] = useState(() => (value == null ? "" : String(value)))
+  const focusedRef = useRef(false)
+  useEffect(() => {
+    if (!focusedRef.current) setRaw(value == null ? "" : String(value))
+  }, [value])
+  return (
+    <Input
+      value={raw}
+      onFocus={() => {
+        focusedRef.current = true
+      }}
+      onChange={(e) => {
+        const next = e.target.value
+        setRaw(next)
+        const t = next.trim()
+        if (t === "") {
+          onChange(null)
+        } else {
+          const parsed = Number(t)
+          if (Number.isFinite(parsed)) onChange(parsed)
+        }
+      }}
+      onBlur={() => {
+        focusedRef.current = false
+        setRaw(value == null ? "" : String(value))
+      }}
+      className={className}
+      placeholder={placeholder}
     />
   )
 }

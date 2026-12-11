@@ -276,17 +276,17 @@ export function MonitorPane({
     [refreshStatus],
   )
 
-  // History buffers ingested synchronously per unique VarSnapshot reference —
-  // eliminates the previous 20 Hz double-render (`useEffect -> setTick`).
+  // History buffers ingested in an effect (StrictMode & concurrent-render safe).
   const historyRef = useRef<Map<string, (number | null)[]>>(new Map())
   const timedRef = useRef<Map<string, TimedSample[]>>(new Map())
   const typeRef = useRef<Map<string, string>>(new Map())
   const lastIngestedRef = useRef<VarSnapshot | null>(null)
-  const historyVersionRef = useRef(0)
-  const [, bumpSeed] = useState(0)
+  const [historyVersion, setHistoryVersion] = useState(0)
+  const [scopeEpoch, setScopeEpoch] = useState(0)
   const [pinned, setPinned] = useState<Set<string>>(new Set())
   const pinnedRef = useRef(pinned)
   pinnedRef.current = pinned
+  const seedEpochRef = useRef(0)
 
   // Preserve pinned trends across POU tab switches! Reset history/pins only
   // when switching projects or starting a different running target.
@@ -299,23 +299,26 @@ export function MonitorPane({
     const [prevProj] = prevScopeRef.current.split("::")
     const [curProj, curRun] = scopeKey.split("::")
     prevScopeRef.current = scopeKey
+    seedEpochRef.current++
     if (prevProj !== curProj) {
       historyRef.current.clear()
       timedRef.current.clear()
       typeRef.current.clear()
       lastIngestedRef.current = null
       setPinned(new Set())
+      setScopeEpoch((n) => n + 1)
     } else if (curRun !== "stopped") {
       historyRef.current.clear()
       timedRef.current.clear()
       lastIngestedRef.current = null
+      setScopeEpoch((n) => n + 1)
     }
-    historyVersionRef.current++
-    bumpSeed((n) => n + 1)
+    setHistoryVersion((n) => n + 1)
   }, [scopeKey])
 
-  // Synchronously ingest each new snapshot once during render (zero extra render cycle).
-  if (lastSnapshot && lastSnapshot !== lastIngestedRef.current) {
+  // Ingest each unique snapshot reference once inside an effect (never mutating refs during render).
+  useEffect(() => {
+    if (!lastSnapshot || lastSnapshot === lastIngestedRef.current) return
     lastIngestedRef.current = lastSnapshot
     const tsec = Number(lastSnapshot.timestamp_us) / 1e6
     const timeOk = lastSnapshot.timestamp_us > 0n
@@ -333,10 +336,9 @@ export function MonitorPane({
         if (tbuf) pushTimedHistory(tbuf, tsec, n, MONITOR_MAX_TREND_WINDOW_S)
       }
     }
-    historyVersionRef.current++
-  }
+    setHistoryVersion((v) => v + 1)
+  }, [lastSnapshot])
 
-  const seedEpochRef = useRef(0)
   const seedTrend = useCallback(async (name: string) => {
     const epoch = seedEpochRef.current
     try {
@@ -349,8 +351,7 @@ export function MonitorPane({
         name,
         seedTimedBuffer(existing, historyToSamples(s.points), MONITOR_MAX_TREND_WINDOW_S),
       )
-      historyVersionRef.current++
-      bumpSeed((t) => t + 1)
+      setHistoryVersion((t) => t + 1)
     } catch {
       /* history is best-effort; live feed fills forward */
     }
@@ -366,7 +367,7 @@ export function MonitorPane({
     for (const name of [...timedRef.current.keys()]) {
       if (!pinned.has(name)) timedRef.current.delete(name)
     }
-  }, [pinned, seedTrend])
+  }, [pinned, seedTrend, scopeEpoch])
 
   useEffect(
     () => () => {
@@ -389,7 +390,6 @@ export function MonitorPane({
     () => Object.fromEntries(pinnedList.map((name, idx) => [name, colorFor(idx)])),
     [pinnedList],
   )
-  const historyVersion = historyVersionRef.current
   const pinnedSeries: TrendSeries[] = useMemo(() => {
     if (collapsed || pinnedList.length === 0) return []
     return pinnedList.map((name, idx) => {
@@ -459,9 +459,9 @@ export function MonitorPane({
           meta={
             <>
               <RunningPill running={running} isRunning={isRunning} />
-              {mode && (
-                <span className={cn("text-xs", mode !== "running" && "text-warn")}>
-                  {mode === "step" ? "Stepping" : mode === "paused" ? "Paused" : "Running"}
+              {mode && mode !== "running" && (
+                <span className="text-xs text-warn">
+                  {mode === "step" ? "Stepping" : "Paused"}
                 </span>
               )}
               {alarmCount > 0 && (
@@ -478,16 +478,15 @@ export function MonitorPane({
           }
           actions={
             <>
-              {scanTiming && (
-                <span
-                  className="hidden font-mono text-xs tabular-nums text-muted-foreground sm:inline"
-                  title={`Last scan execution: ${scanTiming.lastUs} µs · peak: ${scanTiming.maxUs} µs`}
-                >
-                  {fmtScanUs(scanTiming.lastUs)}
-                </span>
-              )}
               {lastSnapshot && (
-                <span className="font-mono text-xs tabular-nums text-muted-foreground">
+                <span
+                  className="font-mono text-xs tabular-nums text-muted-foreground/75"
+                  title={
+                    scanTiming
+                      ? `Last scan: ${fmtScanUs(scanTiming.lastUs)} · peak: ${fmtScanUs(scanTiming.maxUs)}`
+                      : undefined
+                  }
+                >
                   {stale && "Last "}scan #{Number(lastSnapshot.scan_count)}
                 </span>
               )}
@@ -701,22 +700,30 @@ export function MonitorPane({
                   </tr>
                 </thead>
                 <tbody>
-                  {visibleVars.map((variable, index) => (
-                    <VarRow
-                      key={`${index}:${variable.name}`}
-                      v={variable}
-                      history={historyRef.current.get(variable.name) ?? EMPTY_HISTORY}
-                      historyVersion={historyVersion}
-                      isPinned={pinned.has(variable.name)}
-                      sparkColor={colorByName[variable.name]}
-                      onPin={togglePin}
-                      stale={stale}
-                      canWrite={canWrite && !pendingCommand}
-                      forced={forces.has(variable.name)}
-                      onToggleForce={onToggleForce}
-                      onWrite={onWriteVar}
-                    />
-                  ))}
+                  {(() => {
+                    const seen = new Map<string, number>()
+                    return visibleVars.map((variable) => {
+                      const occ = seen.get(variable.name) ?? 0
+                      seen.set(variable.name, occ + 1)
+                      const rowKey = occ === 0 ? variable.name : `${variable.name}#${occ}`
+                      return (
+                        <VarRow
+                          key={rowKey}
+                          v={variable}
+                          history={historyRef.current.get(variable.name) ?? EMPTY_HISTORY}
+                          historyVersion={historyVersion}
+                          isPinned={pinned.has(variable.name)}
+                          sparkColor={colorByName[variable.name]}
+                          onPin={togglePin}
+                          stale={stale}
+                          canWrite={canWrite && !pendingCommand}
+                          forced={forces.has(variable.name)}
+                          onToggleForce={onToggleForce}
+                          onWrite={onWriteVar}
+                        />
+                      )
+                    })
+                  })()}
                 </tbody>
               </Table>
             )}
@@ -749,9 +756,8 @@ function RunningPill({
   }
   if (running.kind === "isolated") {
     return (
-      <Tag color="highlight" title={`Running ad-hoc from ${running.filePath}.st`}>
+      <Tag color="highlight" title={`Running ${running.program} from ${running.filePath}`}>
         <span className="font-mono">{running.program}</span>
-        <span className="opacity-60">isolated</span>
       </Tag>
     )
   }
@@ -759,7 +765,7 @@ function RunningPill({
     const names = running.programs
     const label =
       names.length === 0
-        ? "(empty schedule)"
+        ? "Empty schedule"
         : names.length <= 3
           ? names.join(", ")
           : `${names.slice(0, 2).join(", ")} +${names.length - 2}`
@@ -768,12 +774,11 @@ function RunningPill({
         color={names.length === 0 ? "muted" : "highlight"}
         title={
           names.length > 0
-            ? `Running ${names.length} PROGRAM instance${names.length > 1 ? "s" : ""}: ${names.join(", ")}`
-            : "tasks.toml has no PROGRAM bindings — nothing is executing"
+            ? `Running ${names.length} scheduled program${names.length > 1 ? "s" : ""}: ${names.join(", ")}`
+            : "tasks.toml has no PROGRAM bindings"
         }
       >
         <span className="font-mono">{label}</span>
-        <span className="opacity-60">scheduled</span>
       </Tag>
     )
   }
@@ -1031,6 +1036,8 @@ export function NumericEditor({
   const [editing, setEditing] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const dirty = useRef(false)
+  const valueRef = useRef(value)
+  valueRef.current = value
   useEffect(() => {
     if (!editing) setDraft(value)
   }, [value, editing])
@@ -1040,10 +1047,10 @@ export function NumericEditor({
     setEditing(false)
     try {
       const parsed = monitorWriteValue(draft, typeName)
-      if (!(await onWrite(parsed))) setDraft(value)
+      if (!(await onWrite(parsed))) setDraft(valueRef.current)
       else setError(null)
     } catch (cause) {
-      setDraft(value)
+      setDraft(valueRef.current)
       setError(String(cause))
     }
   }

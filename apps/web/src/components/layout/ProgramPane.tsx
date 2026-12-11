@@ -39,6 +39,12 @@ export function ProgramPane({ active = true }: { active?: boolean }) {
   const [actionError, setActionError] = useState<string | null>(null)
   const [problemsOpen, setProblemsOpen] = useState(false)
   const [revealPos, setRevealPos] = useState<{ line: number; column: number; nonce: number } | null>(null)
+  const currentPath = currentPou?.path ?? null
+  useEffect(() => {
+    setActionError(null)
+    setProblemsOpen(false)
+    setRevealPos(null)
+  }, [currentPath])
   const perform = useCallback(async (action: NonNullable<typeof pending>, operation: () => Promise<void>) => {
     if (pendingRef.current) return
     pendingRef.current = true
@@ -229,13 +235,14 @@ export function ProgramPane({ active = true }: { active?: boolean }) {
             )}
             <div className={cn("relative min-h-0 min-w-0 flex-1", sweeping && "pou-sweep")}>
               {declaration?.language === "ld" ? (
-                <LDEditor value={source} onChange={setSource} path={currentPou.path} />
+                <LDEditor key={currentPou.path} value={source} onChange={setSource} path={currentPou.path} />
               ) : declaration?.language === "fbd" ? (
-                <FBDEditor value={source} onChange={setSource} path={currentPou.path} />
+                <FBDEditor key={currentPou.path} value={source} onChange={setSource} path={currentPou.path} />
               ) : declaration?.language === "sfc" ? (
-                <SFCEditor value={source} onChange={setSource} path={currentPou.path} />
+                <SFCEditor key={currentPou.path} value={source} onChange={setSource} path={currentPou.path} />
               ) : (
                 <STEditor
+                  pouPath={currentPou.path}
                   value={source}
                   onChange={setSource}
                   diagnostics={diagnostics}
@@ -267,9 +274,7 @@ function ScheduleHint({ currentPou, tasks, onSchedule, pending, disabled }: {
   if (programs.length === 0) return null
   const scheduled = new Set(tasks.programs.map((program) => program.program))
   const unscheduled = programs.filter((program) => !scheduled.has(program.name))
-  if (unscheduled.length === 0) {
-    return <span title="Every PROGRAM in this file belongs to the project task schedule.">In task schedule</span>
-  }
+  if (unscheduled.length === 0) return null
   const target = unscheduled[0]
   return (
     <Button

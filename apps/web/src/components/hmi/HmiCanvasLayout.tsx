@@ -46,21 +46,24 @@ export function HmiCanvasLayout({
       height: Math.max(0, element.clientHeight - 24),
     })
     measure()
-    const observer = new ResizeObserver(measure)
-    observer.observe(element)
-    return () => observer.disconnect()
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null
+    observer?.observe(element)
+    return () => observer?.disconnect()
   }, [hasScreen])
   useEffect(() => { setZoom("fit") }, [path])
   const controlsView = mode === "operate" && zoom === "controls"
   const fitSelected = !controlsView && zoom === "fit"
   const fitWidthSelected = !controlsView && zoom === "fit-width"
-  const fit = doc ? fitCanvasScale(viewport.width, viewport.height, doc.grid.w, doc.grid.h) : 1
+  const gridW = doc && Number.isFinite(doc.grid.w) && doc.grid.w > 0 ? doc.grid.w : 1280
+  const gridH = doc && Number.isFinite(doc.grid.h) && doc.grid.h > 0 ? doc.grid.h : 720
+  const fit = doc ? fitCanvasScale(viewport.width, viewport.height, gridW, gridH) : 1
   const fitWidth =
-    doc && viewport.width > 0 && doc.grid.w > 0
-      ? Math.min(1, viewport.width / doc.grid.w)
+    doc && viewport.width > 0
+      ? Math.min(1, viewport.width / gridW)
       : 1
-  const scale =
+  const rawScale =
     typeof zoom === "number" ? zoom : zoom === "fit-width" ? fitWidth : fit
+  const scale = Number.isFinite(rawScale) && rawScale > 0 ? rawScale : 1
 
   // ---- drag-to-move (Arrange mode) --------------------------------
   // Gesture data lives in the ref (single source of truth — pointerup may
@@ -182,6 +185,10 @@ export function HmiCanvasLayout({
   }
 
   useEffect(() => { cancelDrag() }, [mode, path, cancelDrag])
+  useEffect(() => {
+    window.addEventListener("blur", cancelDrag)
+    return () => window.removeEventListener("blur", cancelDrag)
+  }, [cancelDrag])
 
   if (fallback || !doc) return fallback
   // Readings may retain their last frame while the scan expires.
@@ -193,11 +200,8 @@ export function HmiCanvasLayout({
   return (
     <>
       <div className="flex min-h-10 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-background px-3 py-1" role="group" aria-label="Canvas view controls">
-        <span className="text-xs text-muted-foreground">
-          {mode === "operate" ? "Live controls · layout locked" : "Edit layout · controls disabled"}
-          {stale && <span className="ml-2 text-warn">
-            {connected ? "Live feedback stale · waiting for a fresh scan" : "Live connection lost · values frozen"}
-          </span>}
+        <span className="text-xs text-warn">
+          {stale && (connected ? "Live feedback stale · waiting for a fresh scan" : "Live connection lost · values frozen")}
         </span>
         <div className="flex flex-wrap items-center gap-1 [&_button]:min-h-11 [&_button]:min-w-11 [&_button[aria-pressed=true]]:bg-accent [&_button[aria-pressed=true]]:ring-1 [&_button[aria-pressed=true]]:ring-inset [&_button[aria-pressed=true]]:ring-input">
           {mode === "operate" && (
@@ -223,17 +227,15 @@ export function HmiCanvasLayout({
       </div>
       <div ref={wrapRef} data-testid="hmi-viewport" className="relative min-h-0 min-w-0 flex-1 overflow-auto p-3" onPointerMove={onPointerMove} onPointerUp={onPointerUp}
         onPointerCancel={cancelDrag}
+        onLostPointerCapture={cancelDrag}
         onClick={event => { if (event.target === event.currentTarget) onSelect(null) }}>
-        <div data-testid="hmi-footprint" className="relative mx-auto" style={controlsView ? undefined : { width: doc.grid.w * scale, height: doc.grid.h * scale, overflow: "hidden" }}>
+        <div data-testid="hmi-footprint" className="relative mx-auto" style={controlsView ? undefined : { width: gridW * scale, height: gridH * scale, overflow: "hidden" }}>
           <div data-testid="hmi-screen" className={cn(controlsView ? "hmi-controls-view" : "absolute left-0 top-0 origin-top-left bg-hmi-canvas", !controlsView && mode === "arrange" && "ia2-diagram-grid", stale && "opacity-60")}
-            style={controlsView ? undefined : { width: doc.grid.w, height: doc.grid.h, transform: `scale(${scale})` }}
+            style={controlsView ? undefined : { width: gridW, height: gridH, transform: `scale(${scale})` }}
             onClick={event => { if (event.target === event.currentTarget) onSelect(null) }}>
             {controlsView && <p className="hmi-controls-empty text-sm text-muted-foreground">This screen has no controls or readings. Choose Fit to see the diagram.</p>}
             {rootChildren.map((n) => {
-              const effNode =
-                resizeSize && resizeSize.id === n.id
-                  ? { ...n, w: resizeSize.w, h: resizeSize.h }
-                  : n
+              const effNode = resizeSize ? applyResizeOverride(n, resizeSize) : n
               return (
                 <HmiCanvasNode
                   key={n.id}
@@ -315,6 +317,29 @@ export function HmiCanvasLayout({
   )
 }
 
+const MAX_HMI_TREE_DEPTH = 32
+
+function applyResizeOverride(
+  node: HmiNode,
+  resize: { id: string; w: number; h: number },
+  depth = 0,
+): HmiNode {
+  if (depth > MAX_HMI_TREE_DEPTH) return node
+  if (node.id === resize.id) {
+    return { ...node, w: resize.w, h: resize.h }
+  }
+  if (node.type === "group") {
+    let changed = false
+    const nextChildren = node.children.map((child) => {
+      const updated = applyResizeOverride(child, resize, depth + 1)
+      if (updated !== child) changed = true
+      return updated
+    })
+    return changed ? { ...node, children: nextChildren } : node
+  }
+  return node
+}
+
 /** Same lookup as findNode, but accumulating group offsets into canvas
  *  coordinates (spawn overlays render at the root layer). */
 function findNodeAbs(
@@ -322,13 +347,15 @@ function findNodeAbs(
   id: string,
   baseX: number,
   baseY: number,
+  depth = 0,
 ): { node: HmiNode; x: number; y: number } | null {
+  if (depth > MAX_HMI_TREE_DEPTH) return null
   const ax = baseX + n.x
   const ay = baseY + n.y
   if (n.id === id) return { node: n, x: ax, y: ay }
   if (n.type === "group") {
     for (const c of n.children) {
-      const hit = findNodeAbs(c, id, ax, ay)
+      const hit = findNodeAbs(c, id, ax, ay, depth + 1)
       if (hit) return hit
     }
   }

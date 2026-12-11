@@ -119,7 +119,7 @@ export function SFCEditor({
    *  from double-counting the on-disk copy. */
   path?: string
 }) {
-  const { parsed, diagnostics, online, commit } =
+  const { parsed, diagnostics, online, commit, externalRevision } =
     useProgramEditor<SfcProgram>({
       value,
       onChange,
@@ -147,8 +147,9 @@ export function SFCEditor({
   }, [online, parsed])
 
   const [sel, setSel] = useState<Selection>(null)
-  // Drop selection on external source changes (revert, POU switch).
-  useEffect(() => setSel(null), [value])
+  // Drop selection only on external source changes (revert, POU switch),
+  // preserving selection across our own step/action/transition edits.
+  useEffect(() => setSel(null), [externalRevision])
 
   // Every hook runs before the parse-error return below. Hooks after an
   // early return change the hook count whenever the source flips between
@@ -329,10 +330,6 @@ function Toolbar({
         <Plus className="size-3" />
         Transition
       </Button>
-      <span className="text-xs text-muted-foreground">
-        click any element to edit · double frame = initial step ·
-        transitions evaluate top-to-bottom (first match wins)
-      </span>
     </div>
   )
 }
@@ -815,19 +812,27 @@ function safeParse(source: string): ParseResult<SfcProgram> {
     if (
       !obj ||
       typeof obj !== "object" ||
+      Array.isArray(obj) ||
       !Array.isArray(obj.steps) ||
       !Array.isArray(obj.transitions)
     ) {
       return { kind: "error", message: "missing `steps` or `transitions` array" }
     }
+    if (!obj.steps.every((s: unknown) => s && typeof s === "object" && !Array.isArray(s))) {
+      return { kind: "error", message: "invalid entry in `steps` array" }
+    }
+    if (!obj.transitions.every((t: unknown) => t && typeof t === "object" && !Array.isArray(t))) {
+      return { kind: "error", message: "invalid entry in `transitions` array" }
+    }
     // Normalise the same way FBDEditor does — older files may have
     // `actions` omitted on a step (backend used to skip empty arrays
     // during serialization).
     if (!Array.isArray(obj.variables)) obj.variables = []
+    if (!obj.variables.every((v: unknown) => v && typeof v === "object" && !Array.isArray(v))) {
+      return { kind: "error", message: "invalid entry in `variables` array" }
+    }
     for (const s of obj.steps) {
-      if (s && typeof s === "object" && !Array.isArray(s.actions)) {
-        s.actions = []
-      }
+      if (!Array.isArray(s.actions)) s.actions = []
     }
     return { kind: "ok", program: parseProgram(JSON.stringify(obj)) }
   } catch (e) {

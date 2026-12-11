@@ -1,4 +1,4 @@
-import { useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import type { DiagnosticIndex } from "@/components/editor/shared/diagnostics"
 import { powerClass } from "@/components/editor/shared/power"
 import { roundedOrthoPath } from "@/components/editor/sfc/layout"
@@ -137,6 +137,7 @@ export function FbdCanvas({
     const svg = svgRef.current
     if (!svg) return { x: clientX, y: clientY }
     const rect = svg.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) return { x: minX, y: 0 }
     const scaleX = viewWidth / rect.width
     const scaleY = layout.height / rect.height
     return {
@@ -195,10 +196,20 @@ export function FbdCanvas({
     }
   }
 
-  const endDrag = () => {
+  const wireDragRef = useRef(wireDrag)
+  wireDragRef.current = wireDrag
+  const onEndWireDragRef = useRef(onEndWireDrag)
+  onEndWireDragRef.current = onEndWireDrag
+
+  const endDrag = useCallback(() => {
     dragRef.current = null
-    if (wireDrag) onEndWireDrag(null)
-  }
+    if (wireDragRef.current) onEndWireDragRef.current(null)
+  }, [])
+
+  useEffect(() => {
+    window.addEventListener("blur", endDrag)
+    return () => window.removeEventListener("blur", endDrag)
+  }, [endDrag])
 
   // Track which `(block_id.pin)` pairs already drive a downstream inter-block
   // wire so bound output pills on intermediate pins tap cleanly below the
@@ -335,11 +346,14 @@ export function FbdCanvas({
           }),
       )}
 
-      {prog.blocks.map((b) => (
+      {prog.blocks.map((b) => {
+        const blockLayout = layout.blockById.get(b.id)
+        if (!blockLayout) return null
+        return (
         <BlockGlyph
           key={b.id}
           block={b}
-          layout={layout.blockById.get(b.id)!}
+          layout={blockLayout}
           liveValues={liveValues}
           hasError={diagIndex.byElement.has(b.id)}
           selected={selectedBlockId === b.id}
@@ -351,38 +365,42 @@ export function FbdCanvas({
             if (readOnly) return
             const svg = svgRef.current
             const rect = svg?.getBoundingClientRect()
-            const scale = svg && rect ? rect.width / viewWidth : 1
-            const lay = layout.blockById.get(b.id)!
+            const rawScale = svg && rect && rect.width > 0 && viewWidth > 0 ? rect.width / viewWidth : 1
+            const scale = Number.isFinite(rawScale) && rawScale > 0 ? rawScale : 1
             dragRef.current = {
               id: b.id,
-              origX: lay.x,
-              origY: lay.y,
+              origX: blockLayout.x,
+              origY: blockLayout.y,
               startClientX: e.clientX,
               startClientY: e.clientY,
               scale,
             }
-            ;(e.currentTarget as Element).setPointerCapture(e.pointerId)
+            try {
+              ;(e.currentTarget as Element).setPointerCapture(e.pointerId)
+            } catch {
+              /* synthetic events in tests have no active pointer */
+            }
           }}
           onOutputPinPointerDown={(pin, e) => {
             e.stopPropagation()
             if (readOnly) return
-            const lay = layout.blockById.get(b.id)!
             const outs = blockOutputs(b)
             const pinIdx = outs.indexOf(pin)
             const total = Math.max(outs.length, 1)
             const yOffset =
-              HEADER_H + ((pinIdx + 0.5) * (lay.h - HEADER_H)) / total
+              HEADER_H + ((pinIdx + 0.5) * (blockLayout.h - HEADER_H)) / total
             onStartWireDrag({
               fromBlockId: b.id,
               fromPin: pin,
-              fromX: lay.x + lay.w + STUB_LEN,
-              fromY: lay.y + yOffset,
-              currentX: lay.x + lay.w + STUB_LEN,
-              currentY: lay.y + yOffset,
+              fromX: blockLayout.x + blockLayout.w + STUB_LEN,
+              fromY: blockLayout.y + yOffset,
+              currentX: blockLayout.x + blockLayout.w + STUB_LEN,
+              currentY: blockLayout.y + yOffset,
             })
           }}
         />
-      ))}
+        )
+      })}
 
       {/* Orthogonal wire-drag preview */}
       {wireDrag && (

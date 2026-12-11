@@ -30,6 +30,7 @@ const TYPE_SET = new Set(typeKeywords.map((t) => t.toUpperCase()))
 const BUILTIN_SET = new Set(builtins.map((b) => b.toUpperCase()))
 
 type Props = {
+  pouPath?: string
   value: string
   onChange: (value: string) => void
   diagnostics: CheckDiagnostic[]
@@ -43,6 +44,7 @@ type Props = {
 }
 
 export function STEditor({
+  pouPath,
   value,
   onChange,
   diagnostics,
@@ -175,6 +177,15 @@ export function STEditor({
     ed.focus()
   }, [reveal])
 
+  // Clear module-scoped symbols on POU switch and unmount so hover/completion
+  // never leaks declarations from a previously open POU.
+  useEffect(() => {
+    activeSymbols = []
+    return () => {
+      activeSymbols = []
+    }
+  }, [pouPath])
+
   // Refetch symbols whenever the source settles (with cancellation so stale
   // responses from a previous buffer can never overwrite the current one).
   useEffect(() => {
@@ -191,7 +202,7 @@ export function STEditor({
       cancelled = true
       clearTimeout(handle)
     }
-  }, [value])
+  }, [value, pouPath])
 
   // Push diagnostics into Monaco's marker pool whenever they change.
   useEffect(() => {

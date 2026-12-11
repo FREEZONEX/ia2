@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { ChevronRight, FolderTree, Plus, Trash2, X } from "@/components/ui/icons"
 
 import { Button } from "@/components/ui/button"
@@ -244,14 +244,9 @@ export function OpcuaDeviceEditor({ device, onSave, link }: DeviceEditorProps) {
                         />
                       </td>
                       <td className="px-2 py-1.5">
-                        <Input
-                          value={ch.failsafe ?? ""}
-                          onChange={(e) => {
-                            const t = e.target.value.trim()
-                            setChannel(i, {
-                              failsafe: t === "" ? null : Number(t),
-                            })
-                          }}
+                        <OptionalNumberCell
+                          value={ch.failsafe ?? null}
+                          onChange={(n) => setChannel(i, { failsafe: n })}
                           className="h-8 w-20"
                           placeholder="—"
                         />
@@ -296,34 +291,49 @@ function BrowsePanel({
   const [nodes, setNodes] = useState<OpcuaBrowseNode[] | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const reqSeqRef = useRef(0)
+
+  useEffect(() => () => {
+    reqSeqRef.current++
+  }, [])
 
   const browse = async (nodeId?: string, label = "Objects") => {
+    const seq = ++reqSeqRef.current
     setBusy(true)
     setError(null)
     try {
-      setNodes(await opcuaBrowse(deviceName, nodeId))
+      const nextNodes = await opcuaBrowse(deviceName, nodeId)
+      if (seq !== reqSeqRef.current) return
+      setNodes(nextNodes)
       setTrail((t) =>
         nodeId === undefined
           ? [{ label }]
           : [...t, { label, nodeId }],
       )
     } catch (e) {
+      if (seq !== reqSeqRef.current) return
       setError(String(e))
     } finally {
-      setBusy(false)
+      if (seq === reqSeqRef.current) setBusy(false)
     }
   }
   const jumpTo = async (idx: number) => {
     const target = trail[idx]
+    if (!target) return
+    const nextTrail = trail.slice(0, idx + 1)
+    const seq = ++reqSeqRef.current
     setBusy(true)
     setError(null)
     try {
-      setNodes(await opcuaBrowse(deviceName, target.nodeId))
-      setTrail(trail.slice(0, idx + 1))
+      const nextNodes = await opcuaBrowse(deviceName, target.nodeId)
+      if (seq !== reqSeqRef.current) return
+      setNodes(nextNodes)
+      setTrail(nextTrail)
     } catch (e) {
+      if (seq !== reqSeqRef.current) return
       setError(String(e))
     } finally {
-      setBusy(false)
+      if (seq === reqSeqRef.current) setBusy(false)
     }
   }
 
@@ -429,5 +439,48 @@ function BrowsePanel({
         </div>
       )}
     </section>
+  )
+}
+
+function OptionalNumberCell({
+  value,
+  onChange,
+  className,
+  placeholder,
+}: {
+  value: number | null
+  onChange: (n: number | null) => void
+  className?: string
+  placeholder?: string
+}) {
+  const [raw, setRaw] = useState(() => (value == null ? "" : String(value)))
+  const focusedRef = useRef(false)
+  useEffect(() => {
+    if (!focusedRef.current) setRaw(value == null ? "" : String(value))
+  }, [value])
+  return (
+    <Input
+      value={raw}
+      onFocus={() => {
+        focusedRef.current = true
+      }}
+      onChange={(e) => {
+        const next = e.target.value
+        setRaw(next)
+        const t = next.trim()
+        if (t === "") {
+          onChange(null)
+        } else {
+          const parsed = Number(t)
+          if (Number.isFinite(parsed)) onChange(parsed)
+        }
+      }}
+      onBlur={() => {
+        focusedRef.current = false
+        setRaw(value == null ? "" : String(value))
+      }}
+      className={className}
+      placeholder={placeholder}
+    />
   )
 }

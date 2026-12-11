@@ -80,9 +80,16 @@ function AddOutputBinding({
   const block = blocks.find((b) => b.id === blockId) ?? blocks[0]
   const outputs = block ? blockOutputs(block) : ["Q"]
   const [pin, setPin] = useState(outputs[0] ?? "Q")
+  const effectivePin = outputs.includes(pin) ? pin : outputs[0] ?? "Q"
   useEffect(() => {
     if (!unbound.includes(variable)) setVariable(unbound[0])
   }, [unbound, variable])
+  useEffect(() => {
+    if (block && block.id !== blockId) setBlockId(block.id)
+  }, [block, blockId])
+  useEffect(() => {
+    if (!outputs.includes(pin)) setPin(outputs[0] ?? "Q")
+  }, [outputs, pin])
   if (!variable || !block) return null
   return (
     <span className="inline-flex items-center gap-1">
@@ -99,7 +106,15 @@ function AddOutputBinding({
         </SelectContent>
       </Select>
       <span className="text-muted-foreground">←</span>
-      <Select value={blockId} onValueChange={setBlockId}>
+      <Select
+        value={block.id}
+        onValueChange={(nextId) => {
+          setBlockId(nextId)
+          const nextBlock = blocks.find((b) => b.id === nextId)
+          const nextOuts = nextBlock ? blockOutputs(nextBlock) : ["Q"]
+          if (!nextOuts.includes(pin)) setPin(nextOuts[0] ?? "Q")
+        }}
+      >
         <SelectTrigger className="h-7 w-24 text-xs">
           <SelectValue />
         </SelectTrigger>
@@ -111,7 +126,7 @@ function AddOutputBinding({
           ))}
         </SelectContent>
       </Select>
-      <Select value={pin} onValueChange={setPin}>
+      <Select value={effectivePin} onValueChange={setPin}>
         <SelectTrigger className="h-7 w-14 text-xs">
           <SelectValue />
         </SelectTrigger>
@@ -125,7 +140,7 @@ function AddOutputBinding({
       </Select>
       <button
         type="button"
-        onClick={() => onAdd(variable, blockId, pin)}
+        onClick={() => onAdd(variable, block.id, effectivePin)}
         className="flex items-center gap-1 rounded border border-highlight/40 bg-highlight/10 px-1.5 py-0.5 text-[13px] text-foreground hover:bg-highlight/20"
       >
         <Plus className="size-3" />

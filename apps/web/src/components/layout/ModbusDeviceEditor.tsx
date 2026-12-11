@@ -10,7 +10,7 @@ import {
   Settings,
   Trash2,
 } from "@/components/ui/icons"
-import { Fragment, useEffect, useState } from "react"
+import { Fragment, useEffect, useRef, useState } from "react"
 
 import { Button } from "@/components/ui/button"
 import { EnumSelect } from "@/components/ui/enum-select"
@@ -59,6 +59,10 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
   const [adhocKind, setAdhocKind] = useState<ModbusChannelKind>("holding_register")
   const [adhocAddr, setAdhocAddr] = useState(0)
   const [adhocCount, setAdhocCount] = useState(2)
+  const probeSeqRef = useRef(0)
+  useEffect(() => () => {
+    probeSeqRef.current++
+  }, [])
 
   // Discover the server's built-in demo Modbus TCP slave address once.
   useEffect(() => {
@@ -161,16 +165,21 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
   }
 
   const applyDemoPreset = () => {
-    const [host, portStr] = demoAddr.split(":")
-    const port = Number(portStr) || 5502
+    const trimmed = demoAddr.trim()
+    const sep = trimmed.lastIndexOf(":")
+    const rawHost = sep > 0 ? trimmed.slice(0, sep) : trimmed
+    const host = rawHost.replace(/^\[(.*)\]$/, "$1") || "127.0.0.1"
+    const portNum = sep > 0 ? Number(trimmed.slice(sep + 1)) : 5502
+    const port = Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535 ? portNum : 5502
     update({
-      transport: { kind: "tcp", host: host || "127.0.0.1", port },
+      transport: { kind: "tcp", host, port },
       slave_id: 1,
       poll_interval_ms: 50,
     })
   }
 
   const runProbe = async (adhoc: boolean) => {
+    const seq = ++probeSeqRef.current
     setProbing(true)
     setProbeError(null)
     setProbeOpen(true)
@@ -179,12 +188,14 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
         device.name,
         adhoc ? { kind: adhocKind, address: adhocAddr, count: adhocCount } : {},
       )
+      if (seq !== probeSeqRef.current) return
       setProbeResult(res)
     } catch (e) {
+      if (seq !== probeSeqRef.current) return
       setProbeError(String(e))
       setProbeResult(null)
     } finally {
-      setProbing(false)
+      if (seq === probeSeqRef.current) setProbing(false)
     }
   }
 
@@ -294,7 +305,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
                 <div className="ia2-field-grid">
                   <Field
                     label="Reconnect backoff (ms)"
-                    hint="Initial retry delay after link loss (doubles up to 10 s)"
+                    title="Initial retry delay after link loss (doubles up to 10 s)"
                   >
                     <NumberCell
                       min={100}
@@ -306,7 +317,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
                   </Field>
                   <Field
                     label="Inter-frame delay (ms)"
-                    hint="RS-485 bus turnaround settle between requests (0 = none)"
+                    title="RS-485 bus turnaround settle between requests (0 = none)"
                   >
                     <NumberCell
                       min={0}
@@ -320,7 +331,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
                   </Field>
                   <Field
                     label="Max span gap (regs)"
-                    hint="Gap bridged into one bulk read (0 = never bridge gaps)"
+                    title="Gap bridged into one bulk read (0 = never bridge gaps)"
                   >
                     <NumberCell
                       min={0}
@@ -332,7 +343,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
                   </Field>
                   <Field
                     label="Unhealthy after failures"
-                    hint="Consecutive poll failures before link trips unhealthy (1 = fastest)"
+                    title="Consecutive poll failures before link trips unhealthy (1 = fastest)"
                   >
                     <NumberCell
                       min={1}
@@ -344,7 +355,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
                   </Field>
                   <Field
                     label="Output refresh (ms)"
-                    hint="Periodically re-push unchanged outputs for slave power-cycle recovery (0 = off)"
+                    title="Periodically re-push unchanged outputs for slave power-cycle recovery (0 = off)"
                   >
                     <NumberCell
                       min={0}
@@ -439,7 +450,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
                     </span>
                   )}
                   <span className="font-mono text-muted-foreground">
-                    RTT {probeResult.rtt_ms.toFixed(1)} ms
+                    RTT {Number.isFinite(probeResult.rtt_ms) ? `${probeResult.rtt_ms.toFixed(1)} ms` : "—"}
                   </span>
                   {probeResult.error && (
                     <span className="text-destructive">{probeResult.error}</span>
@@ -728,8 +739,11 @@ function LiveDiagnosticsBar({ diag }: { diag: ModbusDiagnostics }) {
         {diag.connected ? "Modbus linked" : "Disconnected"}
       </span>
       <span className="text-muted-foreground">
-        RTT <span className="text-foreground">{diag.avg_rtt_ms.toFixed(1)} ms</span> (max{" "}
-        {diag.max_rtt_ms.toFixed(1)} ms)
+        RTT{" "}
+        <span className="text-foreground">
+          {Number.isFinite(diag.avg_rtt_ms) ? `${diag.avg_rtt_ms.toFixed(1)} ms` : "—"}
+        </span>{" "}
+        (max {Number.isFinite(diag.max_rtt_ms) ? `${diag.max_rtt_ms.toFixed(1)} ms` : "—"})
       </span>
       <span className="text-muted-foreground">
         polls <span className="text-foreground">{Number(diag.poll_count).toLocaleString()}</span>{" "}

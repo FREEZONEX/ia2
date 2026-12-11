@@ -239,15 +239,14 @@ function PinOperandPicker({
         <>
           <Select
             value={value.block_id}
-            onValueChange={(id) =>
+            onValueChange={(id) => {
+              const picked = blockOptions.find((b) => b.id === id)
               onChange({
                 kind: "block",
                 block_id: id,
-                pin:
-                  blockOutputs(blockOptions.find((b) => b.id === id)!)[0] ??
-                  "Q",
+                pin: (picked ? blockOutputs(picked)[0] : undefined) ?? "Q",
               })
-            }
+            }}
           >
             <SelectTrigger className="h-7 w-24 text-xs">
               <SelectValue />
@@ -274,14 +273,16 @@ function PinOperandPicker({
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              {blockOutputs(
-                blockOptions.find((b) => b.id === value.block_id) ??
-                  blockOptions[0]!,
-              ).map((p) => (
-                <SelectItem key={p} value={p}>
-                  .{p}
-                </SelectItem>
-              ))}
+              {(() => {
+                const srcBlock =
+                  blockOptions.find((b) => b.id === value.block_id) ?? blockOptions[0]
+                const pins = srcBlock ? blockOutputs(srcBlock) : [value.pin || "Q"]
+                return pins.map((p) => (
+                  <SelectItem key={p} value={p}>
+                    .{p}
+                  </SelectItem>
+                ))
+              })()}
             </SelectContent>
           </Select>
         </>

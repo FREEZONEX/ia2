@@ -271,7 +271,10 @@ export function formatBinding(b: HmiBinding, value: number): string {
     if (m) {
       const [, prec, kind] = m
       if (kind === "d") return String(Math.round(value))
-      if (kind === "f") return value.toFixed(prec ? Number(prec) : 2)
+      if (kind === "f") {
+        const digits = prec ? Math.min(20, Math.max(0, Number(prec))) : 2
+        return value.toFixed(digits)
+      }
       return String(value)
     }
   }

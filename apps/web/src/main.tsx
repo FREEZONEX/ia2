@@ -8,6 +8,7 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { RouterProvider } from '@tanstack/react-router'
 
+import { ErrorBoundary } from './components/ui/error-boundary'
 import { getRouter } from './router'
 import './styles.css'
 
@@ -42,7 +43,9 @@ if (!container) {
 
 createRoot(container).render(
   <StrictMode>
-    <RouterProvider router={router} />
+    <ErrorBoundary label="IA2 Workbench" fullScreen>
+      <RouterProvider router={router} />
+    </ErrorBoundary>
   </StrictMode>,
 )
 

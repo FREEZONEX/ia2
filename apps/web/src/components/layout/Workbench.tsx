@@ -3,6 +3,7 @@ import { useEffect, useState, useRef } from "react"
 import { Group, Panel, Separator, usePanelRef, type Layout } from "react-resizable-panels"
 import { SidebarProvider, SidebarTrigger, useSidebar } from "@/components/ui/sidebar"
 import { Button } from "@/components/ui/button"
+import { ErrorBoundary } from "@/components/ui/error-boundary"
 import { ProjectEmptyState } from "@/components/dialogs/ProjectEmptyState"
 import { RuntimeProvider, useRuntime } from "@/state/runtime"
 import { AgentStatusBar } from "./AgentStatusBar"
@@ -159,10 +160,18 @@ function Workspace() {
         </header>
         <div className="ia2-split relative min-h-0 flex-1" data-focused={focused}>
           <Group orientation="vertical" defaultLayout={savedLayout ?? { editor: 65, monitor: 35 }} onLayoutChanged={saveDockSize} className="h-full min-h-0 min-w-0">
-            <Panel id="editor" minSize="160px"><div className="h-full" inert={focused} aria-hidden={focused}>{center}</div></Panel>
+            <Panel id="editor" minSize="160px">
+              <div className="h-full" inert={focused} aria-hidden={focused}>
+                <ErrorBoundary label={area[view ?? "app"]} resetKey={path}>
+                  {center}
+                </ErrorBoundary>
+              </div>
+            </Panel>
             <Gutter onResizeStart={() => { manualDock.current = true }} />
             <Panel id="monitor" panelRef={monitorPanel} minSize="210px" maxSize="65%" collapsible collapsedSize="40px" onResize={(size) => setMonitorCollapsed(size.inPixels < 60)}>
-              <MonitorPane collapsed={!focused && monitorCollapsed} onToggleCollapse={toggleMonitor} focused={focused} onFocus={() => setFocused(value => !value)} />
+              <ErrorBoundary label="Monitor" resetKey={project?.name ?? ""}>
+                <MonitorPane collapsed={!focused && monitorCollapsed} onToggleCollapse={toggleMonitor} focused={focused} onFocus={() => setFocused(value => !value)} />
+              </ErrorBoundary>
             </Panel>
           </Group>
         </div>
