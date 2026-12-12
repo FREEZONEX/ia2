@@ -7,9 +7,9 @@ A simple, agent-first IDE + runtime for IEC 61131-3 PLC programming.
 > first-class users alongside humans.** Every feature reachable via
 > GUI is also reachable via the `cs` CLI and the HTTP API.
 
-https://github.com/user-attachments/assets/9538ff38-0967-4cb3-a845-b86e1bba5eeb
+https://github.com/user-attachments/assets/37324d5e-1aa7-4e4b-93de-2db800ed968b
 
-[Run the tank simulation](examples/loop_overview/README.md) · [Video credits](docs/assets/showreel-credits.md)
+[Video credits](docs/assets/showreel-credits.md)
 
 ## Install it for your coding agent
 
