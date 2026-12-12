@@ -7,7 +7,7 @@ A simple, agent-first IDE + runtime for IEC 61131-3 PLC programming.
 > first-class users alongside humans.** Every feature reachable via
 > GUI is also reachable via the `cs` CLI and the HTTP API.
 
-https://github.com/user-attachments/assets/37324d5e-1aa7-4e4b-93de-2db800ed968b
+https://github.com/user-attachments/assets/e363937c-cf95-4b37-971d-4bcc532c960f
 
 [Video credits](docs/assets/showreel-credits.md)
 
