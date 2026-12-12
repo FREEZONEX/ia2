@@ -213,6 +213,9 @@ pub struct AppState {
     /// Held by `POST /api/run` from retiring the previous run to the new
     /// run owning the slot, so two overlapping starts cannot both spawn.
     pub run_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Stop cancels starts still compiling or draining, even with an empty slot.
+    /// Incremented under the program lock. Never wait on run_gate to stop.
+    pub stop_generation: Arc<std::sync::atomic::AtomicU64>,
     pub engineering: Arc<ironplc_bridge::monitor::engineering::EngineeringService>,
     /// How long `POST /api/run` waits for retired runs to finish tearing
     /// down before it refuses to start. A field so a test can shorten it.
@@ -221,7 +224,7 @@ pub struct AppState {
     /// Dedicated broadcast channel for high-rate VarSnapshot frames so a slow
     /// SSE subscriber lagging on 10 Hz snapshots never drops low-frequency
     /// structural events (`Mutation`, `Started`, `Stopped`, `Error`, `AgentActivity`).
-    pub snapshot_event_tx: broadcast::Sender<VarSnapshot>,
+    pub snapshot_event_tx: broadcast::Sender<(u64, axum::response::sse::Event)>,
     /// Cached `(tasks_mtime, devices_dir_mtime, program_instances, device_names)`
     /// per project so 1 Hz `/api/runtime/status` polls do not re-read and parse
     /// `tasks.toml` and every `devices/*.toml` on every request.
@@ -240,7 +243,11 @@ pub struct AppState {
     /// SSE forwarder task; persists across stop so the Monitor pane (and
     /// debug agents) can read the last-known state after the program
     /// ends. Cleared on close-project.
-    pub last_snapshot: Arc<Mutex<Option<VarSnapshot>>>,
+    pub last_snapshot: Arc<Mutex<Option<Arc<VarSnapshot>>>>,
+    /// Held for reading during a project-scoped telemetry request or
+    /// snapshot update. Switch under a write guard, including all caches.
+    /// Never acquire the program slot while holding this guard.
+    pub telemetry_owner: Arc<parking_lot::RwLock<Option<String>>>,
     /// Last bridge / runtime error surfaced to /api/runtime/status, or
     /// `None` if the last run is clean. Set by the run handler's stream
     /// forwarder when a run dies on a VM trap, a VM that failed to start,
@@ -272,7 +279,7 @@ pub struct AppState {
     /// In-memory historian fed by the run forwarder (1 Hz sampling,
     /// ~2 h window). IDE-side runs are ephemeral, so no persistence —
     /// the edge runtime is the one that persists history to disk.
-    /// Survives stop (post-run investigation); cleared on close.
+    /// Survives stop and same-project restarts. Cleared on owner change or close.
     pub historian: Arc<ironplc_bridge::monitor::Historian>,
     /// Alarm engine rebuilt from `alarms.toml` on every /api/run;
     /// evaluated by the run forwarder on each snapshot. Survives stop
@@ -328,7 +335,8 @@ impl AppState {
         web_dist: Option<std::path::PathBuf>,
     ) -> Self {
         let (event_tx, _) = broadcast::channel(256);
-        let (snapshot_event_tx, _) = broadcast::channel(32);
+        // Telemetry is latest-only. Slow readers skip superseded frames.
+        let (snapshot_event_tx, _) = broadcast::channel(1);
         Self {
             start_time: Instant::now(),
             projects: Arc::new(Mutex::new(ProjectRegistry::default())),
@@ -344,6 +352,7 @@ impl AppState {
             demo_modbus_addr,
             attachments: AttachmentRegistry::new(),
             last_snapshot: Arc::new(Mutex::new(None)),
+            telemetry_owner: Arc::default(),
             last_error: Arc::new(Mutex::new(None)),
             operation_controls: Arc::default(),
             retain_controls: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -353,6 +362,7 @@ impl AppState {
             web_dist,
             historian: Arc::new(ironplc_bridge::monitor::Historian::in_memory()),
             alarms: Arc::new(Mutex::new(ironplc_bridge::monitor::AlarmEngine::default())),
+            stop_generation: Arc::default(),
             run_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }

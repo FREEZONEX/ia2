@@ -528,10 +528,10 @@ pub async fn close_project(
     state.retain_controls.lock().remove(&target);
     state.status_meta_cache.lock().remove(&target);
     save_open_projects(&state);
-    // Wipe runtime caches if the program we stopped belonged to this
-    // project (or if nothing else is running now) — otherwise leave them
-    // so another open project window can keep seeing its own live values.
-    if was_running_for_target || state.program.lock().is_none() {
+    // Preserve another project's telemetry, even after a stop.
+    let mut owner = state.telemetry_owner.write();
+    if was_running_for_target || owner.as_deref() == Some(&target) {
+        *owner = None;
         // Bump run_epoch BEFORE clearing caches so any trailing snapshot from
         // the retiring forwarder task is ignored rather than repopulating them.
         state
@@ -546,6 +546,7 @@ pub async fn close_project(
             let _ = state.event_tx.send(AppEvent::Stopped);
         }
     }
+    drop(owner);
     state.emit_mutation(target, topic::PROJECT_META, MutationDetail::ProjectClosed);
     Ok(Json(RunResponse { ok: true }))
 }
@@ -1306,10 +1307,17 @@ pub async fn modbus_probe_device(
     State(state): State<AppState>,
     project: ProjectName,
     AxumPath(name): AxumPath<String>,
+    headers: HeaderMap,
     body: Option<Json<ModbusProbeApiRequest>>,
 ) -> Result<Json<ModbusProbeApiResponse>, ApiError> {
     let config = with_project(&state, &project, |store| {
-        let device = store.read_device(&name)?;
+        let file = conditional::file(store, "devices", &name)?;
+        // A concurrent IDE save must not redirect a test to a different
+        // endpoint. Pin the configuration before opening the connection.
+        let Versioned(_, Json(device)) = conditional::read(&file, || {
+            conditional::check(&file, &headers)?;
+            store.read_device(&name).map_err(Into::into)
+        })?;
         match device.config {
             ProtocolConfig::Modbus(c) => Ok(c),
             _ => Err(ApiError::BadRequest(format!(
@@ -2540,6 +2548,19 @@ pub async fn run(
     headers: axum::http::HeaderMap,
     body: Option<Json<RunRequest>>,
 ) -> Result<Json<RunResponse>, ApiError> {
+    let stop_generation = state
+        .stop_generation
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let check_cancelled = || {
+        if state
+            .stop_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != stop_generation
+        {
+            return Err(ApiError::Conflict("start cancelled by a later stop".into()));
+        }
+        Ok(())
+    };
     let req = body.map(|Json(b)| b).unwrap_or_default();
     // Starting a program IS driving the plant — an unattributed run
     // flashes the takeover overlay like any other mutating route.
@@ -2583,6 +2604,7 @@ pub async fn run(
             .ok_or(ApiError::NoProject)?
             .clone()
     };
+    let compiled_root = store.root().to_path_buf();
     let req_program = req.program.clone();
     let req_file_path = req.file_path.clone();
     let runtime_project = project_name.clone();
@@ -2693,7 +2715,12 @@ pub async fn run(
 
     // Re-check that the project is still open after compiling unlocked:
     // a concurrent `close_project` may have removed it while compile ran.
-    if state.projects.lock().get(&project_name).is_none() {
+    if state
+        .projects
+        .lock()
+        .get(&project_name)
+        .is_none_or(|store| store.root() != compiled_root)
+    {
         return Err(ApiError::NoProject);
     }
 
@@ -2703,12 +2730,19 @@ pub async fn run(
     // is still tearing down, and the old run's shutdown could land after the
     // new run's first outputs. The same holds for a run that faulted: it left
     // the slot when the fault was reported, long before its teardown ended.
-    let stopped_old = if let Some(old) = state.program.lock().take() {
-        old.handle.stop();
-        state.retire(old.handle);
-        true
-    } else {
-        false
+    let stopped_old = {
+        let mut slot = state.program.lock();
+        check_cancelled()?;
+        if let Some(old) = slot.take() {
+            state
+                .run_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            old.handle.stop();
+            state.retire(old.handle);
+            true
+        } else {
+            false
+        }
     };
     if let Err(busy) = state.wait_until_drained(state.run_handover_timeout).await {
         if stopped_old {
@@ -2721,34 +2755,6 @@ pub async fn run(
             state.run_handover_timeout.as_secs_f32()
         )));
     }
-
-    // Rebuild the alarm engine from this project's alarms.toml — the
-    // run picks up definition edits without a server restart.
-    *state.alarms.lock() = ironplc_bridge::monitor::AlarmEngine::new(alarm_defs);
-
-    // A declared RETAIN identity enables project-local persistence. Unconfigured
-    // IDE runs remain ephemeral; required-data policy is never discarded.
-    let handle = ironplc_bridge::spawn_units_with_operations(
-        units,
-        device_specs,
-        mappings,
-        retain_config,
-        governance,
-        operations.clone(),
-    );
-    {
-        let mut controls = state.operation_controls.lock();
-        if let Some(operations) = operations {
-            controls.insert(project_name.clone(), operations);
-        } else {
-            controls.remove(&project_name);
-        }
-    }
-    state
-        .retain_controls
-        .lock()
-        .insert(project_name.clone(), handle.retain());
-    handle.retain().supervise(state.alarms.clone());
 
     // Record what kind of run this is so /api/runtime/status can label
     // the Monitor pane on a fresh page load (which would otherwise have
@@ -2776,7 +2782,48 @@ pub async fn run(
             Some(RunningInfo::Scheduled { programs })
         }
     };
-    launch_run(&state, project_name, handle, info);
+    // Stop is independent of the compile/drain gate. The final cancellation
+    // check, spawn and registration must be indivisible with respect to Stop.
+    let slot = state.program.lock();
+    check_cancelled()?;
+    {
+        let mut owner = state.telemetry_owner.write();
+        state
+            .run_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *state.last_snapshot.lock() = None;
+        if owner.as_deref() != Some(&project_name) {
+            state.historian.clear();
+        }
+        *state.alarms.lock() = ironplc_bridge::monitor::AlarmEngine::new(alarm_defs);
+        *owner = Some(project_name.clone());
+    }
+
+    // A declared RETAIN identity enables project-local persistence. Unconfigured
+    // IDE runs remain ephemeral; required-data policy is never discarded.
+    let handle = ironplc_bridge::spawn_units_with_operations(
+        units,
+        device_specs,
+        mappings,
+        retain_config,
+        governance,
+        operations.clone(),
+    );
+    {
+        let mut controls = state.operation_controls.lock();
+        if let Some(operations) = operations {
+            controls.insert(project_name.clone(), operations);
+        } else {
+            controls.remove(&project_name);
+        }
+    }
+    state
+        .retain_controls
+        .lock()
+        .insert(project_name.clone(), handle.retain());
+    handle.retain().supervise(state.alarms.clone());
+
+    launch_run(&state, slot, project_name, handle, info);
 
     Ok(Json(RunResponse { ok: true }))
 }
@@ -2813,9 +2860,12 @@ fn settle_fault(state: &AppState, run: &ironplc_bridge::ProgramHandle) {
         // Register teardown before releasing the slot lock: a concurrent
         // start must never see both an empty slot and an empty drain list.
         state.retire(run.clone());
+        state
+            .run_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = state.event_tx.send(AppEvent::Error(msg));
+        let _ = state.event_tx.send(AppEvent::Stopped);
     }
-    let _ = state.event_tx.send(AppEvent::Error(msg));
-    let _ = state.event_tx.send(AppEvent::Stopped);
 }
 
 /// Make a freshly spawned run the server's running program: clear the
@@ -2825,6 +2875,7 @@ fn settle_fault(state: &AppState, run: &ironplc_bridge::ProgramHandle) {
 /// one.
 fn launch_run(
     state: &AppState,
+    mut slot: parking_lot::MutexGuard<'_, Option<RunningProgram>>,
     project_name: String,
     handle: ironplc_bridge::ProgramHandle,
     info: Option<RunningInfo>,
@@ -2834,10 +2885,10 @@ fn launch_run(
     let last_snapshot_cache = state.last_snapshot.clone();
     let historian = state.historian.clone();
     let alarm_engine = state.alarms.clone();
-    // Fresh run wipes the prior error; if this run faults, the forwarder
-    // below refills it when the snapshot stream closes.
+    // Assign the generation and slot under the same lock. A late fault
+    // or Stop must never invalidate a replacement between these operations.
+    let telemetry_owner = state.telemetry_owner.clone();
     *state.last_error.lock() = None;
-
     let epoch = state
         .run_epoch
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -2846,6 +2897,7 @@ fn launch_run(
     let fault_state = state.clone();
     let fault_handle = handle.clone();
     let mut fault_rx = handle.fault_watch();
+    let owner = project_name.clone();
     let forward = async move {
         // Forward snapshots until the run ends. "Ends" cannot be seen on
         // the broadcast stream alone — this task and the program slot both
@@ -2857,6 +2909,25 @@ fn launch_run(
             tokio::select! {
                 res = rx.recv() => match res {
                     Ok(snap) => {
+                        let snap = std::sync::Arc::new(snap);
+                        // Compile the SSE frame once for all connected windows.
+                        // The bridge's sample and the cached snapshot keep the
+                        // existing wire shape. No serialization on headless runs.
+                        let event = if snapshot_event_tx.receiver_count() > 0 {
+                            #[derive(Serialize)]
+                            struct Frame<'a> {
+                                project: &'a str,
+                                #[serde(flatten)]
+                                event: AppEvent,
+                            }
+                            Event::default().json_data(Frame {
+                                project: &owner,
+                                event: AppEvent::Snapshot(snap.clone()),
+                            }).ok()
+                        } else {
+                            None
+                        };
+                        let _owner = telemetry_owner.read();
                         if run_epoch.load(std::sync::atomic::Ordering::SeqCst) != epoch {
                             break;
                         }
@@ -2864,11 +2935,9 @@ fn launch_run(
                         alarm_engine
                             .lock()
                             .note_snapshot(&snap, ironplc_bridge::monitor::wall_now_us());
-                        if snapshot_event_tx.receiver_count() > 0 {
-                            *last_snapshot_cache.lock() = Some(snap.clone());
-                            let _ = snapshot_event_tx.send(snap);
-                        } else {
-                            *last_snapshot_cache.lock() = Some(snap);
+                        *last_snapshot_cache.lock() = Some(snap);
+                        if let Some(event) = event {
+                            let _ = snapshot_event_tx.send((epoch, event));
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -2891,14 +2960,13 @@ fn launch_run(
         settle_fault(&fault_state, &fault_handle);
     };
 
-    state.program.lock().replace(RunningProgram {
+    slot.replace(RunningProgram {
         project_name,
         handle,
     });
-
     *state.running_info.lock() = info;
-
     let _ = state.event_tx.send(AppEvent::Started);
+    drop(slot);
 
     // Spawned only now, so that however soon the run faults (a VM can
     // fail to start before this function returns), the forwarder finds
@@ -2919,7 +2987,14 @@ pub async fn stop(
         crate::runtime_routes::origin_of(&headers).as_deref(),
         "stop".into(),
     );
-    if let Some(rp) = state.program.lock().take() {
+    let mut slot = state.program.lock();
+    state
+        .stop_generation
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if let Some(rp) = slot.take() {
+        state
+            .run_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         rp.handle.stop();
         state.retire(rp.handle);
     }
@@ -2965,12 +3040,10 @@ pub async fn events(
         Ok(event) => Event::default().json_data(&event).ok().map(Ok),
         Err(_) => None,
     });
-    let snapshots = TokioStreamExt::filter_map(BroadcastStream::new(snap_rx), |res| match res {
-        Ok(snap) => Event::default()
-            .json_data(AppEvent::Snapshot(snap))
-            .ok()
-            .map(Ok),
-        Err(_) => None,
+    let epoch = state.run_epoch.clone();
+    let snapshots = TokioStreamExt::filter_map(BroadcastStream::new(snap_rx), move |res| {
+        let (run, event) = res.ok()?;
+        (run == epoch.load(std::sync::atomic::Ordering::SeqCst)).then_some(Ok(event))
     });
     let live = futures_util::stream::select(structural, snapshots);
     let stream = FuturesStreamExt::chain(tokio_stream::iter(initial), live);
@@ -3703,7 +3776,13 @@ mod launch_run_tests {
             None,
             project::WriteGovernance::default(),
         );
-        launch_run(state, "p".into(), handle.clone(), None);
+        launch_run(
+            state,
+            state.program.lock(),
+            "p".into(),
+            handle.clone(),
+            None,
+        );
         handle
     }
 

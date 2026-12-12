@@ -1485,33 +1485,51 @@ fn ld_section_str(s: project::LdVarSection) -> &'static str {
 /// and also if the compiler panics on the source (logged at ERROR; see
 /// `list_or_empty_on_compiler_panic`).
 pub fn extract_variables(source: &str) -> Vec<VariableInfo> {
+    list_st_variables(source, |declarations| {
+        declarations
+            .iter()
+            .filter_map(|item| {
+                let vars = match item {
+                    LibraryElementKind::ProgramDeclaration(p) => &p.variables,
+                    LibraryElementKind::FunctionBlockDeclaration(fb) => &fb.variables,
+                    _ => return None,
+                };
+                Some(vars)
+            })
+            .flatten()
+            .filter_map(var_decl_to_info)
+            .collect()
+    })
+}
+
+/// Keep PROGRAM ownership for generated HMI bindings. An ST file may
+/// declare several programs and FB-local variables are not PLC tags.
+pub fn extract_program_variables(source: &str) -> Vec<(String, Vec<VariableInfo>)> {
+    list_st_variables(source, |declarations| {
+        declarations
+            .iter()
+            .filter_map(|item| match item {
+                LibraryElementKind::ProgramDeclaration(p) => Some((
+                    p.name.to_string(),
+                    p.variables.iter().filter_map(var_decl_to_info).collect(),
+                )),
+                _ => None,
+            })
+            .collect()
+    })
+}
+
+fn list_st_variables<T>(
+    source: &str,
+    list: impl FnOnce(&[LibraryElementKind]) -> Vec<T>,
+) -> Vec<T> {
     list_or_empty_on_compiler_panic("variables", || {
         let file_id = FileId::default();
-        // `allow_empty_var_blocks` mirrors the ironplc CLI flag. POU templates
-        // we ship intentionally start with empty VAR / VAR_INPUT / VAR_OUTPUT
-        // blocks — those should compile, not error.
         let options = parser_options();
-        let library = match ironplc_parser::parse_program(source, &file_id, &options) {
-            Ok(l) => l,
-            Err(_) => return vec![],
+        let Ok(library) = ironplc_parser::parse_program(source, &file_id, &options) else {
+            return vec![];
         };
-
-        let mut out: Vec<VariableInfo> = Vec::new();
-        for element in &library.elements {
-            let vars = match element {
-                LibraryElementKind::ProgramDeclaration(p) => Some(&p.variables),
-                LibraryElementKind::FunctionBlockDeclaration(fb) => Some(&fb.variables),
-                _ => None,
-            };
-            if let Some(vars) = vars {
-                for v in vars {
-                    if let Some(info) = var_decl_to_info(v) {
-                        out.push(info);
-                    }
-                }
-            }
-        }
-        out
+        list(&library.elements)
     })
 }
 

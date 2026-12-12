@@ -29,19 +29,26 @@ without `bind.on`) follow `bind.alarm` for quality, and row symbols (`indicator`
 Small glyphs use a question mark or clock. A current fault can be visible while
 its equipment state is unknown.
 
-Start from project truth, not from a blank page. `cs hmi generate overview`
-builds a deterministic 4-zone ISA-101 process overview — top alarm bar, an
-auto-synthesized Process Flow card when equipment variables are detected
-(inlet pump/valve → tank/vessel/mixer → outlet valve/motor/conveyor linked by
-orthogonal rounded animated `shape(polyline)` pipes + paired ISA-101 `analog`
-moving indicators), framed 3-column POU cards (command BOOLs as interactive
-switches, feedback BOOLs as indicators, numerics as value readouts, `*_sp`-named
-numerics as setpoint inputs with confirmed write actions), and a bottom dock
-carrying a Trend plus an Alarmlist (when `alarms.toml` defines alarms) and
-Operation panel (when `[operation]` is configured), with dynamic canvas height.
-It is deterministic for the same project; your job is the creative pass on top
-of it. If the screen already exists, generate returns 409 unless you pass
-`--force` — never force over a screen a human may have curated without asking.
+`cs hmi generate overview` builds a deterministic operator screen from
+PROGRAM instances, I/O metadata and alarms. The signal diagram pairs
+commands and feedback within each instance. Each arrow follows its own
+tag. A command alone leaves the equipment state unknown. Review the
+pairings before use. Draw material pipes only from a verified process
+diagram and use measured flow for their animation.
+
+The diagram highlights up to four machines, a vessel and three process
+values. Horizontal `analog` symbols show PV and SP together. The generator
+uses declared ranges or 0–100 for percentages. Unscaled tank readings
+omit fill and unscaled analog values omit the rail. Set `lo` and `hi` only
+when the normal band is known. Cards below contain PROGRAM and device
+tags, with editable controls for eligible commands and setpoints.
+Declared and mapped inputs are read-only. Trend, alarm list and operation
+panels appear when applicable. The Controls view keeps status indicators
+and hides diagram copies (`geometry: true` on indicators or text).
+See [the device-free loop example](../../../../examples/loop_overview).
+
+If the screen already exists, generate returns 409 unless you pass
+`--force`. Never force over a curated screen without asking.
 
 Before writing ops, run `cs get hmi/overview --etag-file overview.etag > overview.json`
 and review that document. `cs get hmi-symbols` prints the palette contract (each built-in symbol's
@@ -158,10 +165,11 @@ scoped per variable by the runtime, which applies the write and returns
 island never costs the operator the rest of the screen. Reconnect does not send
 an old confirmation or queue a retry. Navigation remains usable offline.
 
-In the IDE, attaching to a remote edge makes the canvas read-only: the stream is
-the edge's but writes are not proxied and would reach the local server runtime,
-so write controls render disabled and outstanding confirmations stop being
-confirmable. Navigation still works. The standalone panel is never in this state.
+An IDE canvas attached to an edge is read-only. Navigation works. Pending
+confirmations are cleared, and writes and alarm acknowledgements are disabled.
+Trends use only live edge snapshots. Alarm lists show a standing count from
+the edge status proxy when available. Use the standalone edge panel for
+stored history, alarm details and acknowledgement.
 
 The confirmed value stays exactly as displayed; pulse reset remains runtime-side.
 A document reload invalidates old controls/confirmations. These UI checks do not

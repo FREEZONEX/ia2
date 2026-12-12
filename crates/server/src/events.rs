@@ -5,7 +5,8 @@ use ts_rs::TS;
 /// Server-pushed event delivered over SSE (`GET /api/events`).
 ///
 /// Wire form is adjacently tagged JSON, e.g.
-/// `{"type":"snapshot","data":{...VarSnapshot...}}` or `{"type":"started"}`.
+/// `{"project":"demo","type":"snapshot","data":{...VarSnapshot...}}`
+/// or `{"type":"started"}`. The IDE adds the project in the frame envelope.
 ///
 /// Two roles share this stream:
 ///   1. Runtime telemetry: `Snapshot` / `Started` / `Stopped` / `Error`.
@@ -13,16 +14,14 @@ use ts_rs::TS;
 ///   2. Structural mutations: `Mutation` carries `{topic, detail}` and
 ///      drives cache invalidation + the toast surface in the IDE.
 ///
-/// Two roles on one stream because the cost (single broadcast channel +
-/// single SSE connection) is small and consumers filter trivially on
-/// `type`. Splitting only becomes worth it if structural mutations grow
-/// into something that subscribers want to receive without the runtime
-/// firehose attached.
+/// One SSE connection multiplexes two independent queues. Snapshots are
+/// replaceable, so slow readers skip to the latest one without evicting
+/// mutations or lifecycle events.
 #[derive(Debug, Clone, Serialize, TS)]
 #[ts(export)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum AppEvent {
-    Snapshot(VarSnapshot),
+    Snapshot(std::sync::Arc<VarSnapshot>),
     Started,
     Stopped,
     Error(String),

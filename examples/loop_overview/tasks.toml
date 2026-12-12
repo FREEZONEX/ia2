@@ -1,0 +1,9 @@
+[[tasks]]
+name = "process"
+interval_ms = 50
+priority = 1
+
+[[programs]]
+instance = "mixer"
+program = "mixer"
+task = "process"

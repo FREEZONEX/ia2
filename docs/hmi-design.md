@@ -241,11 +241,39 @@ which is how STRING variables reach a screen.
 `arrow` (end arrowhead on `line`/`polyline`), and `bind.flow` (animated
 directional flow streaks on process pipes), alongside the `ellipse` kind —
 enough free-form P&ID drawing to compose what the symbol library doesn't ship,
-without opening an arbitrary-SVG door. `POST /api/hmi/{path}/generate` uses
-these primitives directly to synthesize a 4-zone ISA-101 Process Overview
-(top alarm bar, auto-synthesized Process Flow mimic card with connected pipes
-and paired `analog` indicators, 3-column framed POU cards, and bottom
-Trend/Alarmlist/Operation dock with dynamic canvas height).
+without opening an arbitrary-SVG door.
+
+### Generated overviews
+
+`POST /api/hmi/{path}/generate` creates an alarm bar, a signal diagram when
+equipment or process values are recognized, a three-column grid of PROGRAM
+and device sections, and a footer with any available trend, alarm list and
+operation panel. The IDE includes the screen's original ETag in `If-Match`
+when regenerating. HTTP 412 preserves the newer screen and offers a reload.
+The canvas grows with the number of rows. Additional cards
+continue after 14 rows so later variables stay reachable. A small single
+program can group its controls, status and measurements side by side.
+
+The diagram highlights up to four equipment rows, one level vessel and
+three process values. It pairs tags by name within a single PROGRAM
+instance. A pump's command line follows `inlet_pump_cmd`, while its glyph
+and feedback line follow `inlet_pump_fb`. A command without feedback leaves
+the equipment state unknown. The arrows show signal activity. Draw material
+pipes only after verifying the plant connections and bind their flow to a
+measurement. Pipe motion stops when the scan or bound input becomes stale.
+
+A horizontal `analog` (`orientation: "h"`) shows the process value and its
+paired setpoint, with a scale only when both limits are supplied. Generated
+meters use a valid mapping range or 0–100 for percentages (`%` or a
+`_pct` suffix without another declared unit). An unscaled `tank`
+(`scaled: false`) shows the reading without an inferred fill. No alarm
+band is inferred from the range. A designer can set `lo` and `hi` explicitly.
+
+Indicators with `state_text: true` add ON/OFF alongside the state symbol.
+The Controls view keeps read-only status indicators visible. Diagram-only
+copies of indicators and their text headings use `geometry: true` to avoid
+duplicate readings in that view. The [device-free example](../examples/loop_overview)
+exercises separate command and feedback, a level alarm and setpoint changes.
 
 **The symbol library, round two.** Seven additions, each earning its place
 against a named competitor feature rather than padding the count: `analog`
@@ -254,7 +282,7 @@ shaded normal band, live pointer, setpoint tick), `bar` (linear fill, h/v),
 `led` (headline numeric on a quiet plate), `sparkline` (axis-less inline
 history), `pipe` (process line whose `flow` bind animates travel, sign =
 direction), `fan` (blades spin while running) and `conveyor` (stripes
-travel while running). Sixteen total.
+travel while running). Seventeen total.
 
 **Motion.** Kept slow and sparse: fan blades turn (2.4 s per revolution),
 flowing lines carry travel streaks and running conveyors move their cleats
@@ -353,26 +381,15 @@ Deploy ships `hmi/` with the project exactly as it ships `pous/` today.
 This is deferred to its own phase but designed now so nothing in the format
 assumes the IDE server.
 
-**Agent surface** — the reason the feature exists, in three layers. First,
-plumbing: screen CRUD rides the generic resource quartet (`cs ls hmi`,
-`cs get/set/rm hmi/<slug>`, `cs check hmi/<slug>`) — no dedicated noun
-commands. Second, generation: `cs hmi generate [--program P]
-[--level 2]` calls `POST /api/hmi/generate`, which builds a first-pass
-screen *deterministically* from project truth — every mapped variable gets a
-node chosen by type and direction (BOOL out → indicator/valve by name
-heuristics, REAL in → readout or setpoint pair, iomap devices group into
-sections, alarm-ish names(`*_hh`, `*_alm`, `fault*`) wire the alarmbar), laid
-out on the grid in sections. Deterministic generation gives any agent — and
-any human clicking a button — a correct, boring baseline in one call; the
-*creative* pass (an LLM agent restructuring toward the process topology,
-adding trends where dynamics matter, writing a faceplate flow) then edits
-the document through the same CRUD it already knows, exactly like it edits
-FBD JSON today. Third, feedback: the skill documents the loop the Pencil
-tool-face teaches — save, render `?hmi=slug` headless (agent-browser is
-already the house pattern), screenshot, self-review against the ISA-101
-checklist in the skill, iterate. A `symbols` catalog endpoint
-(`GET /api/hmi/symbols`, name + prop/bind contract per symbol) keeps the
-agent's knowledge of the palette in sync with the code instead of in prose.
+**Agent surface.** Use `cs ls hmi`, `cs get/set/rm hmi/<slug>` and
+`cs check hmi/<slug>` for screen documents. Run
+`cs hmi generate <slug> [--title T] [--force]` for a first pass.
+Review the actual tag names, ranges and proposed writes before use.
+The generator keeps declared inputs and mapped inputs read-only. It creates
+confirmed controls for writable command BOOLs and numeric setpoint names.
+Use `cs hmi op` to refine the layout and `cs get hmi-symbols`
+(`GET /api/hmi-symbols`) to inspect the palette. Verify both themes and
+the Controls view with live simulation data.
 
 ## Safety semantics
 
@@ -479,16 +496,19 @@ An unresolved or false enable binding refuses the write. A failed check displays
 a reason, sends no write and does not queue a retry. Navigation remains available
 offline; alarm acknowledgment is a separate path, unchanged by these checks.
 
-Before any of that, the canvas asks whether its host can deliver a write at
-all. In the IDE, attaching to a remote edge repoints the snapshot stream at that
-edge while `writeVariable` still posts to the project server's own runtime —
-there is no edge write proxy. Commanding a runtime the operator is not looking
-at, and that every live-state check was judged against a different snapshot
-from, is worse than refusing: the canvas goes read-only for the duration, the
-write controls render disabled, and an outstanding confirmation stops being
-confirmable. MonitorPane has refused in this state from the start ("Remote
-values · read only"). Navigation is not a write and stays usable, exactly as it
-does offline. The standalone panel is never in this state — it *is* the edge.
+An IDE canvas attached to a remote edge is read-only. Attaching or detaching
+clears pending confirmations, alarm rows and trend buffers. Screen navigation
+still works. The canvas never sends variable writes, operation requests or
+alarm acknowledgements to the local runtime while attached. A local run
+belonging to a different project also disables these controls.
+
+An attached IDE plots incoming edge snapshots only. Alarm bars and lists
+share a project-scoped `GET /api/edges/{name}/status` read every 10 seconds
+while displayed. The list shows the last reported standing count when
+available. A failed status request, a mismatched project or a reported loss
+of alarm evaluation makes the count unavailable. Use the edge's standalone
+panel for alarm details, acknowledgement and historical trends. The IDE
+does not backfill any of these from a local run.
 
 Confirmation freezes the displayed target value, including toggle direction,
 clamping and type. New live values do not silently replace that target. Only one

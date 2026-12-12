@@ -1,0 +1,7 @@
+[[alarms]]
+id = "level_high"
+variable = "tank_level_hh"
+condition = "gt"
+limit = 0.0
+severity = "high"
+message = "Tank level above 80%"

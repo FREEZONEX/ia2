@@ -219,9 +219,17 @@ fn print_runtime_status(status: &serde_json::Value) {
         .unwrap_or_default();
 
     let mut header = format!("running: {running}  mode: {mode_str}");
+    if let Some(owner) = status.get("running_project").and_then(|v| v.as_str()) {
+        header.push_str(&format!("  running_project: {owner}"));
+        if let Some(selected) = status.get("project").and_then(|v| v.as_str()) {
+            if owner != selected {
+                header.push_str(&format!("  selected: {selected} (different project)"));
+            }
+        }
+    }
     if let Some(info) = status.get("running_info") {
         match info.get("kind").and_then(|k| k.as_str()) {
-            Some("project") => header.push_str("  target: project"),
+            Some("project" | "scheduled") => header.push_str("  target: project"),
             Some("isolated") => {
                 let prog = info.get("program").and_then(|p| p.as_str()).unwrap_or("?");
                 header.push_str(&format!("  target: {prog}"));

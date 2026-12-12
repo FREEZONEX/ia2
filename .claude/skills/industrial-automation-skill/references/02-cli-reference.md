@@ -150,6 +150,17 @@ echoes, and rejects Output bindings to gear feedback (see 06).
 
 ### Run / debug (online)
 
+Pin `IA2_PROJECT` or use `cs --project NAME`. In local status, compare
+`running_project` with the selected `project` before acting. The IDE has one
+global run slot. A mismatched explicit project gets HTTP 409 on debug
+commands, snapshots, forces, history and alarms (including ack). After Stop
+the last frame is historical. A new run clears it. Local SSE snapshots have a
+top-level `project` next to `type` and `data`. Filter before consuming.
+
+`cs stop` targets the global local slot across windows, including pending
+starts. A Run cancelled by a later Stop returns 409. Do not automatically
+retry it. Check device feedback separately after shutdown.
+
 ```
 cs run [--program NAME [--file path.st]]  # tasks.toml schedule, or one PROGRAM
                                            # waits for device teardown, including late reconnects;
@@ -337,6 +348,13 @@ cs get hmi/overview --etag-file screen.etag > screen.json
 # Author ops.json from screen.json.
 cs hmi op overview --from ops.json --if-match @screen.etag --etag-file screen.etag
 ```
+
+Generated overviews pair equipment commands and feedback within each
+PROGRAM instance. Signal arrows do not imply physical flow. Check the
+suggested bindings and confirmed writes before using a generated screen.
+CLI `--force` replaces unconditionally. For guarded replacement, the HTTP
+`POST /api/hmi/{path}/generate` endpoint accepts `If-Match` with the original
+screen ETag and `{"force":true}`. A changed screen returns 412.
 
 CRUD is the quartet (`cs ls hmi`, `cs get/set/rm hmi/<slug>`); palette
 contract is `cs get hmi-symbols`. See `references/08-hmi.md`.

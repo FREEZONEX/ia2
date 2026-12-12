@@ -1,0 +1,31 @@
+description = "Simulated tank responds to a command and a setpoint change"
+
+[[steps]]
+expect = { var = "inlet_pump_fb", op = "is_true" }
+
+[[steps]]
+expect = { var = "tank_level_pct", op = "gt", value = 45.0 }
+
+[[steps]]
+set = { var = "inlet_pump_cmd", value = false }
+
+[[steps]]
+expect = { var = "inlet_pump_fb", op = "is_false" }
+
+[[steps]]
+set = { var = "tank_level_sp", value = 84.0 }
+
+[[steps]]
+set = { var = "inlet_pump_cmd", value = true }
+
+[[steps]]
+expect_alarm = { id = "level_high", active = true, within_ms = 10000 }
+
+[[steps]]
+set = { var = "tank_level_sp", value = 60.0 }
+
+[[steps]]
+expect_alarm = { id = "level_high", active = false, within_ms = 5000 }
+
+[[steps]]
+expect_never = { var = "inlet_pump_fb", op = "is_true", during_ms = 500 }
