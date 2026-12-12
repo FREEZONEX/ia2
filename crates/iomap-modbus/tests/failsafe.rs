@@ -234,6 +234,7 @@ enum WriteReply {
     Accept,
     Reject,
     Disconnect,
+    WrongEcho,
     HoldOrdinary {
         received: Arc<Notify>,
         release: Arc<Notify>,
@@ -279,6 +280,10 @@ async fn faulting_slave(
                         WriteReply::Accept => pdu,
                         WriteReply::Reject => vec![0x86, 2], // Illegal data address
                         WriteReply::Disconnect => break,
+                        WriteReply::WrongEcho => {
+                            pdu[2] ^= 1;
+                            pdu
+                        }
                         WriteReply::HoldOrdinary { received, release } => {
                             if value != 0 {
                                 received.notify_one();
@@ -415,6 +420,19 @@ async fn inhibition_allows_the_admitted_write_to_finish_but_discards_queued_writ
         *writes.lock().unwrap(),
         vec![(0, 10), (0, 0), (1, 0), (2, 0)]
     );
+    device.shutdown().await.unwrap();
+    peer.await.unwrap();
+}
+
+/// A normal-looking FC06 reply for another address is not confirmation.
+#[tokio::test]
+async fn wrong_echo_does_not_confirm_a_safe_write() {
+    use WriteReply::*;
+    let (mut device, writes, peer) = faulting_slave([WrongEcho, Accept, Accept]).await;
+    let err = device.enter_failsafe().await.unwrap_err();
+    assert!(matches!(err, IoError::Transport(_)), "{err:?}");
+    assert!(err.to_string().contains("acknowledgement"));
+    assert_eq!(*writes.lock().unwrap(), [(0, 0)]);
     device.shutdown().await.unwrap();
     peer.await.unwrap();
 }

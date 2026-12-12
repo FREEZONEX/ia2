@@ -1,0 +1,148 @@
+//! Single owner for Modbus request timing and acknowledgement checks.
+//! The same link serves the seed, periodic reads, output batches and stop.
+
+use super::{establish, request_timeout, ModbusConfig, XferError};
+use iocore::IoError;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::time::Instant;
+use tokio_modbus::{
+    client::{Client, Context},
+    ExceptionCode, Request, Response,
+};
+
+pub(super) struct Link {
+    context: Context,
+    timeout: Duration,
+    settle: Duration,
+    next_request: Instant,
+    pub(super) batch_coils: bool,
+    pub(super) batch_registers: bool,
+    mask_write: bool,
+}
+
+impl Link {
+    pub(super) async fn connect(config: &ModbusConfig) -> Result<Self, IoError> {
+        let timeout = request_timeout(config);
+        let context = establish(&config.transport, config.slave_id, timeout).await?;
+        Ok(Self {
+            context,
+            timeout,
+            settle: Duration::from_millis(config.inter_frame_delay_ms.unwrap_or(0).into()),
+            next_request: Instant::now(),
+            batch_coils: true,
+            batch_registers: true,
+            mask_write: true,
+        })
+    }
+
+    /// `inhibit` is supplied only for ordinary output operations, including
+    /// all frames in a fallback. Never admit a queued write after a stop
+    /// arrived during the turnaround delay.
+    pub(super) async fn request(
+        &mut self,
+        req: Request<'_>,
+        inhibit: Option<&AtomicBool>,
+    ) -> Result<Response, XferError> {
+        if !self.settle.is_zero() && Instant::now() < self.next_request {
+            tokio::time::sleep_until(self.next_request).await;
+        }
+        if inhibit.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(XferError::Inhibited);
+        }
+        // Only borrowed payloads are used for multi-writes, so cloning
+        // retains the echo fields without copying a frame's worth of data.
+        let result = tokio::time::timeout(self.timeout, self.context.call(req.clone())).await;
+        if !self.settle.is_zero() {
+            self.next_request = Instant::now() + self.settle;
+        }
+        let response = match result {
+            Err(_) => {
+                return Err(XferError::Transport(format!(
+                    "FC{:02} request timed out after {}ms",
+                    req.function_code().value(),
+                    self.timeout.as_millis()
+                )))
+            }
+            Ok(Err(e)) => return Err(XferError::Transport(e.to_string())),
+            Ok(Ok(Err(code))) => {
+                return Err(XferError::Exception(
+                    code,
+                    format!(
+                        "modbus exception: {code} (FC{:02})",
+                        req.function_code().value()
+                    ),
+                ))
+            }
+            Ok(Ok(Ok(response))) => response,
+        };
+
+        // tokio-modbus 0.17's Reader/Writer helpers check quantities and
+        // echoes only with debug_assert. Enforce the same contract in
+        // release, without panicking in debug or counting a wrong echo
+        // as a successful write. A bad reply can indicate a stale frame.
+        let valid = match (&req, &response) {
+            (Request::ReadCoils(_, n), Response::ReadCoils(bits))
+            | (Request::ReadDiscreteInputs(_, n), Response::ReadDiscreteInputs(bits)) => {
+                bits.len() == usize::from(*n).next_multiple_of(8)
+            }
+            (Request::ReadHoldingRegisters(_, n), Response::ReadHoldingRegisters(values))
+            | (Request::ReadInputRegisters(_, n), Response::ReadInputRegisters(values)) => {
+                values.len() == usize::from(*n)
+            }
+            (Request::WriteSingleCoil(a, v), Response::WriteSingleCoil(b, w)) => a == b && v == w,
+            (Request::WriteSingleRegister(a, v), Response::WriteSingleRegister(b, w)) => {
+                a == b && v == w
+            }
+            (Request::WriteMultipleCoils(a, v), Response::WriteMultipleCoils(b, n)) => {
+                a == b && v.len() == usize::from(*n)
+            }
+            (Request::WriteMultipleRegisters(a, v), Response::WriteMultipleRegisters(b, n)) => {
+                a == b && v.len() == usize::from(*n)
+            }
+            (Request::MaskWriteRegister(a, x, y), Response::MaskWriteRegister(b, u, v)) => {
+                a == b && x == u && y == v
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(XferError::Transport(format!(
+                "FC{:02} response length or write acknowledgement does not match request",
+                req.function_code().value()
+            )));
+        }
+        Ok(response)
+    }
+
+    /// FC22 lets the slave preserve unrelated bits atomically. Older
+    /// devices may only offer FC03+FC06. In that case read the live word
+    /// immediately before writing it, never a past poll or a guessed zero.
+    pub(super) async fn masked_write(
+        &mut self,
+        address: u16,
+        and_mask: u16,
+        or_mask: u16,
+        inhibit: Option<&AtomicBool>,
+    ) -> Result<(), XferError> {
+        if self.mask_write {
+            let req = Request::MaskWriteRegister(address, and_mask, or_mask);
+            match self.request(req, inhibit).await {
+                Ok(_) => return Ok(()),
+                Err(XferError::Exception(ExceptionCode::IllegalFunction, _)) => {
+                    self.mask_write = false
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let response = self
+            .request(Request::ReadHoldingRegisters(address, 1), inhibit)
+            .await?;
+        let Response::ReadHoldingRegisters(words) = response else {
+            unreachable!("request validated the reply")
+        };
+        let value = (words[0] & and_mask) | (or_mask & !and_mask);
+        self.request(Request::WriteSingleRegister(address, value), inhibit)
+            .await?;
+        Ok(())
+    }
+}

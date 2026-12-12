@@ -1,5 +1,5 @@
-//! Tiny in-memory Modbus TCP slave for end-to-end demos. 256 coils, 256
-//! discrete inputs, 256 holding registers, 256 input registers, all zeroed.
+//! Tiny in-memory Modbus TCP slave for end-to-end demos. 1024 coils, 1024
+//! discrete inputs, 1024 holding registers, 1024 input registers, all zeroed.
 //! Out-of-range addresses return zeros rather than exceptions to keep the
 //! demo forgiving.
 
@@ -79,6 +79,13 @@ impl DemoSlave {
                     *r = value;
                 }
                 Ok(Response::WriteSingleRegister(addr, value))
+            }
+            Request::MaskWriteRegister(addr, and_mask, or_mask) => {
+                let mut regs = self.holding_registers.lock().unwrap();
+                if let Some(word) = regs.get_mut(usize::from(addr)) {
+                    *word = (*word & and_mask) | (or_mask & !and_mask);
+                }
+                Ok(Response::MaskWriteRegister(addr, and_mask, or_mask))
             }
             Request::WriteMultipleCoils(addr, values) => {
                 let mut coils = self.coils.lock().unwrap();

@@ -635,9 +635,9 @@ pub struct ModbusChannel {
     #[ts(optional)]
     pub scale: Option<ModbusScaling>,
     /// Optional bit index (`0..=15`) within a 16-bit Holding/Input register.
-    /// Reads extract `(word >> bit) & 1` as `BOOL`; writes perform a masked
-    /// read-modify-write against the register's shadow word so independent
-    /// `BOOL` outputs can share a packed DO/control word.
+    /// Reads extract `(word >> bit) & 1` as `BOOL`. Writes use FC22, or
+    /// a fresh FC03 followed by FC06 if FC22 returns Illegal Function.
+    /// The two-request fallback requires exclusive ownership of the word.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub bit: Option<u8>,
