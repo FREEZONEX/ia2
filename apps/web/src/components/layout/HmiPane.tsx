@@ -13,19 +13,13 @@ import { ExternalLink, Hand, MousePointerClick, RefreshCw, ShieldAlert } from "@
 
 import { HmiCanvas, type CanvasMode } from "@/components/hmi/HmiCanvas"
 import { HmiInspector, HmiPalette } from "@/components/hmi/HmiEditorPanel"
-import { HmiHostProvider, type HmiHost } from "@/components/hmi/host"
+import { HmiHostProvider } from "@/components/hmi/host"
+import { ideHmiHost } from "@/components/hmi/ide-host"
 import {
-  ackRuntimeAlarm,
-  apiFetch,
   checkHmi,
   documentVersion,
-  fetchHmi,
   fetchProjectVariables,
-  fetchRuntimeAlarms,
-  fetchRuntimeHistory,
-  fetchRuntimeStatus,
   generateHmi,
-  writeVariable,
 } from "@/lib/api"
 import { findNode } from "@/lib/hmi-document"
 import { PaneHeader } from "@/components/ui/pane-header"
@@ -35,7 +29,6 @@ import { cn } from "@/lib/utils"
 import { useHmiMutation } from "@/state/hmi-live"
 import { hmiEditsFor, useHmiEdits } from "@/state/hmi-edit"
 import { useRuntime } from "@/state/runtime"
-import { outputLatchMessage } from "@/lib/output-latch"
 import type { HmiDoc } from "@/types/generated/HmiDoc"
 import type { HmiIssue } from "@/types/generated/HmiIssue"
 import type { HmiNode } from "@/types/generated/HmiNode"
@@ -62,7 +55,8 @@ function HmiScreenPane({ draftKey, project, path, mode, onModeChange }: {
   mode: CanvasMode
   onModeChange: (mode: CanvasMode) => void
 }) {
-  const { selectHmi, attached } = useRuntime()
+  const { selectHmi, attached, runningProject } = useRuntime()
+  const otherProject = !attached && runningProject && runningProject !== project ? runningProject : null
   const screen = useMemo(() => ({ project, path }), [project, path])
   const [edits] = useState(() => hmiEditsFor(draftKey, screen))
   const draft = useHmiEdits(edits)
@@ -72,6 +66,7 @@ function HmiScreenPane({ draftKey, project, path, mode, onModeChange }: {
   const [issues, setIssues] = useState<HmiIssue[]>([])
   const [issuesOpen, setIssuesOpen] = useState(false)
   const [generating, setGenerating] = useState(false)
+  const [generationError, setGenerationError] = useState<string | null>(null)
   const [variables, setVariables] = useState<string[]>([])
   const [checkError, setCheckError] = useState<string | null>(null)
   const mutation = useHmiMutation(project)
@@ -86,48 +81,13 @@ function HmiScreenPane({ draftKey, project, path, mode, onModeChange }: {
     }
   }, [])
 
-  // The IDE-side host: documents and writes go through the project
-  // server; nav switches the workbench's active screen. The standalone
-  // edge panel provides its own implementation of this seam.
-  const host = useMemo<HmiHost>(
-    () => ({
-      // Attached to an edge, the canvas below is rendering the EDGE's snapshot
-      // stream while `writeVariable` still posts to this server's own runtime
-      // — there is no edge write proxy. Refuse rather than command a runtime
-      // the operator is not looking at; MonitorPane has always done the same.
-      writesBlocked: attached
-        ? "Attached to a remote edge — values are the edge's, writes are not proxied; read-only"
-        : null,
-      fetchDoc: () => fetchHmi(screen),
-      operationFetch: (input, init) => apiFetch(input, init, screen.project),
-      write: writeVariable,
-      nav: (target) => void selectHmi(target),
-      runtimeState: async () => {
-        const s = await fetchRuntimeStatus()
-        const latch = outputLatchMessage(s)
-        // mode rides along so a paused scan loop doesn't show as a
-        // green "Running" in the canvas alarmbar. unhealthyDevices does
-        // the same job for a dead fieldbus: the scan loop keeps running
-        // and every value keeps updating, so without this the IDE's
-        // alarmbar shows a calm green plant while the bus is down —
-        // the standalone edge panel has always shown it.
-        return {
-          running: s.running && !latch,
-          retainProblem: s.retain?.attention ?? null,
-          alarm: [s.last_error, latch].filter(Boolean).join(". ") || null,
-          mode: s.mode?.kind,
-          scanPeriodMs: s.scan_period_ms,
-          unhealthyDevices: s.device_health
-            .filter((d) => !d.healthy)
-            .map((d) => d.name),
-        }
-      },
-      history: (vars, stepMs) => fetchRuntimeHistory(vars, { stepMs }),
-      alarms: fetchRuntimeAlarms,
-      ackAlarm: ackRuntimeAlarm,
-    }),
-    [selectHmi, attached, screen],
+  const host = useMemo(
+    () => ideHmiHost(screen, target => void selectHmi(target), attached?.name, otherProject),
+    [selectHmi, attached, screen, otherProject],
   )
+  // Drop the previous connection's traces, pending actions and alarm list
+  // synchronously on attach/detach. Keep the document's edit session above.
+  const sourceKey = JSON.stringify([attached?.name, attached?.localPort, otherProject])
 
   const beginMove = (base: HmiDoc, node: HmiNode) => (x: number, y: number) => {
     const op = { op: "update_node", id: node.id, patch: { x, y } } as const
@@ -154,8 +114,9 @@ function HmiScreenPane({ draftKey, project, path, mode, onModeChange }: {
     })
   }
 
+  const hasDraft = draft.saving || draft.pending.length > 0 || draft.fields.size > 0
   const regenerateScreen = async () => {
-    if (generating) return
+    if (generating || hasDraft || !doc) return
     if (
       !confirm(
         `Regenerate "${path}" from the project's POUs, iomap, and alarms? Current layout edits on this screen will be replaced.`,
@@ -164,14 +125,13 @@ function HmiScreenPane({ draftKey, project, path, mode, onModeChange }: {
       return
     }
     setGenerating(true)
-    setCheckError(null)
+    setGenerationError(null)
     try {
-      await generateHmi(path, { force: true, title: doc?.title, project })
-      edits.discard()
+      await generateHmi(path, { force: true, title: doc.title, project, base: doc })
       setSelected(null)
       setReloads((v) => v + 1)
     } catch (error) {
-      setCheckError(`Regenerate failed: ${String(error)}`)
+      setGenerationError(`Regenerate failed: ${String(error)}`)
     } finally {
       setGenerating(false)
     }
@@ -230,15 +190,15 @@ function HmiScreenPane({ draftKey, project, path, mode, onModeChange }: {
           <Button
             size="sm"
             variant="outline"
-            disabled={generating || draft.saving}
+            disabled={generating || hasDraft || !doc}
             onClick={() => void regenerateScreen()}
-            title="Synthesize an ISA-101 process flow overview from project POUs, iomap, and alarms"
+            title={hasDraft ? "Save or discard pending edits first" : "Generate a signal overview from programs, I/O mappings and alarms"}
           >
             <RefreshCw className={cn("size-3.5", generating && "animate-spin")} />
             Generate
           </Button>
         )}
-        <a
+        {!host.writesBlocked && <a
           href={`/hmi/${encodeURIComponent(path)}`}
           target="_blank"
           rel="noopener noreferrer"
@@ -247,12 +207,17 @@ function HmiScreenPane({ draftKey, project, path, mode, onModeChange }: {
         >
           <ExternalLink className="size-3.5" />
           Panel
-        </a>
-        <ModeSwitch mode={mode} onChange={(next) => {
+        </a>}
+        <ModeSwitch mode={mode} readOnly={!!host.writesBlocked} onChange={(next) => {
           onModeChange(next)
           setSelected(next === "arrange" ? draft.fields.values().next().value?.nodeId ?? null : null)
         }} />
       </div>} />
+      {host.writesBlocked && (
+        <div role="status" className="shrink-0 border-b border-border px-4 py-2 text-xs text-warn">
+          {host.writesBlocked}{attached && " · Live trends only · Alarm details unavailable"}
+        </div>
+      )}
       {issuesOpen && issues.length > 0 && (
         <div className="max-h-36 overflow-auto border-b border-border bg-secondary/40 px-4 py-2 text-xs">
           <ul className="space-y-1">
@@ -277,6 +242,15 @@ function HmiScreenPane({ draftKey, project, path, mode, onModeChange }: {
               </li>
             ))}
           </ul>
+        </div>
+      )}
+      {generationError && (
+        <div role="alert" className="flex items-center gap-3 border-b border-border px-4 py-2 text-xs text-destructive">
+          {generationError}
+          <Button size="sm" variant="outline" onClick={() => {
+            setGenerationError(null)
+            setReloads((value) => value + 1)
+          }}>Reload to review</Button>
         </div>
       )}
       {checkError && <div role="alert" className="border-b border-border px-4 py-2 text-xs text-destructive">{checkError}</div>}
@@ -320,7 +294,7 @@ function HmiScreenPane({ draftKey, project, path, mode, onModeChange }: {
       <div className="ia2-hmi-workarea min-h-0 flex-1">
         <div className="ia2-hmi-panes flex h-full min-h-0">
           <div className="min-h-0 min-w-0 flex-1">
-            <HmiHostProvider value={host}>
+            <HmiHostProvider key={sourceKey} value={host}>
               <HmiCanvas
                 project={project}
                 path={path}
@@ -352,9 +326,11 @@ function HmiScreenPane({ draftKey, project, path, mode, onModeChange }: {
 
 function ModeSwitch({
   mode,
+  readOnly,
   onChange,
 }: {
   mode: CanvasMode
+  readOnly: boolean
   onChange: (m: CanvasMode) => void
 }) {
   const btn = (m: CanvasMode, icon: React.ReactNode, label: string) => (
@@ -366,8 +342,8 @@ function ModeSwitch({
       onClick={() => onChange(m)}
       title={
         m === "operate"
-          ? "Operate: actions are live; layout is locked"
-          : "Arrange: drag elements (snap to grid); actions are inert"
+          ? readOnly ? "View live feedback and navigate this screen" : "Use live controls with layout locked"
+          : "Arrange elements on the grid with actions disabled"
       }
     >
       {icon}
@@ -376,7 +352,7 @@ function ModeSwitch({
   )
   return (
     <div className="flex items-center gap-1 rounded-md border border-border p-0.5" role="group" aria-label="HMI mode">
-      {btn("operate", <MousePointerClick className="size-3" />, "Operate")}
+      {btn("operate", <MousePointerClick className="size-3" />, readOnly ? "View" : "Operate")}
       {btn("arrange", <Hand className="size-3" />, "Arrange")}
     </div>
   )

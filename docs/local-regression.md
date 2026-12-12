@@ -109,7 +109,8 @@ and debug binaries in `target/debug`. The gate honors `CARGO_TARGET_DIR`.
   response and the client's initialized notification in `workbench.log`.
   The server loads its sibling `lsp-launcher`. The journey then takes an
   editor draft across the navigation breakpoint, saves a renamed task
-  instance, and runs, pauses and stops the schedule.
+  instance, and runs, pauses and stops the schedule. A second project
+  window checks that the global Stop action names the running project.
 - `pnpm --dir apps/web test:hmi-hosts` uses the same screen in the IDE and
   standalone HMI. Its loopback gateway controls snapshot delivery for
   stale feedback, same-stream recovery and connection or run changes. The
@@ -126,6 +127,24 @@ asset fingerprints, screen geometry, write requests and readback. Missing
 browsers, missing libraries and failed assertions return a nonzero step
 status and fail the selected gate. Later steps are marked `NOT_RUN` in
 `summary.json` if an earlier step failed.
+
+### Optional performance comparisons
+
+After the release build, run on an idle host with the same power settings.
+Both checks start private loopback processes and use device-free projects.
+
+```sh
+python3 scripts/measure-scan.py --binary target/release/ia2-runtime --seconds 5 --period-ms 1 2 5
+pnpm --dir apps/web test:monitor-load
+```
+
+For an older package, pass its absolute server and Web paths followed by
+`--measure-only` to `test:monitor-load`. The WebKit run scrolls 1,000 changing
+variables for 2.5 seconds and reports frame intervals and mounted rows.
+The current build also checks a focused draft, filtering and the read-only
+stopped frame. Compare like-for-like measurements across repeated runs.
+The scan check reports observed cadence and misses. Neither measurement
+establishes a real-time guarantee or a fieldbus round-trip budget.
 
 ### Shared operator operations in WebKit
 

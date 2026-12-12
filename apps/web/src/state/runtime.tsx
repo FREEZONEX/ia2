@@ -250,6 +250,8 @@ type AppState = {
   // useConnected() instead of through this context, so snapshot ticks
   // don't re-render every context consumer.
   isRunning: boolean
+  /** Owner of the local runtime. Never derive it from the active project. */
+  runningProject: string | null
   /** What the runtime is currently executing — see `RunningInfo`. */
   running: RunningInfo
 
@@ -391,23 +393,25 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const [isRunning, setIsRunning] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const clearError = useCallback(() => setError(null), [])
-  // What's actually executing right now. Tracked client-side because
-  // the bridge's `started` SSE event doesn't carry program names — the
-  // call site (ProgramPane Run vs TasksPane Run) is the source of truth
-  // for whether this is an ad-hoc isolated run or the full tasks.toml
-  // schedule. Cleared on stop / SSE `stopped` so we don't leave a stale
-  // "running ..." pill after the program exits.
+  const [runningProject, setRunningProject] = useState<string | null>(null)
   const [running, setRunning] = useState<RunningInfo>(null)
 
   const esRef = useRef<EventSource | null>(null)
+  const reconcileLocal = useRef<(() => void) | null>(null)
 
   const selectPouRef = useRef<((path: string) => Promise<void>) | null>(null)
   const displayedProjectRef = useRef<string | null>(null)
-  useEffect(() => {
-    displayedProjectRef.current = project?.name ?? null
-  }, [project?.name])
+  useLayoutEffect(() => {
+    const name = project?.name ?? null
+    if (displayedProjectRef.current === name) return
+    displayedProjectRef.current = name
+    liveFeedStore.setSnapshot(null)
+    if (name) reconcileLocal.current?.()
+  }, [project])
 
   const clearEditorState = useCallback(() => {
+    ++tasksRevisionRef.current
+    ++iomapRevisionRef.current
     ++pouSelectionRef.current
     ++navSeqRef.current
     finishOpeningPou()
@@ -429,6 +433,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     setAttached(null)
     setIsRunning(false)
     setRunning(null)
+    setRunningProject(null)
     liveFeedStore.setSnapshot(null)
   }, [clearEditorState])
 
@@ -557,19 +562,12 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       try {
         const tree = await fetchProject()
         loadedProject = true
+        // Pin a window opened at / before another client can change the
+        // server's active-project fallback for subsequent requests.
+        if (tree && !currentProject()) selectWindowProject(tree.name)
         setProject(tree)
         if (!tree) {
           await refreshProjects()
-        }
-        // Recover running state from the server in case a program was
-        // started before this page loaded. Without this, a hard reload
-        // would leave the Monitor header blank even though the bridge
-        // is happily streaming snapshots, because the SSE `started`
-        // event already fired and we missed it.
-        const status = await fetchRuntimeStatus()
-        if (status.running) {
-          setIsRunning(true)
-          if (status.running_info) setRunning(runningFromWire(status.running_info))
         }
       } catch (e) {
         if (!loadedProject) setProjectListError(String(e))
@@ -624,27 +622,50 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     // a status response sampled before a stop or a newer started event.
     let runGeneration = 0
     let openedOnce = false
+    // Mount, attach/detach, external starts and SSE reconnections all use
+    // the same revision guard. A late GET cannot undo a newer stop.
+    let retry: ReturnType<typeof setTimeout> | undefined
+    const reconcile = () => {
+      clearTimeout(retry)
+      const generation = ++runGeneration
+      const feed = liveFeedStore.getGeneration()
+      void fetchRuntimeStatus().then((status) => {
+        if (esRef.current !== es || generation !== runGeneration) return
+        setIsRunning(!!status.running)
+        setRunningProject(status.running ? status.running_project ?? null : null)
+        setRunning(status.running && status.running_info ? runningFromWire(status.running_info) : null)
+        liveFeedStore.setScanPeriodMs(status.scan_period_ms, feed)
+        if (!status.running || (status.running_project && status.running_project !== displayedProjectRef.current)) {
+          liveFeedStore.setSnapshot(null)
+        }
+      }).catch(() => {
+        // A healthy event stream can outlive a transient status failure.
+        if (esRef.current !== es || generation !== runGeneration) return
+        retry = setTimeout(() => {
+          if (esRef.current === es && generation === runGeneration) reconcile()
+        }, 1500)
+      })
+    }
+    if (!attached) {
+      reconcileLocal.current = reconcile
+      reconcile()
+    }
     es.onopen = () => {
+      if (esRef.current !== es) return
       liveFeedStore.setConnected(true)
       if (attached) {
         // Edge runtime has no "started" event — the tunnel coming up is
         // good enough; the program has been running on the edge for a
         // while already.
         setIsRunning(true)
+        setRunningProject(null)
         setRunning({ kind: "remote", edge: attached.name })
         setError(null)
-      } else if (openedOnce) {
-        // Reconnected after a drop or backend restart — reconcile running
-        // status, project tree, iomap, and tasks so missed SSE events never
-        // leave the UI out of sync.
-        const generation = ++runGeneration
-        void fetchRuntimeStatus()
-          .then((status) => {
-            if (esRef.current !== es || generation !== runGeneration) return
-            setIsRunning(!!status.running)
-            setRunning(status.running && status.running_info ? runningFromWire(status.running_info) : null)
-          })
-          .catch(() => {})
+      } else {
+        // A start can land in the gap between the initial GET and SSE open.
+        reconcile()
+      }
+      if (!attached && openedOnce) {
         void refreshProjectRef.current()
         const ioRev = ++iomapRevisionRef.current
         void fetchIomap()
@@ -658,43 +679,41 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       openedOnce = true
     }
     es.onerror = () => {
+      if (esRef.current !== es) return
+      ++runGeneration
+      setRunningProject(null)
       liveFeedStore.setConnected(false)
       if (!attached) agentActivityStore.clear()
     }
     es.onmessage = (msg) => {
+      if (esRef.current !== es) return
       try {
         if (attached) {
           // Edge runtime: payload is a VarSnapshot directly.
           const snap = JSON.parse(msg.data) as VarSnapshot
           liveFeedStore.setSnapshot(snap)
         } else {
-          const ev = JSON.parse(msg.data) as AppEvent
+          const ev = JSON.parse(msg.data) as AppEvent & { project?: string }
           switch (ev.type) {
             case "snapshot":
+              // Local SSE is shared across projects. Filter before the
+              // Monitor, diagrams, I/O and HMI can consume another run.
+              if (ev.project && ev.project !== displayedProjectRef.current) break
               liveFeedStore.setSnapshot(ev.data)
               break
             case "started": {
-              const generation = ++runGeneration
               setIsRunning(true)
+              setRunningProject(null)
               setRunning(null)
               liveFeedStore.setSnapshot(null)
               setError(null)
-              // The event carries no payload; the server records what it
-              // started before announcing it. Without this, a run started
-              // anywhere else — an agent's `cs run`, another window — left
-              // `running` empty: a blank Monitor header, and graphical
-              // editors unable to tell which program's values they show.
-              void fetchRuntimeStatus()
-                .then((status) => {
-                  if (esRef.current !== es || generation !== runGeneration || !status.running || !status.running_info) return
-                  setRunning(runningFromWire(status.running_info))
-                })
-                .catch(() => {})
+              reconcile()
               break
             }
             case "stopped":
               ++runGeneration
               setIsRunning(false)
+              setRunningProject(null)
               setRunning(null)
               liveFeedStore.setSnapshot(null)
               break
@@ -729,7 +748,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       }
     }
     return () => {
+      clearTimeout(retry)
       es.close()
+      reconcileLocal.current = null
       esRef.current = null
       liveFeedStore.setConnected(false)
       liveFeedStore.setSnapshot(null)
@@ -1007,34 +1028,38 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     setError(null)
     try {
       const info = await apiCreateProject(name)
+      const tree = await fetchProject(info.name)
+      if (!tree) throw new Error("Project closed before it could be opened.")
+      // Switch the transport, project header and rendered tree together.
+      if (attached) void apiDetachEdge(attached.name).catch(() => {})
+      clearProjectState()
       selectWindowProject(info.name)
-      ++pouSelectionRef.current
-      const tree = await fetchProject()
-      clearEditorState()
       setProject(tree)
       return true
     } catch (e) {
       setError(String(e))
       return false
     }
-  }, [confirmDiscard, clearEditorState])
+  }, [confirmDiscard, clearProjectState, attached])
 
   const openProject = useCallback(async (path: string): Promise<boolean> => {
     if (!await confirmDiscard()) return false
     setError(null)
     try {
       const info = await apiOpenProject(path)
+      const tree = await fetchProject(info.name)
+      if (!tree) throw new Error("Project closed before it could be opened.")
+      // Switch the transport, project header and rendered tree together.
+      if (attached) void apiDetachEdge(attached.name).catch(() => {})
+      clearProjectState()
       selectWindowProject(info.name)
-      ++pouSelectionRef.current
-      const tree = await fetchProject()
-      clearEditorState()
       setProject(tree)
       return true
     } catch (e) {
       setError(String(e))
       return false
     }
-  }, [confirmDiscard, clearEditorState])
+  }, [confirmDiscard, clearProjectState, attached])
 
   const closeProject = useCallback(async () => {
     if (!await confirmDiscard()) return
@@ -1141,7 +1166,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     async (device: Device) => {
       setError(null)
       try {
+        const owner = currentProject()
         const saved = await apiUpdateDevice(device.name, device)
+        if (owner !== currentProject() || owner !== displayedProjectRef.current) return
         setCurrentDevice(withDocumentVersion(device, saved))
         await refreshProject()
       } catch (e) {
@@ -1156,7 +1183,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     async (next: IoMap) => {
       setError(null)
       try {
+        const owner = currentProject()
         const saved = await apiUpdateIomap(next)
+        if (owner !== currentProject() || owner !== displayedProjectRef.current) return
         setIomap(withDocumentVersion(next, saved))
         await refreshProject()
       } catch (e) {
@@ -1171,7 +1200,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     async (next: Tasks) => {
       setError(null)
       try {
+        const owner = currentProject()
         const saved = await apiUpdateTasks(next)
+        if (owner !== currentProject() || owner !== displayedProjectRef.current) return
         setTasks(withDocumentVersion(next, saved))
         await refreshProject()
       } catch (e) {
@@ -1421,13 +1452,22 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const attachEdgeAction = useCallback(async (name: string) => {
     setError(null)
     try {
+      const owner = currentProject()
+      if (!owner) return
       // If another edge is currently attached, detach IT first so we never
       // leak orphaned SSH tunnels server-side.
       if (attached && attached.name !== name) {
-        await apiDetachEdge(attached.name).catch(() => {})
+        await apiDetachEdge(attached.name, owner).catch(() => {})
       }
-      await apiDetachEdge(name).catch(() => {})
-      const info = await apiAttachEdge(name)
+      await apiDetachEdge(name, owner).catch(() => {})
+      if (owner !== currentProject()) return
+      const info = await apiAttachEdge(name, owner)
+      if (owner !== currentProject()) {
+        void apiDetachEdge(name, owner).catch(() => {})
+        return
+      }
+      reconcileLocal.current = null
+      liveFeedStore.setSnapshot(null)
       setAttached({ name, localPort: info.local_port })
     } catch (e) {
       setError(String(e))
@@ -1442,24 +1482,20 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       setError(String(e))
     }
     setAttached(null)
-    // Detaching returns us to the local bridge — reconcile whether a local
-    // program is already running instead of leaving the Monitor blank.
+    setRunningProject(null)
     setRunning(null)
     setIsRunning(false)
-    void fetchRuntimeStatus()
-      .then((status) => {
-        if (status.running) {
-          setIsRunning(true)
-          if (status.running_info) setRunning(runningFromWire(status.running_info))
-        }
-      })
-      .catch(() => {})
   }, [attached])
 
   // ---------------- Run / Stop ----------------
 
+  const startRevision = useRef(0)
   const run = useCallback(
     async (program?: string, file_path?: string) => {
+      const revision = ++startRevision.current
+      const owner = currentProject()
+      const local = reconcileLocal.current
+      if (!local || !owner || owner !== displayedProjectRef.current) return
       setError(null)
       try {
         // Save the currently-open POU first if it's dirty — the runtime
@@ -1475,37 +1511,27 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             return
           }
         }
+        // A Stop, attachment or project switch while saving cancels Run.
+        if (revision !== startRevision.current || local !== reconcileLocal.current ||
+          owner !== currentProject() || owner !== displayedProjectRef.current) return
         await runProgram(program, file_path)
-        // Record what we just kicked off so the Monitor header can
-        // label the snapshots. Three cases:
-        //   - program + file_path -> ProgramPane isolated run
-        //   - program only        -> project-level run with a chosen
-        //     PROGRAM (treat as isolated for labelling — Monitor will
-        //     show that one name)
-        //   - neither             -> full tasks.toml schedule
-        if (program && file_path) {
-          setRunning({ kind: "isolated", program, filePath: file_path })
-        } else if (program) {
-          setRunning({ kind: "isolated", program, filePath: program })
-        } else {
-          setRunning({
-            kind: "scheduled",
-            programs: tasks.programs.map((p) => p.program),
-          })
-        }
+        // A successful start may already have faulted by the time this
+        // response arrives. Re-read the installed slot, including if SSE
+        // is currently disconnected.
+        reconcileLocal.current?.()
       } catch (e) {
         setError(String(e))
       }
     },
-    [currentPou, source, tasks, saveCurrentBuffer],
+    [currentPou, source, saveCurrentBuffer],
   )
 
   const stop = useCallback(async () => {
+    ++startRevision.current
+    if (!reconcileLocal.current) return
     try {
       await stopProgram()
-      // Clear immediately for snappy UI; the SSE `stopped` event will
-      // also clear, but the round-trip is several hundred ms.
-      setRunning(null)
+      reconcileLocal.current?.()
     } catch (e) {
       setError(String(e))
     }
@@ -1541,6 +1567,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       iomap,
       tasks,
       isRunning,
+      runningProject,
       running,
       error,
       clearError,
@@ -1597,6 +1624,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       iomap,
       tasks,
       isRunning,
+      runningProject,
       running,
       error,
       clearError,

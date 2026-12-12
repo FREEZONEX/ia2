@@ -18,7 +18,7 @@ import type { SfcAction } from "@/types/generated/SfcAction"
 import type { SfcProgram } from "@/types/generated/SfcProgram"
 import type { SfcTransition } from "@/types/generated/SfcTransition"
 
-export const STEP_MIN_W = 148
+export const STEP_MIN_W = 166
 export const STEP_H = 44
 export const ACTION_STEM_W = 20
 export const ACTION_ROW_H = 26
@@ -27,11 +27,11 @@ export const ACTION_QUAL_W = 24
 export const ACTION_MAX_W = 300
 export const TRANS_BAR_W = 36
 export const TRANS_BAR_H = 5
-export const LAYER_GAP_BASE = 84
-export const COL_GAP = 56
+export const LAYER_GAP_BASE = 74
+export const COL_GAP = 44
 export const RETURN_LANE_PITCH = 28
 export const CANVAS_PAD_X = 36
-export const CANVAS_PAD_Y = 32
+export const CANVAS_PAD_Y = 36
 
 export interface ActionBoxLayout {
   index: number
@@ -76,6 +76,8 @@ export interface TransitionEdgeLayout {
   /** Label anchor to the right of the transition bar. */
   labelX: number
   labelY: number
+  labelW: number
+  label: string
   /** Pre-bar path (source step bottom -> top of transition bar). */
   prePath: string
   /** Post-bar path (bottom of transition bar -> target step top). */
@@ -177,7 +179,7 @@ function measureTextWidth(text: string, charPx = 7.4): number {
 }
 
 function measureStepWidth(name: string): number {
-  return Math.max(STEP_MIN_W, measureTextWidth(name, 8.2) + 44)
+  return Math.max(STEP_MIN_W, measureTextWidth(name, 8.4) + 70)
 }
 
 function measureActionWidth(action: SfcAction): number {
@@ -188,14 +190,26 @@ function measureActionWidth(action: SfcAction): number {
   )
 }
 
-function measureActionStackHeight(actionCount: number, readOnly: boolean): number {
-  const addH = readOnly ? 0 : 22
-  if (actionCount === 0) return addH
-  return (
-    actionCount * ACTION_ROW_H +
-    Math.max(0, actionCount - 1) * ACTION_ROW_GAP +
-    (readOnly ? 0 : ACTION_ROW_GAP + addH)
-  )
+/** Clip to a measured width, including wide glyphs. Keep original text
+ * in the editor and the accessible title, even on a crowded fork. */
+export function fitLabel(text: string, width: number, charPx: number) {
+  const clean = text.replace(/\s+/g, " ").trim()
+  if (measureTextWidth(clean, charPx) <= width) return clean
+  let result = ""
+  let remaining = width - charPx * 2
+  for (const ch of clean) {
+    remaining -= measureTextWidth(ch, charPx)
+    if (remaining < 0) break
+    result += ch
+  }
+  return result + "…"
+}
+
+function labelFor(t: SfcTransition, multi: boolean) {
+  const text = fitLabel(t.condition || "TRUE", 238, 7.4)
+  // Reserve the status dot even offline, so going online never moves a fork.
+  const width = Math.max(68, measureTextWidth(text, 7.4) + (multi ? 56 : 30))
+  return { text, width }
 }
 
 export function layoutSfc(prog: SfcProgram, readOnly = false): SfcLayout {
@@ -240,76 +254,51 @@ export function layoutSfc(prog: SfcProgram, readOnly = false): SfcLayout {
   const onStack = new Set<string>()
   const reachable = new Set<string>()
 
-  function dfs(name: string, markReachable: boolean) {
-    visited.add(name)
-    onStack.add(name)
-    if (markReachable) reachable.add(name)
-    for (const { t, index } of outbound.get(name) ?? []) {
-      if (!stepMap.has(t.to)) continue
-      if (t.to === name || onStack.has(t.to)) {
-        backEdgeIndices.add(index)
-      } else if (!visited.has(t.to)) {
-        dfs(t.to, markReachable)
+  // Iterative DFS also produces a topological order once return edges
+  // have been set aside. A long chain must not consume the JS call stack.
+  const finished: string[] = []
+  for (const root of [initialName, ...stepMap.keys()]) {
+    if (visited.has(root)) continue
+    const stack = [{ name: root, next: 0 }]
+    while (stack.length) {
+      const frame = stack[stack.length - 1]
+      const name = frame.name
+      if (frame.next === 0) {
+        visited.add(name)
+        onStack.add(name)
+        if (root === initialName) reachable.add(name)
+      }
+      const edge = outbound.get(name)?.[frame.next++]
+      if (!edge) {
+        finished.push(name)
+        onStack.delete(name)
+        stack.pop()
+      } else if (onStack.has(edge.t.to)) {
+        backEdgeIndices.add(edge.index)
+      } else if (stepMap.has(edge.t.to) && !visited.has(edge.t.to)) {
+        stack.push({ name: edge.t.to, next: 0 })
       }
     }
-    onStack.delete(name)
   }
 
-  dfs(initialName, true)
-  for (const s of prog.steps) {
-    if (!visited.has(s.name)) {
-      dfs(s.name, false)
-    }
-  }
-
-  // 2. Assign topological layer (longest DAG path from initial_step for reachable
-  //    steps; unreachable steps sit cleanly in a separate band below).
+  // 2. Longest path in one pass per component. Orphans stay below the
+  // reachable graph and cannot move its initial step.
+  finished.reverse()
   const layerOf = new Map<string, number>()
-  layerOf.set(initialName, 0)
-
-  // Relax forward edges up to V times on reachable subgraph.
-  const reachableSteps = prog.steps.filter((s) => reachable.has(s.name))
-  for (let pass = 0; pass < reachableSteps.length; pass++) {
-    let changed = false
-    for (const s of reachableSteps) {
-      const srcL = layerOf.get(s.name)
-      if (srcL === undefined) continue
-      for (const { t, index } of outbound.get(s.name) ?? []) {
-        if (backEdgeIndices.has(index) || !reachable.has(t.to)) continue
-        const want = srcL + 1
-        const cur = layerOf.get(t.to) ?? -1
-        if (want > cur) {
-          layerOf.set(t.to, want)
-          changed = true
-        }
+  let base = 0
+  for (const connected of [true, false]) {
+    let bottom = base
+    for (const name of finished) {
+      if (reachable.has(name) !== connected) continue
+      const level = layerOf.get(name) ?? base
+      layerOf.set(name, level)
+      bottom = Math.max(level, bottom)
+      for (const { t, index } of outbound.get(name) ?? []) {
+        if (!stepMap.has(t.to) || backEdgeIndices.has(index) || reachable.has(t.to) !== connected) continue
+        layerOf.set(t.to, Math.max(layerOf.get(t.to) ?? base, level + 1))
       }
     }
-    if (!changed) break
-  }
-
-  let maxReachableLayer = 0
-  for (const l of layerOf.values()) maxReachableLayer = Math.max(maxReachableLayer, l)
-
-  const unreachableSteps = prog.steps.filter((s) => !reachable.has(s.name))
-  if (unreachableSteps.length > 0) {
-    // Give unreachable components their own mini-layers below the main graph.
-    const baseLayer = maxReachableLayer + 1
-    for (const s of unreachableSteps) layerOf.set(s.name, baseLayer)
-    for (let pass = 0; pass < unreachableSteps.length; pass++) {
-      let changed = false
-      for (const s of unreachableSteps) {
-        const srcL = layerOf.get(s.name)!
-        for (const { t, index } of outbound.get(s.name) ?? []) {
-          if (backEdgeIndices.has(index) || reachable.has(t.to) || !stepMap.has(t.to)) continue
-          const want = srcL + 1
-          if (want > (layerOf.get(t.to) ?? baseLayer)) {
-            layerOf.set(t.to, want)
-            changed = true
-          }
-        }
-      }
-      if (!changed) break
-    }
+    base = bottom + 1
   }
 
   // 3. Group steps by layer and apply barycenter ordering to minimize edge crossings.
@@ -355,14 +344,14 @@ export function layoutSfc(prog: SfcProgram, readOnly = false): SfcLayout {
         : readOnly
           ? 0
           : 78
-    actionExtent.set(s.name, maxActW > 0 ? ACTION_STEM_W + maxActW : 0)
+    actionExtent.set(s.name, maxActW > 0 ? ACTION_STEM_W + maxActW + (readOnly ? 0 : 32) : 0)
 
     const outs = outbound.get(s.name) ?? []
     const maxCondW =
       outs.length > 0
         ? Math.max(
             ...outs.map(({ t }) =>
-              Math.min(230, measureTextWidth(t.condition || "TRUE", 7.2) + 46),
+              labelFor(t, outs.length > 1).width,
             ),
           )
         : 0
@@ -462,21 +451,19 @@ export function layoutSfc(prog: SfcProgram, readOnly = false): SfcLayout {
     layerY.set(l, yCursor)
     let maxBlockH = STEP_H
     let hasMultiOut = false
-    let hasBackOut = false
+    let returns = 0
     for (const name of names) {
       const s = stepMap.get(name)!
-      const actH = measureActionStackHeight(s.actions.length, readOnly)
+      const actH = s.actions.length * (ACTION_ROW_H + ACTION_ROW_GAP) - ACTION_ROW_GAP
       maxBlockH = Math.max(maxBlockH, STEP_H, actH)
       const outs = outbound.get(name) ?? []
       if (outs.length > 1) hasMultiOut = true
-      if (outs.some(({ t, index }) => backEdgeIndices.has(index) || t.to === name || (layerOf.get(t.to) ?? 0) <= l)) {
-        hasBackOut = true
-      }
+      returns += outs.filter(({ t, index }) => backEdgeIndices.has(index) || t.to === name ||
+        (layerOf.get(t.to) ?? l + 1) <= l).length
     }
     const bottom = yCursor + maxBlockH
     layerBottom.set(l, bottom)
-    const gap =
-      LAYER_GAP_BASE + (hasMultiOut ? 26 : 0) + (hasBackOut && l < maxLayer ? 14 : 0)
+    const gap = LAYER_GAP_BASE + (hasMultiOut ? 15 : 0) + returns * 10
     yCursor = bottom + gap
   }
 
@@ -511,14 +498,10 @@ export function layoutSfc(prog: SfcProgram, readOnly = false): SfcLayout {
     })
 
     const addActionPos = {
-      x: x + w + ACTION_STEM_W,
-      y: s.actions.length === 0 ? y + Math.round((STEP_H - 22) / 2) : ay,
+      x: x + w + ACTION_STEM_W + (actions.length ? Math.max(...actions.map(a => a.w)) + 6 : 0),
+      y: y + Math.round((STEP_H - 22) / 2),
     }
-    const blockBottom = Math.max(
-      y + STEP_H,
-      actions.length > 0 ? actions[actions.length - 1].y + ACTION_ROW_H : y + STEP_H,
-      !readOnly ? addActionPos.y + 22 : y + STEP_H,
-    )
+    const blockBottom = Math.max(y + STEP_H, ay - ACTION_ROW_GAP)
 
     const node: StepNodeLayout = {
       name: s.name,
@@ -571,57 +554,61 @@ export function layoutSfc(prog: SfcProgram, readOnly = false): SfcLayout {
     ...steps.map((s) => {
       const actRight =
         s.actions.length > 0
-          ? Math.max(...s.actions.map((a) => a.x + a.w))
+          ? Math.max(...s.actions.map((a) => a.x + a.w)) + (readOnly ? 0 : 32)
           : !readOnly
-            ? s.addActionPos.x + 76
+            ? s.addActionPos.x + 24
             : s.x + s.w
       return Math.max(s.x + s.w, actRight)
     }),
   )
   let maxBottom = Math.max(...steps.map((s) => s.blockBottom))
 
-  // Track convergence rail extents per target step.
+  // Pack the actual label widths on each rail in spatial order. Transition
+  // priority stays in declaration order, even if a return is on the left.
+  const branch = new Map<number, number>()
+  const firstBar = CANVAS_PAD_X + returnMargin + TRANS_BAR_W / 2 + 6
+  const labelOffset = TRANS_BAR_W / 2 + 10
+  const separation = labelOffset + TRANS_BAR_W / 2 + 20
+  for (const names of byLayer.values()) {
+    let cursor = firstBar
+    for (const name of names) {
+      const src = stepByName.get(name)!
+      const outs = (outbound.get(name) ?? []).filter(({ t }) => stepByName.has(t.to))
+      const bars = outs.map(({ t, index }) => {
+        const dst = stepByName.get(t.to)!
+        const back = backLaneByIndex.has(index)
+        const desired = outs.length === 1 ? src.cx : back ? -1 : dst.cx
+        return { index, desired, width: labelFor(t, outs.length > 1).width }
+      }).sort((a, b) => a.desired - b.desired || a.index - b.index)
+      // Work back from the rightmost forward branch to fit return labels
+      // before it. Clamp the group together against the left margin.
+      let limit = Infinity
+      for (let i = bars.length - 1; i >= 0; i--) {
+        const bar = bars[i]
+        const desired = bar.desired < 0 ? src.cx : bar.desired
+        bar.desired = Math.min(desired, limit - bar.width - separation)
+        limit = bar.desired
+      }
+      for (const bar of bars) {
+        const x = Math.max(cursor, bar.desired)
+        branch.set(bar.index, x)
+        cursor = x + bar.width + separation
+        maxRight = Math.max(maxRight, x + labelOffset + bar.width)
+      }
+    }
+  }
+  const bypassStart = maxRight + 32
+  let bypassLane = 0
+  const returnCount = new Map<number, number>()
   const convXsByTarget = new Map<string, number[]>()
 
   for (const src of steps) {
     const outs = (outbound.get(src.name) ?? []).filter(({ t }) => stepByName.has(t.to))
     if (outs.length === 0) continue
-
     const srcBottomY = src.y + src.h
-    const divRailY = src.blockBottom + 16
+    const divRailY = layerBottom.get(src.layer)! + 14
     const multi = outs.length > 1
-
-    // Pick barX for each outbound transition:
-    // - Single forward edge to same-column or next-layer child: align on src.cx (or child.cx).
-    // - Multiple outbound edges: spread across distinct branch columns (using each target's cx
-    //   for forward branches, or offset branch columns when targets coincide / loop back).
-    const branchXs: number[] = []
-    const usedXs: number[] = []
-    outs.forEach(({ t, index }, localIdx) => {
-      const dst = stepByName.get(t.to)!
-      const isBack = backEdgeIndices.has(index) || t.from === t.to || dst.layer <= src.layer
-      let bx = src.cx
-      if (multi) {
-        if (!isBack && dst.layer === src.layer + 1) {
-          bx = dst.cx
-        } else {
-          // Spread nicely around src.cx so parallel/back transitions don't stack on top of each other.
-          const spread = (localIdx - (outs.length - 1) / 2) * 140
-          bx = Math.round(src.cx + spread)
-        }
-        // Keep branch bars clear of the left return-lane margin even when
-        // fanning out many branches symmetrically around a left-column step.
-        const minBranchX = CANVAS_PAD_X + returnMargin + TRANS_BAR_W / 2 + 8
-        bx = Math.max(minBranchX, bx)
-        // Ensure minimum separation from any sibling transition on the same divergence rail.
-        while (usedXs.some((u) => Math.abs(u - bx) < 96)) {
-          bx += 108
-        }
-      }
-      usedXs.push(bx)
-      branchXs.push(bx)
-    })
-
+    const branchXs = outs.map(({ index }) => branch.get(index)!)
     if (multi) {
       const x1 = Math.min(src.cx, ...branchXs)
       const x2 = Math.max(src.cx, ...branchXs)
@@ -640,7 +627,7 @@ export function layoutSfc(prog: SfcProgram, readOnly = false): SfcLayout {
       const isSelf = t.from === t.to
       const isBack = backEdgeIndices.has(index) || isSelf || dst.layer <= src.layer
       const barX = branchXs[localIdx]
-      const barY = multi ? divRailY + 26 : src.blockBottom + 32
+      const barY = divRailY + (multi ? 24 : 14)
 
       const prePts = multi
         ? [
@@ -649,6 +636,8 @@ export function layoutSfc(prog: SfcProgram, readOnly = false): SfcLayout {
           ]
         : [
             { x: src.cx, y: srcBottomY },
+            { x: src.cx, y: divRailY - 3 },
+            { x: barX, y: divRailY - 3 },
             { x: barX, y: barY },
           ]
 
@@ -658,7 +647,9 @@ export function layoutSfc(prog: SfcProgram, readOnly = false): SfcLayout {
       if (isBack) {
         const laneIdx = backLaneByIndex.get(index) ?? 0
         const laneX = Math.max(20, minStepX - 32 - laneIdx * RETURN_LANE_PITCH)
-        const dropY = barY + 26 + laneIdx * 10
+        const exits = returnCount.get(src.layer) ?? 0
+        returnCount.set(src.layer, exits + 1)
+        const dropY = barY + 22 + exits * 10
         const entryY = Math.max(12, dst.y - 20 - Math.min(laneIdx, 2) * 6)
         // If multiple back-edges return to the same target (e.g. IDLE), stagger
         // their entry X slightly around dst.cx so arrowheads stay crisp.
@@ -679,21 +670,21 @@ export function layoutSfc(prog: SfcProgram, readOnly = false): SfcLayout {
         const convY = dst.y - 22
         const skipsLayers = dst.layer > src.layer + 1
 
+        const bypassX = skipsLayers ? bypassStart + bypassLane++ * 20 : barX
+        if (dstInCount > 1) {
+          if (!convXsByTarget.has(dst.name)) convXsByTarget.set(dst.name, [])
+          convXsByTarget.get(dst.name)!.push(bypassX)
+        }
         if (skipsLayers) {
-          // Route skip-layer forward edges cleanly around intermediate steps on the right margin.
-          const bypassX = maxRight + 34 + (localIdx % 3) * 20
           postPts = [
             { x: barX, y: barY },
             { x: barX, y: barY + 20 },
             { x: bypassX, y: barY + 20 },
             { x: bypassX, y: convY },
-            { x: dst.cx, y: convY },
-            { x: dst.cx, y: dst.y },
+            ...(dstInCount > 1 ? [] : [{ x: dst.cx, y: convY }, { x: dst.cx, y: dst.y }]),
           ]
           maxRight = Math.max(maxRight, bypassX + 24)
         } else if (dstInCount > 1) {
-          if (!convXsByTarget.has(dst.name)) convXsByTarget.set(dst.name, [])
-          convXsByTarget.get(dst.name)!.push(barX)
           postPts = [
             { x: barX, y: barY },
             { x: barX, y: convY },
@@ -714,7 +705,7 @@ export function layoutSfc(prog: SfcProgram, readOnly = false): SfcLayout {
       }
 
       const labelX = barX + TRANS_BAR_W / 2 + 10
-      const labelW = Math.min(230, measureTextWidth(t.condition || "TRUE", 7.2) + 52)
+      const { width: labelW, text: label } = labelFor(t, multi)
       maxRight = Math.max(maxRight, labelX + labelW)
       maxBottom = Math.max(maxBottom, barY + 34)
 
@@ -728,6 +719,8 @@ export function layoutSfc(prog: SfcProgram, readOnly = false): SfcLayout {
         barY,
         labelX,
         labelY: barY,
+        labelW,
+        label,
         prePath: roundedOrthoPath(prePts, 8),
         postPath: roundedOrthoPath(postPts, 8),
         arrowTip,

@@ -125,8 +125,8 @@ export async function apiFetch(input: string, init?: RequestInit, project = curr
 // ---------- Project lifecycle ----------
 
 /** Returns null when no project is open (server replies 409). */
-export async function fetchProject(): Promise<ProjectTree | null> {
-  const res = await apiFetch(`/api/project`)
+export async function fetchProject(project = currentProject()): Promise<ProjectTree | null> {
+  const res = await apiFetch(`/api/project`, undefined, project)
   if (res.status === 409) return null
   return jsonOrThrow<ProjectTree>(res, "GET /api/project")
 }
@@ -726,20 +726,20 @@ export async function deployEdge(name: string): Promise<DeployReport> {
   )
 }
 
-export async function attachEdge(name: string): Promise<AttachInfo> {
+export async function attachEdge(name: string, project = currentProject()): Promise<AttachInfo> {
   return jsonOrThrow(
     await apiFetch(`/api/edges/${encodeURIComponent(name)}/attach`, {
       method: "POST",
-    }),
+    }, project),
     `POST /api/edges/${name}/attach`,
   )
 }
 
-export async function detachEdge(name: string): Promise<RunResponse> {
+export async function detachEdge(name: string, project = currentProject()): Promise<RunResponse> {
   return jsonOrThrow(
     await apiFetch(`/api/edges/${encodeURIComponent(name)}/detach`, {
       method: "POST",
-    }),
+    }, project),
     `POST /api/edges/${name}/detach`,
   )
 }
@@ -927,16 +927,16 @@ export async function hmiOps(
 
 export async function generateHmi(
   path: string,
-  opts?: { force?: boolean; title?: string; project?: string },
+  opts?: { force?: boolean; title?: string; project?: string; base?: HmiDoc },
 ): Promise<HmiDoc> {
-  const { project, ...body } = opts ?? {}
+  const { project, base, ...body } = opts ?? {}
   return jsonOrThrow(
     await apiFetch(
       `/api/hmi/${encodeURIComponent(path)}/generate`,
       {
         method: "POST",
         headers: {
-          "Content-Type": "application/json",
+          ...(base ? matchVersion(base) : { "Content-Type": "application/json" }),
           ...(project ? projectHeaders(project) : {}),
         },
         body: JSON.stringify(body),
@@ -993,13 +993,13 @@ export async function fetchServerHealth(): Promise<import("@/types/generated/Hea
 }
 
 export async function probeModbusDevice(
-  name: string,
+  device: Device,
   req: import("@/types/generated/ModbusProbeApiRequest").ModbusProbeApiRequest = {},
 ): Promise<import("@/types/generated/ModbusProbeApiResponse").ModbusProbeApiResponse> {
   return jsonOrThrow(
-    await apiFetch(`/api/devices/${encodeURIComponent(name)}/modbus-probe`, {
+    await apiFetch(`/api/devices/${encodeURIComponent(device.name)}/modbus-probe`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: matchVersion(device),
       body: JSON.stringify(req),
     }),
     "POST /api/devices/{name}/modbus-probe",

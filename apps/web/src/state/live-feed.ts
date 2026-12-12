@@ -228,10 +228,11 @@ export const liveFeedStore = new LiveFeedStore()
 
 /** Last VarSnapshot from the running program (server or attached edge),
  *  `null` when nothing has run yet or the project was closed. */
-export function useLastSnapshot(): VarSnapshot | null {
+export function useLastSnapshot(freshOnly = false): VarSnapshot | null {
+  // Freshness listeners also receive each frame and wake on expiry.
   return useSyncExternalStore(
-    liveFeedStore.subscribeSnapshot,
-    liveFeedStore.getSnapshot,
+    freshOnly ? liveFeedStore.subscribeFreshness : liveFeedStore.subscribeSnapshot,
+    freshOnly ? liveFeedStore.getFreshSnapshot : liveFeedStore.getSnapshot,
   )
 }
 

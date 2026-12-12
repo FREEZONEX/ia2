@@ -1,133 +1,109 @@
-/**
- * Shared architectural stage for graphical PLC diagrams (SFC, FBD).
- *
- * Gives the SVG canvas a subtle dot-grid surface and compact zoom controls
- * (`-`, `100%`, `+`, `Fit`) plus Ctrl/Cmd + wheel zoom. At the default `100%`
- * scale no CSS transform is applied, preserving exact 1:1 SVG/client pointer
- * coordinates for dragging and wiring.
- */
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { cn } from "@/lib/utils"
 
-const MIN_ZOOM = 0.35
-const MAX_ZOOM = 2.0
+const MIN_ZOOM = 0.25
+const MAX_ZOOM = 2.5
 const ZOOM_STEP = 0.15
 
-export function DiagramViewport({
-  contentWidth,
-  contentHeight,
-  className,
-  children,
-}: {
+type Zoom = number | "fit" | "auto"
+
+/** The scaled box owns the scroll extent. The same child stays mounted
+ * across 100% so zoom changes can't drop selection or pointer capture. */
+export function DiagramViewport({ contentWidth, contentHeight, fixedOrigin, className, children }: {
   contentWidth: number
   contentHeight: number
+  fixedOrigin?: boolean
   className?: string
-  children: React.ReactNode
+  children: ReactNode
 }) {
-  const scrollerRef = useRef<HTMLDivElement | null>(null)
-  const [zoom, setZoom] = useState(1)
+  const scroller = useRef<HTMLDivElement>(null)
+  const canvas = useRef<HTMLDivElement>(null)
+  const anchor = useRef<{ x: number; y: number; left: number; top: number } | null>(null)
+  const [mode, setMode] = useState<Zoom>("auto")
+  const [fit, setFit] = useState(1)
+  const zoom = mode === "auto" ? Math.max(0.8, Math.min(1, fit)) : mode === "fit" ? fit : mode
 
-  const clampZoom = (z: number) =>
-    Math.round(Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, z)) * 100) / 100
-
-  const handleFit = useCallback(() => {
-    const el = scrollerRef.current
-    if (!el || contentWidth <= 0 || contentHeight <= 0) {
-      setZoom(1)
-      return
+  useLayoutEffect(() => {
+    const el = scroller.current
+    if (!el) return
+    const measure = () => {
+      if (!el.clientWidth || !el.clientHeight) return
+      const w = Math.max(1, el.clientWidth - 24)
+      const h = Math.max(1, el.clientHeight - 52)
+      setFit(Math.min(w / contentWidth, h / contentHeight, 1.25))
     }
-    const availW = Math.max(120, el.clientWidth - 48)
-    const availH = Math.max(120, el.clientHeight - 48)
-    const fit = Math.min(availW / contentWidth, availH / contentHeight, 1.25)
-    setZoom(clampZoom(fit))
+    measure()
+    if (typeof ResizeObserver === "undefined") return
+    const resize = new ResizeObserver(measure)
+    resize.observe(el)
+    return () => resize.disconnect()
   }, [contentWidth, contentHeight])
 
-  // Attach a non-passive wheel listener so Ctrl/Cmd+wheel zoom actually blocks
-  // browser page zoom without triggering passive-event warnings.
-  useEffect(() => {
-    const el = scrollerRef.current
+  const changeZoom = useCallback((next: number, point?: { clientX: number; clientY: number }) => {
+    const el = scroller.current
+    const rect = canvas.current?.getBoundingClientRect()
+    if (!el || !rect) return
+    const view = el.getBoundingClientRect()
+    const x = point?.clientX ?? view.left + view.width / 2
+    const y = point?.clientY ?? view.top + view.height / 2
+    anchor.current = { x, y, left: (x - rect.left) / zoom, top: (y - rect.top) / zoom }
+    setMode(Math.round(Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, next)) * 100) / 100)
+  }, [zoom])
+
+  useLayoutEffect(() => {
+    const el = scroller.current
+    const rect = canvas.current?.getBoundingClientRect()
+    const point = anchor.current
+    anchor.current = null
+    if (!el || !rect || !point) return
+    el.scrollLeft += rect.left + point.left * zoom - point.x
+    el.scrollTop += rect.top + point.top * zoom - point.y
+  }, [mode, zoom])
+
+  useLayoutEffect(() => {
+    const el = scroller.current
     if (!el) return
-    const onWheel = (e: WheelEvent) => {
-      if (!e.ctrlKey && !e.metaKey) return
-      e.preventDefault()
-      const delta = e.deltaY < 0 ? ZOOM_STEP : -ZOOM_STEP
-      setZoom((z) => clampZoom(z + delta))
+    const wheel = (event: WheelEvent) => {
+      if ((!event.ctrlKey && !event.metaKey) || !event.deltaY) return
+      event.preventDefault()
+      // Trackpads emit many small deltas, a mouse usually emits whole lines.
+      const pixels = event.deltaY * (event.deltaMode === 0 ? 1 : 16)
+      changeZoom(zoom * Math.exp(-Math.max(-100, Math.min(100, pixels)) / 350), event)
     }
-    el.addEventListener("wheel", onWheel, { passive: false })
-    return () => el.removeEventListener("wheel", onWheel)
-  }, [])
+    el.addEventListener("wheel", wheel, { passive: false })
+    return () => el.removeEventListener("wheel", wheel)
+  }, [zoom, changeZoom])
 
-  const isScaled = Math.abs(zoom - 1) > 0.001
-
+  const control = "h-7 min-w-7 rounded-sm hover:bg-accent hover:text-foreground disabled:opacity-40"
   return (
-    <div className={cn("relative flex min-h-[280px] flex-1 flex-col", className)}>
-      {/* Floating compact zoom HUD — stays pinned in the upper-right corner. */}
-      <div
-        className="pointer-events-auto absolute right-3 top-3 z-10 flex items-center gap-0.5 rounded border border-border bg-card/90 p-0.5 font-mono text-[11px] text-muted-foreground backdrop-blur-xs"
-        aria-label="Diagram zoom controls"
-      >
-        <button
-          type="button"
-          onClick={() => setZoom((z) => clampZoom(z - ZOOM_STEP))}
-          disabled={zoom <= MIN_ZOOM}
-          title="Zoom out"
-          className="h-6 w-6 rounded-xs hover:bg-accent hover:text-foreground disabled:opacity-40"
-        >
-          −
-        </button>
-        <button
-          type="button"
-          onClick={() => setZoom(1)}
-          title="Reset zoom to 100%"
-          className="h-6 min-w-[42px] rounded-xs px-1.5 tabular-nums hover:bg-accent hover:text-foreground"
-        >
-          {Math.round(zoom * 100)}%
-        </button>
-        <button
-          type="button"
-          onClick={() => setZoom((z) => clampZoom(z + ZOOM_STEP))}
-          disabled={zoom >= MAX_ZOOM}
-          title="Zoom in"
-          className="h-6 w-6 rounded-xs hover:bg-accent hover:text-foreground disabled:opacity-40"
-        >
-          +
-        </button>
-        <span className="mx-0.5 h-3.5 w-px bg-border" />
-        <button
-          type="button"
-          onClick={handleFit}
-          title="Fit diagram to viewport"
-          className="h-6 rounded-xs px-1.5 font-sans text-[11px] hover:bg-accent hover:text-foreground"
-        >
-          Fit
-        </button>
+    <div className={cn("relative flex min-h-0 min-w-0 flex-1 flex-col", className)}>
+      <div role="group" aria-label="Diagram zoom controls"
+        className="absolute right-3 top-2 z-10 flex items-center gap-0.5 rounded border border-border bg-card p-0.5 font-mono text-xs text-muted-foreground shadow-xs">
+        <button type="button" onClick={() => changeZoom(zoom - ZOOM_STEP)}
+          disabled={zoom <= MIN_ZOOM} aria-label="Zoom out" title="Zoom out" className={control}>−</button>
+        <button type="button" onClick={() => changeZoom(1)}
+          title="Reset zoom to 100%" className={cn(control, "w-12 tabular-nums")}>{Math.round(zoom * 100)}%</button>
+        <button type="button" onClick={() => changeZoom(zoom + ZOOM_STEP)}
+          disabled={zoom >= MAX_ZOOM} aria-label="Zoom in" title="Zoom in" className={control}>+</button>
+        <span className="mx-0.5 h-4 w-px bg-border" />
+        <button type="button" onClick={() => { anchor.current = null; setMode("fit") }}
+          aria-pressed={mode === "fit"} title="Fit diagram to viewport"
+          className={cn(control, "px-2 font-sans", mode === "fit" && "bg-selection font-medium text-foreground")}>Fit</button>
       </div>
-
-      <div
-        ref={scrollerRef}
-        className="ia2-diagram-grid flex-1 overflow-auto p-6"
-      >
-        {isScaled ? (
-          <div
-            style={{
-              width: Math.ceil(contentWidth * zoom),
-              height: Math.ceil(contentHeight * zoom),
+      <div ref={scroller} className="ia2-diagram-grid min-h-0 flex-1 overflow-auto [overflow-anchor:none]">
+        <div className="flex min-h-full min-w-full w-max px-3 pb-2 pt-11">
+          <div ref={canvas} className={cn("shrink-0 overflow-clip", !fixedOrigin && "m-auto")}
+            onPointerMoveCapture={event => {
+              // Manual block placement needs a stable scale while the
+              // rightmost/bottommost block changes the drawing bounds.
+              if (fixedOrigin && event.buttons === 1 && typeof mode !== "number") setMode(zoom)
             }}
-          >
-            <div
-              style={{
-                width: contentWidth,
-                height: contentHeight,
-                transform: `scale(${zoom})`,
-                transformOrigin: "0 0",
-              }}
-            >
+            style={{ width: Math.ceil(contentWidth * zoom), height: Math.ceil(contentHeight * zoom) }}>
+            <div style={{ width: contentWidth, height: contentHeight, transform: `scale(${zoom})`, transformOrigin: "0 0" }}>
               {children}
             </div>
           </div>
-        ) : (
-          children
-        )}
+        </div>
       </div>
     </div>
   )

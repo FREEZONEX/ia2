@@ -70,19 +70,23 @@ export function FBDEditor({
   // Live values for online-mode wire coloring & value pills, scoped to this program.
   const liveValues = useMemo<LivePins | null>(() => {
     if (!online || parsed.kind !== "ok") return null
-    const outputs = parsed.program.outputs
+    const outputs = new Map<string, string>()
+    for (const o of parsed.program.outputs) {
+      const key = `${o.from_block}.${o.from_pin}`
+      if (!outputs.has(key)) outputs.set(key, o.variable)
+    }
     const lookupText = (name: string): string | null => {
       const v = online(name)
       return v ? v.value : null
     }
     return {
       pin: (block, pin) => {
-        const bound = outputs.find((o) => o.from_block === block.id && o.from_pin === pin)
-        return onlineBool(online, bound ? bound.variable : `${block.instance}.${pin}`)
+        const bound = outputs.get(`${block.id}.${pin}`)
+        return onlineBool(online, bound ?? `${block.instance}.${pin}`)
       },
       pinText: (block, pin) => {
-        const bound = outputs.find((o) => o.from_block === block.id && o.from_pin === pin)
-        return lookupText(bound ? bound.variable : `${block.instance}.${pin}`)
+        const bound = outputs.get(`${block.id}.${pin}`)
+        return lookupText(bound ?? `${block.instance}.${pin}`)
       },
       varText: lookupText,
     }
@@ -171,6 +175,7 @@ export function FBDEditor({
           byVariable={diagIndex.byVariable}
         />
         <DiagramViewport
+          fixedOrigin
           contentWidth={layout.width}
           contentHeight={layout.height}
         >

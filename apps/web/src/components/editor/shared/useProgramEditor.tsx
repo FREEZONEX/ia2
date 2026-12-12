@@ -68,7 +68,7 @@ export function useProgramEditor<P extends { name: string; pou_type: LdPouType }
 
   // Live runtime reads — drive each editor's online-mode overlay.
   const { isRunning, running, tasks, projectEpoch } = useRuntime()
-  const lastSnapshot = useLastSnapshot()
+  const lastSnapshot = useLastSnapshot(true)
   const program = parsed.kind === "ok" ? parsed.program : null
   const scope = useMemo(
     () =>

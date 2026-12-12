@@ -141,7 +141,9 @@ export function HmiSymbol({ symbol, w, h, live, props, feedback = "unknown", fee
     case "setpoint":
       return <SetpointChip w={w} h={h} live={live} props={props} />
     case "analog":
-      return <Analog w={w} h={h} live={live} props={props} />
+      return props.orientation === "h"
+        ? <HorizontalAnalog w={w} h={h} live={live} props={props} />
+        : <Analog w={w} h={h} live={live} props={props} />
     case "bar":
       return <Bar w={w} h={h} live={live} props={props} liveColor={liveColor} />
     case "led":
@@ -172,7 +174,7 @@ export function HmiSymbol({ symbol, w, h, live, props, feedback = "unknown", fee
 function Tag({ text }: { text: string | null }) {
   if (!text) return null
   return (
-    <div className="h-[15px] max-w-full truncate pt-[2px] text-center font-mono text-[10px] leading-none tracking-[0.04em] text-hmi-text-muted">
+    <div title={text} className="h-[15px] max-w-full truncate pt-[2px] text-center font-mono text-[10px] leading-none tracking-[0.04em] text-hmi-text-muted">
       {text}
     </div>
   )
@@ -244,6 +246,7 @@ function Tank({ w, h, live, props, liveColor }: SymProps) {
   const pct = raw == null ? 0 : Math.max(0, Math.min(100, ((raw - min) / span) * 100))
   const alarm = alarmActive(live["alarm"])
   const unit = typeof props["unit"] === "string" ? (props["unit"] as string) : "%"
+  const scaled = props.scaled !== false
   const product = liveColor ?? str(props, "color")
   const { gw, gh } = glyphBox(w, h, props)
   const pad = alarm ? FAULT_STROKE : STROKE
@@ -268,7 +271,7 @@ function Tank({ w, h, live, props, liveColor }: SymProps) {
         <line x1={x0 - 4} y1={y0 + head + 12} x2={x0} y2={y0 + head + 12} className="stroke-hmi-line-strong" strokeWidth={2.5} strokeLinecap="round" />
         <line x1={x1} y1={y1 - head - 12} x2={x1 + 4} y2={y1 - head - 12} className="stroke-hmi-line-strong" strokeWidth={2.5} strokeLinecap="round" />
         <path d={shell} className="fill-hmi-surface" />
-        {raw != null && (
+        {scaled && raw != null && (
           <g clipPath={`url(#${clipId})`}>
             <rect
               x={0}
@@ -299,7 +302,7 @@ function Tank({ w, h, live, props, liveColor }: SymProps) {
             strokeLinecap="round"
           />
         )}
-        {[25, 50, 75].map((q) => {
+        {scaled && [25, 50, 75].map((q) => {
           const y = inner1 - (inner1 - inner0) * (q / 100)
           return <line key={q} x1={tickX} y1={y} x2={x1 - 1} y2={y} className="stroke-hmi-line" strokeWidth={1} />
         })}
@@ -316,7 +319,7 @@ function Tank({ w, h, live, props, liveColor }: SymProps) {
           className="fill-foreground stroke-hmi-surface font-mono text-[13px] font-medium tabular-nums"
           style={{ paintOrder: "stroke", strokeWidth: 3, strokeLinejoin: "round" }}
         >
-          {raw == null ? "—" : unit === "%" && min === 0 && max === 100 ? Math.round(pct) : fmt(raw)}
+          {raw == null ? "—" : fmt(raw)}
           {raw != null && <tspan className="fill-hmi-text-muted text-[10px] font-normal" dx={1.5}>{unit}</tspan>}
         </text>
         {alarm && <AlarmBadge x={x1 - 6.5} y={Math.max(0, y0 - 2)} />}
@@ -656,6 +659,51 @@ function Gauge({ w, h, live, props }: SymProps) {
   )
 }
 
+/** A compact PV/SP readout. Without a declared scale the values stand
+ * alone, so a missing engineering range cannot look like a 0–100 sensor. */
+function HorizontalAnalog({ live, props }: SymProps) {
+  const value = live.value
+  const sp = live.sp
+  const unit = str(props, "unit")
+  const min = num(props, "min", NaN)
+  const max = num(props, "max", NaN)
+  const scaled = Number.isFinite(max - min) && max > min
+  const position = (v: number) => `${Math.max(0, Math.min(100, 100 * ((v - min) / (max - min))))}%`
+  const lo = num(props, "lo", NaN)
+  const hi = num(props, "hi", NaN)
+  const banded = scaled && lo < hi
+  const alarm = banded && value != null && (value < lo || value > hi)
+  return (
+    <div className="flex h-full min-w-0 flex-col justify-center gap-1 overflow-hidden">
+      <div className="flex items-baseline justify-between gap-2">
+        <span title={label(props) ?? undefined} className="truncate text-[13px] font-medium">{label(props)}</span>
+        {sp !== undefined && (
+          <span className="shrink-0 font-mono text-[13px] font-medium tabular-nums text-hmi-setpoint">
+            <span className="text-[10px]">SP </span>{sp == null ? "—" : fmt(sp)}
+          </span>
+        )}
+      </div>
+      <div className="flex items-center gap-3">
+        <span className={cn("flex min-w-0 items-baseline gap-1 font-mono text-[22px] font-medium leading-7 tabular-nums", alarm && "text-hmi-alarm")}>
+          {alarm && <AlarmBadgeBox />}
+          {value == null ? "—" : fmt(value)}
+          {unit && <span className="text-[12px] text-hmi-text-muted">{unit}</span>}
+        </span>
+        {scaled && (
+          <div className="min-w-12 flex-1 px-1 pt-3">
+            <div className="relative h-[6px] rounded-full bg-hmi-faint">
+              {banded && <div className="absolute inset-y-0 bg-hmi-band" style={{left:position(lo),right:`calc(100% - ${position(hi)})`}} />}
+              {value != null && <div className={cn("absolute inset-y-0 rounded-full", alarm ? "bg-hmi-alarm" : "bg-hmi-process-line")} style={{width:position(value)}} />}
+              {sp != null && <div className="absolute -top-[5px] h-4 w-[2px] -translate-x-1/2 bg-hmi-setpoint" style={{left:position(sp)}} />}
+            </div>
+            <div className="mt-1 flex justify-between font-mono text-[10px] leading-3 tabular-nums text-hmi-text-muted"><span>{fmt(min)}</span><span>{fmt(max)}</span></div>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
 /** Moving analog indicator — the ISA-101 / High Performance HMI analog
  *  display: a vertical scale with the normal operating band, a pointer
  *  with its reading, and a hollow setpoint marker. Leaving the band turns
@@ -907,13 +955,19 @@ function Indicator({ live, props, feedback, feedbackBadge, sourceBadge }: Feedba
         </svg>
       )}
       <span
+        title={label(props) ?? undefined}
         className={cn(
-          "min-w-0 flex-1 truncate font-sans text-[12px]",
+          "min-w-0 flex-1 truncate font-sans text-[13px]",
           alarm ? "font-medium text-hmi-alarm" : isOn ? "text-foreground" : "text-hmi-text-muted",
         )}
       >
         {label(props) ?? "—"}
       </span>
+      {props.state_text === true && !unavailable(feedback) && (
+        <span className={cn("shrink-0 font-mono text-[11px] font-medium", isOn ? "text-foreground" : "text-hmi-text-muted")}>
+          {isOn ? "ON" : "OFF"}
+        </span>
+      )}
       {feedbackBadge}
       {sourceBadge}
     </div>

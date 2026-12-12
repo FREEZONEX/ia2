@@ -1,11 +1,7 @@
 import {
-  Activity,
-  AlertCircle,
-  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Info,
-  Loader2,
   Plus,
   Settings,
   Trash2,
@@ -17,19 +13,18 @@ import { EnumSelect } from "@/components/ui/enum-select"
 import { Field } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { NumberCell } from "@/components/ui/number-cell"
-import { fetchRuntimeStatus, fetchServerHealth, probeModbusDevice } from "@/lib/api"
+import { documentVersion, fetchServerHealth } from "@/lib/api"
 import { cn } from "@/lib/utils"
 import { useRuntime } from "@/state/runtime"
+import { useSnapshotFresh } from "@/state/live-feed"
 import type { Device } from "@/types/generated/Device"
 import type { ModbusAccess } from "@/types/generated/ModbusAccess"
 import type { ModbusChannel } from "@/types/generated/ModbusChannel"
 import type { ModbusChannelKind } from "@/types/generated/ModbusChannelKind"
 import type { ModbusDataBits } from "@/types/generated/ModbusDataBits"
 import type { ModbusDataType } from "@/types/generated/ModbusDataType"
-import type { ModbusDiagnostics } from "@/types/generated/ModbusDiagnostics"
 import type { ModbusFailsafe } from "@/types/generated/ModbusFailsafe"
 import type { ModbusParity } from "@/types/generated/ModbusParity"
-import type { ModbusProbeApiResponse } from "@/types/generated/ModbusProbeApiResponse"
 import type { ModbusStopBits } from "@/types/generated/ModbusStopBits"
 import type { ModbusTransport } from "@/types/generated/ModbusTransport"
 import type { ModbusWordOrder } from "@/types/generated/ModbusWordOrder"
@@ -42,27 +37,40 @@ import {
   useDeviceDraft,
   type DeviceEditorProps,
 } from "./deviceEditorShared"
+import { ModbusProbe, ModbusTelemetry } from "./ModbusReadout"
+import { isRegister, modbusReadOnly, registerWidth } from "./ioWiring"
+
+const PAGE_SIZE = 24
+
+function channelProblem(channels: ModbusChannel[]) {
+  const names = new Set<string>()
+  for (const [i, ch] of channels.entries()) {
+    if (!ch.name.trim()) return `Channel ${i + 1} needs a name.`
+    if (ch.name === "_healthy" || ch.name === "_poll_age_ms") return `${ch.name} is reserved for diagnostics.`
+    if (names.has(ch.name)) return `Duplicate channel name · ${ch.name}`
+    names.add(ch.name)
+    if (!Number.isInteger(ch.address) || ch.address < 0 || ch.address + registerWidth(ch) > 65536) {
+      return `${ch.name} · Choose a whole-number offset from 0 to ${65536 - registerWidth(ch)}.`
+    }
+    if (ch.scale && (Math.abs(ch.scale.eng_max - ch.scale.eng_min) < Number.EPSILON ||
+      Math.abs(ch.scale.raw_max - ch.scale.raw_min) < Number.EPSILON)) {
+      return `${ch.name} · Both the raw and engineering ranges need different endpoints.`
+    }
+  }
+}
 
 export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) {
-  const { isRunning, attached } = useRuntime()
+  const { isRunning, runningProject, project } = useRuntime()
+  const fresh = useSnapshotFresh()
+  const localRun = isRunning && !!runningProject && runningProject === project?.name
   const { draft, setDraft, dirty, reload, conflict } = useDeviceDraft(device)
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [expandedRow, setExpandedRow] = useState<number | null>(null)
-  const [demoAddr, setDemoAddr] = useState<string>("127.0.0.1:5502")
-  const [liveDiag, setLiveDiag] = useState<ModbusDiagnostics | null>(null)
-
-  // Live probe state
-  const [probeOpen, setProbeOpen] = useState(false)
-  const [probing, setProbing] = useState(false)
-  const [probeResult, setProbeResult] = useState<ModbusProbeApiResponse | null>(null)
-  const [probeError, setProbeError] = useState<string | null>(null)
-  const [adhocKind, setAdhocKind] = useState<ModbusChannelKind>("holding_register")
-  const [adhocAddr, setAdhocAddr] = useState(0)
-  const [adhocCount, setAdhocCount] = useState(2)
-  const probeSeqRef = useRef(0)
-  useEffect(() => () => {
-    probeSeqRef.current++
-  }, [])
+  const [demoAddr, setDemoAddr] = useState("")
+  const [channelQuery, setChannelQuery] = useState("")
+  const [pageIndex, setPageIndex] = useState(0)
+  const [editing, setEditing] = useState<number | null>(null)
+  const channelsRef = useRef<HTMLElement>(null)
 
   // Discover the server's built-in demo Modbus TCP slave address once.
   useEffect(() => {
@@ -77,33 +85,6 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
     }
   }, [])
 
-  // Poll live ModbusDiagnostics from /api/runtime/status while running locally.
-  useEffect(() => {
-    if (!isRunning || attached) {
-      setLiveDiag(null)
-      return
-    }
-    let cancelled = false
-    let timer: ReturnType<typeof setTimeout> | null = null
-    const tick = async () => {
-      try {
-        const status = await fetchRuntimeStatus()
-        if (!cancelled) {
-          const entry = status.device_health.find((d) => d.name === device.name)
-          setLiveDiag(entry?.modbus ?? null)
-        }
-      } catch {
-        /* ignore transient fetch failures */
-      }
-      if (!cancelled) timer = setTimeout(() => void tick(), 1500)
-    }
-    void tick()
-    return () => {
-      cancelled = true
-      if (timer !== null) clearTimeout(timer)
-    }
-  }, [isRunning, attached, device.name])
-
   if (draft.protocol !== "modbus") return null
 
   const update = (patch: Partial<typeof draft>) =>
@@ -112,50 +93,46 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
   const setChannel = (idx: number, patch: Partial<ModbusChannel>) => {
     const next = [...draft.channels]
     const merged: ModbusChannel = { ...next[idx], ...patch }
-    // Keep access consistent when switching to read-only input tables.
-    if (merged.kind === "discrete_input" || merged.kind === "input_register") {
+    if (modbusReadOnly(merged)) {
       merged.access = "read"
       delete merged.failsafe
       delete merged.deadband
     }
-    // Bit extraction only applies to 16-bit register channels.
-    if (
-      merged.kind === "coil" ||
-      merged.kind === "discrete_input" ||
-      merged.data_type === "u32" ||
-      merged.data_type === "i32" ||
-      merged.data_type === "f32"
-    ) {
-      delete merged.bit
+    if (!isRegister(merged.kind)) {
+      delete merged.scale
+      delete merged.deadband
     }
+    if (!isRegister(merged.kind) || registerWidth(merged) > 1) delete merged.bit
     next[idx] = merged
     update({ channels: next })
+  }
+
+  const appendChannels = (added: ModbusChannel[]) => {
+    const first = draft.channels.length
+    setChannelQuery("")
+    setPageIndex(Math.floor(first / PAGE_SIZE))
+    update({ channels: [...draft.channels, ...added] })
+    requestAnimationFrame(() => {
+      const input = channelsRef.current?.querySelector<HTMLInputElement>(`[data-channel-index="${first}"]`)
+      input?.focus()
+      input?.select()
+    })
   }
 
   const addChannel = () => {
     const usedNames = new Set(draft.channels.map((c) => c.name))
     let suffix = draft.channels.length
     while (usedNames.has(`ch_${suffix}`)) suffix++
-    const prev = draft.channels[draft.channels.length - 1]
-    const prevStep =
-      prev && (prev.data_type === "u32" || prev.data_type === "i32" || prev.data_type === "f32")
-        ? 2
-        : 1
-    const nextKind: ModbusChannelKind = prev?.kind ?? "holding_register"
-    const isInput = nextKind === "discrete_input" || nextKind === "input_register"
-    update({
-      channels: [
-        ...draft.channels,
-        {
-          name: `ch_${suffix}`,
-          kind: nextKind,
-          address: prev ? Math.min(65535, prev.address + prevStep) : 0,
-          data_type: prev?.data_type ?? "u16",
-          word_order: prev?.word_order ?? "hi_lo",
-          access: isInput ? "read" : prev?.access ?? "write",
-        },
-      ],
-    })
+    const prev = draft.channels.at(-1)
+    const width = prev ? registerWidth(prev) : 1
+    appendChannels([{
+      name: `ch_${suffix}`,
+      kind: prev?.kind ?? "holding_register",
+      address: prev ? prev.address + width : 0,
+      data_type: prev?.data_type ?? "u16",
+      word_order: prev?.word_order ?? "hi_lo",
+      access: "read",
+    }])
   }
 
   const removeChannel = (idx: number) => {
@@ -178,27 +155,22 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
     })
   }
 
-  const runProbe = async (adhoc: boolean) => {
-    const seq = ++probeSeqRef.current
-    setProbing(true)
-    setProbeError(null)
-    setProbeOpen(true)
-    try {
-      const res = await probeModbusDevice(
-        device.name,
-        adhoc ? { kind: adhocKind, address: adhocAddr, count: adhocCount } : {},
-      )
-      if (seq !== probeSeqRef.current) return
-      setProbeResult(res)
-    } catch (e) {
-      if (seq !== probeSeqRef.current) return
-      setProbeError(String(e))
-      setProbeResult(null)
-    } finally {
-      if (seq === probeSeqRef.current) setProbing(false)
-    }
-  }
-
+  const query = channelQuery.trim().toLowerCase()
+  const filtered = draft.channels.map((ch, i) => ({ ch, i })).filter(({ ch, i }) =>
+    !query || i === editing || `${ch.name} ${ch.kind} ${ch.address} ${ch.data_type}`.toLowerCase().includes(query),
+  )
+  const lastPage = Math.max(0, Math.ceil(filtered.length / PAGE_SIZE) - 1)
+  const page = Math.min(lastPage, pageIndex)
+  const start = page * PAGE_SIZE
+  // Bound the number of simultaneously mounted Radix selects on dense maps.
+  const visibleChannels = filtered.slice(start, start + PAGE_SIZE)
+  const declared = new Map(draft.channels.map((ch) => [ch.name, ch]))
+  const brokenBinding = link.iomap.mappings.find((m) => {
+    if (m.device !== device.name || m.channel === "_healthy" || m.channel === "_poll_age_ms") return false
+    const ch = declared.get(m.channel)
+    return !ch || (m.direction === "output" && modbusReadOnly(ch))
+  })
+  const minPoll = draft.transport.kind === "rtu" ? 10 : 5
   const modiconSuspect = draft.channels.some(
     (c) => c.address >= 30001 && c.address <= 49999,
   )
@@ -212,45 +184,23 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
         onSave={() => onSave(draft)}
         reload={reload}
         conflict={conflict}
+        validation={channelProblem(draft.channels)}
       />
 
       <div className="min-h-0 flex-1 space-y-6 overflow-auto p-4">
-        {/* Live closed-loop Modbus telemetry strip while runtime is active */}
-        {liveDiag && <LiveDiagnosticsBar diag={liveDiag} />}
-
+        {localRun && <ModbusTelemetry name={device.name} />}
         <section>
-          <SectionHeader
-            title="Connection"
-            action={
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={applyDemoPreset}
-                  title={`Point this device at the built-in local Modbus TCP simulator (${demoAddr})`}
-                >
-                  Use demo slave ({demoAddr})
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={probing}
-                  onClick={() => void runProbe(false)}
-                  title={
-                    dirty
-                      ? "Save changes first to probe your latest edits (currently probes the saved device config)"
-                      : "Connect directly to this Modbus slave, measure RTT, and decode registers across word orders"
-                  }
-                >
-                  {probing ? (
-                    <Loader2 className="mr-1.5 size-3.5 animate-spin" />
-                  ) : (
-                    <Activity className="mr-1.5 size-3.5" />
-                  )}
-                  Test &amp; Probe
-                </Button>
-              </div>
-            }
+          <ModbusProbe
+            key={documentVersion(draft)}
+            device={draft}
+            dirty={dirty}
+            serialBusy={localRun && draft.transport.kind === "rtu"}
+            onAdd={appendChannels}
+            preset={demoAddr && (
+              <Button size="sm" variant="ghost" onClick={applyDemoPreset}>
+                Use demo slave ({demoAddr})
+              </Button>
+            )}
           />
           <ModbusTransportEditor
             transport={draft.transport}
@@ -268,7 +218,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
             </Field>
             <Field label="Poll interval (ms)">
               <NumberCell
-                min={5}
+                min={minPoll}
                 max={60000}
                 fallback={100}
                 value={draft.poll_interval_ms}
@@ -277,7 +227,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
             </Field>
             <Field label="Request timeout (ms)">
               <NumberCell
-                min={50}
+                min={1}
                 max={30000}
                 fallback={1000}
                 value={draft.timeout_ms ?? 1000}
@@ -286,6 +236,9 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
             </Field>
           </div>
 
+          {draft.poll_interval_ms < minPoll && (
+            <div className="mt-2 text-xs text-warn">The adapter applies a minimum poll interval of {minPoll} ms.</div>
+          )}
           {/* Collapsible closed-loop tuning & bus resilience knobs */}
           <div className="mt-3">
             <button
@@ -373,147 +326,40 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
           </div>
         </section>
 
-        {/* Inline Live Probe & Word-Order Commissioning Drawer */}
-        {probeOpen && (
-          <section className="rounded-md border border-border bg-secondary/20 p-4">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <span className="text-sm font-medium">Live Modbus Probe</span>
-                {dirty && (
-                  <span className="text-xs text-warn">
-                    Save changes to probe newly edited settings
-                  </span>
-                )}
-              </div>
+        <section ref={channelsRef}>
+          <SectionHeader
+            title={`Channels · ${draft.channels.length}`}
+            action={
               <div className="flex flex-wrap items-center gap-2">
-                <EnumSelect<ModbusChannelKind>
-                  value={adhocKind}
-                  onValueChange={setAdhocKind}
-                  options={[
-                    { value: "holding_register", label: "Holding Reg" },
-                    { value: "input_register", label: "Input Reg" },
-                    { value: "coil", label: "Coil" },
-                    { value: "discrete_input", label: "Discrete In" },
-                  ]}
-                  className="h-7 w-32 text-xs"
-                />
-                <NumberCell
-                  min={0}
-                  max={65535}
-                  value={adhocAddr}
-                  onChange={setAdhocAddr}
-                  className="h-7 w-20 text-xs"
-                  aria-label="Probe address"
-                />
-                <NumberCell
-                  min={1}
-                  max={16}
-                  fallback={2}
-                  value={adhocCount}
-                  onChange={setAdhocCount}
-                  className="h-7 w-16 text-xs"
-                  aria-label="Probe count"
-                />
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={probing}
-                  onClick={() => void runProbe(true)}
-                >
-                  Read ad-hoc
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => setProbeOpen(false)}
-                >
-                  Hide
-                </Button>
-              </div>
-            </div>
-
-            {probeError && (
-              <div role="alert" className="text-xs text-destructive">
-                {probeError}
-              </div>
-            )}
-            {probeResult && (
-              <div className="space-y-2">
-                <div className="flex items-center gap-2 text-xs">
-                  {probeResult.ok ? (
-                    <span className="inline-flex items-center gap-1 font-medium text-highlight">
-                      <CheckCircle2 className="size-3.5" /> Connected
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center gap-1 font-medium text-destructive">
-                      <AlertCircle className="size-3.5" /> Failed
-                    </span>
-                  )}
-                  <span className="font-mono text-muted-foreground">
-                    RTT {Number.isFinite(probeResult.rtt_ms) ? `${probeResult.rtt_ms.toFixed(1)} ms` : "—"}
-                  </span>
-                  {probeResult.error && (
-                    <span className="text-destructive">{probeResult.error}</span>
-                  )}
-                </div>
-                {probeResult.channels.length > 0 && (
-                  <div className="overflow-x-auto rounded border border-border bg-background">
-                    <table className="ia2-table w-full min-w-[640px] text-xs">
-                      <thead>
-                        <tr className="border-b border-border text-muted-foreground">
-                          <th className="px-2 py-1.5">Channel</th>
-                          <th className="px-2 py-1.5">Addr</th>
-                          <th className="px-2 py-1.5">Raw hex</th>
-                          <th className="px-2 py-1.5">Decoded</th>
-                          <th className="px-2 py-1.5">All 32-bit word orders (f32 / i32)</th>
-                        </tr>
-                      </thead>
-                      <tbody className="font-mono">
-                        {probeResult.channels.map((ch, idx) => (
-                          <tr key={idx} className="border-b border-border/50 last:border-0">
-                            <td className="px-2 py-1.5">{ch.name}</td>
-                            <td className="px-2 py-1.5 text-muted-foreground">{ch.address}</td>
-                            <td className="px-2 py-1.5">{ch.raw_hex || "—"}</td>
-                            <td className="px-2 py-1.5">
-                              {ch.error ? (
-                                <span className="text-destructive">{ch.error}</span>
-                              ) : (
-                                ch.decoded
-                              )}
-                            </td>
-                            <td className="px-2 py-1.5 text-[11px] text-muted-foreground">
-                              {ch.decodings ? (
-                                <div className="flex flex-wrap gap-x-3 gap-y-0.5">
-                                  <span>ABCD: {fmtF32(ch.decodings.f32_hi_lo)}</span>
-                                  <span>CDAB: {fmtF32(ch.decodings.f32_lo_hi)}</span>
-                                  <span>BADC: {fmtF32(ch.decodings.f32_byte_swap_hi_lo)}</span>
-                                  <span>DCBA: {fmtF32(ch.decodings.f32_byte_swap_lo_hi)}</span>
-                                </div>
-                              ) : (
-                                "—"
-                              )}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                <Input type="search" aria-label="Filter channels" placeholder="Name, address or type"
+                  className="h-8 w-48 text-xs" value={channelQuery} onChange={(e) => {
+                    setChannelQuery(e.target.value)
+                    setPageIndex(0)
+                  }} />
+                {lastPage > 0 && (
+                  <div className="flex items-center gap-1 font-mono text-xs">
+                    <Button variant="ghost" size="xs" disabled={page === 0} onClick={() => setPageIndex(page - 1)}>
+                      Previous
+                    </Button>
+                    {start + 1}–{start + visibleChannels.length} / {filtered.length}
+                    <Button variant="ghost" size="xs" disabled={page === lastPage} onClick={() => setPageIndex(page + 1)}>
+                      Next
+                    </Button>
                   </div>
                 )}
+                <Button size="sm" variant="outline" onClick={addChannel}>
+                  <Plus className="size-3.5" /> Add channel
+                </Button>
               </div>
-            )}
-          </section>
-        )}
-
-        <section>
-          <SectionHeader
-            title="Channels"
-            action={
-              <Button size="sm" variant="ghost" onClick={addChannel}>
-                <Plus className="mr-1 size-3" />
-                Add channel
-              </Button>
             }
           />
+          {dirty && <p className="mb-2 text-xs text-muted-foreground">Save the device before editing variable links.</p>}
+          {brokenBinding && (
+            <p role="alert" className="mb-2 text-xs text-warn">
+              Check IO Mapping · {brokenBinding.application}.{brokenBinding.variable} uses {brokenBinding.channel},
+              which is {declared.has(brokenBinding.channel) ? "read-only" : "missing"}.
+            </p>
+          )}
           {modiconSuspect && (
             <div className="mb-3 flex items-start gap-2 rounded-md border border-warn/40 bg-warn/10 px-3 py-2 text-xs text-warn">
               <Info className="mt-0.5 size-3.5 shrink-0" />
@@ -531,6 +377,8 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
               <span className="font-mono">_healthy</span> and{" "}
               <span className="font-mono">_poll_age_ms</span> are also available in IO Mapping.
             </EmptyBox>
+          ) : visibleChannels.length === 0 ? (
+            <EmptyBox>No matching channels.</EmptyBox>
           ) : (
             <div className="min-w-0 overflow-x-auto">
               <table className="ia2-table w-full min-w-[860px]">
@@ -558,18 +406,14 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
                     </th>
                     <th className="px-2 py-1.5 text-left">Access</th>
                     <th className="px-2 py-1.5 text-left">Closed-loop</th>
-                    <th className="px-2 py-1.5 text-left">Linked to</th>
+                    <th className="px-2 py-1.5 text-left">{localRun ? "PLC variable · value" : "Linked to"}</th>
                     <th className="px-2 py-1.5"></th>
                   </tr>
                 </thead>
                 <tbody>
-                  {draft.channels.map((ch, i) => {
-                    const isReg =
-                      ch.kind === "holding_register" || ch.kind === "input_register"
-                    const is32 =
-                      ch.data_type === "u32" ||
-                      ch.data_type === "i32" ||
-                      ch.data_type === "f32"
+                  {visibleChannels.map(({ ch, i }) => {
+                    const isReg = isRegister(ch.kind)
+                    const is32 = registerWidth(ch) === 2
                     const isReadOnlyKind =
                       ch.kind === "discrete_input" || ch.kind === "input_register"
                     const badges: string[] = []
@@ -589,9 +433,14 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
                         <tr className="border-b border-border align-top last:border-0">
                           <td className="px-2 py-1.5">
                             <Input
+                              aria-label={`Channel name ${i + 1}`}
+                              data-channel-index={i}
                               value={ch.name}
+                              title={ch.name}
+                              onFocus={() => setEditing(i)}
+                              onBlur={() => setEditing(null)}
                               onChange={(e) => setChannel(i, { name: e.target.value })}
-                              className="h-8 w-28 font-mono"
+                              className="h-8 w-40 font-mono text-[13px]"
                             />
                           </td>
                           <td className="px-2 py-1.5">
@@ -604,23 +453,26 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
                                 { value: "holding_register", label: "Holding Register" },
                                 { value: "input_register", label: "Input Register" },
                               ]}
-                              className="h-8 w-36"
+                              className="h-8 w-36 px-2 text-xs"
                             />
                           </td>
                           <td className="px-2 py-1.5">
-                            <NumberCell
+                            <Input
+                              type="number"
                               min={0}
                               max={is32 ? 65534 : 65535}
-                              value={ch.address}
-                              onChange={(n) => setChannel(i, { address: n })}
-                              className="h-8 w-[72px] font-mono"
+                              aria-label={`Offset for ${ch.name}`}
+                              value={Number.isFinite(ch.address) ? ch.address : ""}
+                              onFocus={() => setEditing(i)}
+                              onBlur={() => setEditing(null)}
+                              onChange={(e) => setChannel(i, { address: e.currentTarget.valueAsNumber })}
+                              className="h-8 w-[84px] px-2 font-mono text-[13px]"
                             />
                           </td>
                           <td className="px-2 py-1.5">
-                            <EnumSelect<ModbusDataType>
+                            {isReg ? <EnumSelect<ModbusDataType>
                               value={ch.data_type ?? "u16"}
                               onValueChange={(v) => setChannel(i, { data_type: v })}
-                              disabled={!isReg}
                               options={[
                                 { value: "u16", label: "u16" },
                                 { value: "i16", label: "i16" },
@@ -628,22 +480,21 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
                                 { value: "i32", label: "i32 (2reg)" },
                                 { value: "f32", label: "f32 (2reg)" },
                               ]}
-                              className="h-8 w-28"
-                            />
+                              className="h-8 w-28 px-2 text-xs"
+                            /> : <span className="inline-block px-2 py-2 font-mono text-xs">BOOL</span>}
                           </td>
                           <td className="px-2 py-1.5">
-                            <EnumSelect<ModbusWordOrder>
+                            {is32 ? <EnumSelect<ModbusWordOrder>
                               value={ch.word_order ?? "hi_lo"}
                               onValueChange={(v) => setChannel(i, { word_order: v })}
-                              disabled={!isReg || !is32}
                               options={[
                                 { value: "hi_lo", label: "ABCD (hi-lo)" },
                                 { value: "lo_hi", label: "CDAB (lo-hi)" },
                                 { value: "byte_swap_hi_lo", label: "BADC" },
                                 { value: "byte_swap_lo_hi", label: "DCBA" },
                               ]}
-                              className="h-8 w-32"
-                            />
+                              className="h-8 w-32 px-2 text-xs"
+                            /> : <span className="inline-block px-2 py-2 text-xs text-muted-foreground">—</span>}
                           </td>
                           <td className="px-2 py-1.5">
                             <EnumSelect<ModbusAccess>
@@ -654,7 +505,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
                                 { value: "write", label: "write" },
                                 { value: "read", label: "read-only" },
                               ]}
-                              className="h-8 w-24"
+                              className="h-8 w-24 px-2 text-xs"
                             />
                           </td>
                           <td className="px-2 py-1.5">
@@ -674,7 +525,8 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
                             </button>
                           </td>
                           <td className="px-2 py-1.5">
-                            <LinkedToCell channelName={ch.name} link={link} />
+                            <LinkedToCell key={ch.name} channelName={ch.name} link={link}
+                              readOnly={modbusReadOnly(ch)} unsaved={dirty} fresh={localRun ? fresh : undefined} />
                           </td>
                           <td className="px-2 py-1.5 text-right">
                             <button
@@ -694,7 +546,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
                                 channel={ch}
                                 isReg={isReg}
                                 is16BitReg={isReg && !is32}
-                                isWritable={!isReadOnlyKind && (ch.access ?? "write") === "write"}
+                                isWritable={!modbusReadOnly(ch)}
                                 onChange={(patch) => setChannel(i, patch)}
                               />
                             </td>
@@ -710,63 +562,6 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
         </section>
       </div>
     </>
-  )
-}
-
-function fmtF32(v: number | null | undefined): string {
-  if (v == null) return "—"
-  if (!Number.isFinite(v)) return "NaN"
-  if (Math.abs(v) > 1e6 || (v !== 0 && Math.abs(v) < 1e-3)) return v.toExponential(2)
-  return v.toFixed(3)
-}
-
-function LiveDiagnosticsBar({ diag }: { diag: ModbusDiagnostics }) {
-  const errCount = Number(diag.transport_errors) + Number(diag.protocol_errors)
-  return (
-    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-md border border-border bg-secondary/40 px-3 py-2 font-mono text-xs">
-      <span
-        className={cn(
-          "inline-flex items-center gap-1.5 font-sans font-medium",
-          diag.connected ? "text-highlight" : "text-destructive",
-        )}
-      >
-        <span
-          className={cn(
-            "size-2 rounded-full",
-            diag.connected ? "bg-highlight" : "bg-destructive",
-          )}
-        />
-        {diag.connected ? "Modbus linked" : "Disconnected"}
-      </span>
-      <span className="text-muted-foreground">
-        RTT{" "}
-        <span className="text-foreground">
-          {Number.isFinite(diag.avg_rtt_ms) ? `${diag.avg_rtt_ms.toFixed(1)} ms` : "—"}
-        </span>{" "}
-        (max {Number.isFinite(diag.max_rtt_ms) ? `${diag.max_rtt_ms.toFixed(1)} ms` : "—"})
-      </span>
-      <span className="text-muted-foreground">
-        polls <span className="text-foreground">{Number(diag.poll_count).toLocaleString()}</span>{" "}
-        ({diag.span_count} spans)
-      </span>
-      {Number(diag.poll_overruns) > 0 && (
-        <span className="text-warn">overruns {Number(diag.poll_overruns)}</span>
-      )}
-      <span className="text-muted-foreground">
-        writes <span className="text-foreground">{Number(diag.write_count).toLocaleString()}</span>
-        {Number(diag.coalesced_writes) > 0 && ` (${Number(diag.coalesced_writes)} coalesced)`}
-      </span>
-      {errCount > 0 && (
-        <span className="text-destructive">
-          errors {errCount} (T:{Number(diag.transport_errors)} P:{Number(diag.protocol_errors)})
-        </span>
-      )}
-      {diag.last_error && (
-        <span className="truncate text-destructive" title={diag.last_error}>
-          {diag.last_error}
-        </span>
-      )}
-    </div>
   )
 }
 
@@ -803,6 +598,7 @@ function ChannelTuningRow({
               <input
                 type="checkbox"
                 checked={!!channel.scale}
+                disabled={!channel.scale && channel.bit != null}
                 onChange={(e) =>
                   onChange({
                     scale: e.target.checked
@@ -860,6 +656,7 @@ function ChannelTuningRow({
               <input
                 type="checkbox"
                 checked={channel.bit != null}
+                disabled={channel.bit == null && !!channel.scale}
                 onChange={(e) => onChange({ bit: e.target.checked ? 0 : undefined })}
               />
               Packed register bit (0–15)
@@ -876,7 +673,7 @@ function ChannelTuningRow({
           </div>
         )}
 
-        {isWritable && isReg && (
+        {isWritable && isReg && channel.bit == null && (
           <div className="space-y-1">
             <span className="block text-muted-foreground">Write deadband</span>
             <NumberCell

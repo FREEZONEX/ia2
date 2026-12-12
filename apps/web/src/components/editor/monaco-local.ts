@@ -13,3 +13,7 @@ globalThis.MonacoEnvironment = {
 // Configure before React mounts Editor: the loader otherwise fetches Monaco
 // from jsDelivr, which can leave an offline desktop stuck on "Loading...".
 loader.config({ monaco })
+
+// Keep the React entry behind this same import so that the local
+// worker and loader are always configured before the editor mounts.
+export { default } from "@monaco-editor/react"

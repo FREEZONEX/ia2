@@ -20,7 +20,7 @@ import { HmiFeedbackNotice, HmiStaleSources, resolveNodeFeedback } from "./hmi-n
 import { useHmiHost, type HmiHost } from "./host"
 import { OperationPanel } from "./OperationPanel"
 import { HmiSymbol, type SymbolLive } from "./symbols"
-import { SPAWN_STAGGER_MS, type SpawnAnimations } from "./use-hmi-document"
+import type { SpawnAnimations } from "./use-hmi-document"
 import { SPARKLINE_WINDOW_S } from "./use-hmi-history"
 
 // Memoized per-node renderer: prevents unchanged nodes from re-rendering
@@ -56,7 +56,7 @@ export const HmiCanvasNode = memo(function HmiCanvasNode({
     dragPos && dragPos.id === node.id
       ? { x: dragPos.x, y: dragPos.y }
       : { x: node.x, y: node.y }
-  const spawning = spawn.get(node.id)
+  const spawning = spawn.has(node.id)
   // Only control-surface node types fire gestures (mirrors validate_hmi's
   // action-host rule) — a tap on a text label must never reach the plant.
   const navigation: HmiAction | undefined = node.type === "nav" && node.target
@@ -72,8 +72,8 @@ export const HmiCanvasNode = memo(function HmiCanvasNode({
 
   const { state: feedback, sources: staleInputs } = resolveNodeFeedback(node, snapshot, snapshotFresh)
   const hasNotice = feedback === "unknown" || feedback === "stale"
-  const inlineFeedback =
-    !controlsView && node.type === "symbol" && (node.symbol === "indicator" || node.symbol === "switch")
+  const rowSymbol = node.type === "symbol" && (node.symbol === "indicator" || node.symbol === "switch")
+  const inlineFeedback = !controlsView && rowSymbol
   const inlineSource = !controlsView && (inlineFeedback || node.type === "value" || node.type === "input")
   const combined = inlineFeedback && feedback === "stale" && staleInputs.length > 0
   const sourceId = `${feedbackId}-sources`
@@ -88,7 +88,10 @@ export const HmiCanvasNode = memo(function HmiCanvasNode({
   const feedbackDescription = [
     hasNotice && !combined ? feedbackId : undefined, sourceBadge ? sourceId : undefined,
   ].filter(Boolean).join(" ") || undefined
+  // Movement represents a live signal. Keep the pipe geometry on a
+  // stalled stream, but never keep travelling streaks alive from an old bit.
   const body = renderKind(node, snapshot, history, onAction, host, mode, {
+    fresh: snapshotFresh,
     state: feedback,
     description: feedbackDescription,
     notice: inlineFeedback ? feedbackBadge : undefined,
@@ -112,7 +115,9 @@ export const HmiCanvasNode = memo(function HmiCanvasNode({
     <div
       data-hmi-id={node.id}
       data-hmi-type={node.type}
-      data-hmi-geometry={node.type === "shape" || (node.type === "symbol" && !tapAction) || undefined}
+      data-hmi-row={rowSymbol || undefined}
+      data-hmi-geometry={node.type === "shape" || (node.type === "text" && node.props.geometry === true)
+        || (node.type === "symbol" && !tapAction && (!rowSymbol || node.props.geometry === true)) || undefined}
       data-hmi-feedback={feedback}
       aria-label={keyboardActionable && node.type === "symbol" ? String(node.props.label ?? node.id) : undefined}
       aria-describedby={keyboardActionable ? feedbackDescription : undefined}
@@ -131,7 +136,7 @@ export const HmiCanvasNode = memo(function HmiCanvasNode({
       }
       className={cn(
         !controlsView && "absolute",
-        !controlsView && spawning !== undefined && "hmi-spawn",
+        !controlsView && spawning && "hmi-spawn",
         mode === "arrange" && "cursor-grab active:cursor-grabbing",
         mode === "operate" && tapAction && "cursor-pointer",
         selected === node.id &&
@@ -143,9 +148,6 @@ export const HmiCanvasNode = memo(function HmiCanvasNode({
         width: node.w > 0 ? node.w : undefined,
         height: node.h > 0 ? node.h : undefined,
         opacity: hidden ? 0.35 : undefined,
-        ...(spawning !== undefined
-          ? ({ "--spawn-delay": `${spawning.order * SPAWN_STAGGER_MS}ms` } as React.CSSProperties)
-          : {}),
       }}
       onPointerDown={(e) => {
         e.stopPropagation()
@@ -160,7 +162,7 @@ export const HmiCanvasNode = memo(function HmiCanvasNode({
       }}
     >
       {body}
-      {controlsView && node.type === "symbol" && tapAction && <span className="text-sm">{String(node.props.label ?? node.id)}</span>}
+      {controlsView && node.type === "symbol" && !rowSymbol && tapAction && <span className="text-sm">{String(node.props.label ?? node.id)}</span>}
       {!inlineFeedback && feedbackBadge}
       {!inlineSource && sourceBadge}
       {node.type === "group" &&
@@ -192,6 +194,7 @@ function renderKind(
   host: HmiHost,
   mode: CanvasMode,
   feedback: {
+    fresh: boolean
     state: StateFeedback | undefined
     description: string | undefined
     notice: ReactNode
@@ -268,7 +271,7 @@ function renderKind(
     case "symbol": {
       const live: SymbolLive = {}
       for (const [k, b] of Object.entries(node.bind)) {
-        live[k] = b === undefined ? null : resolveBinding(snapshot, b)
+        live[k] = b === undefined || (k === "flow" && !feedback.fresh) ? null : resolveBinding(snapshot, b)
       }
       const colorB = node.bind["color"]
       const liveColor =
@@ -322,7 +325,7 @@ function renderKind(
     case "alarmbar":
       return <AlarmBar host={host} />
     case "alarmlist":
-      return (
+      return host.alarmSummaryOnly ? <AlarmBar host={host} summary /> : (
         <AlarmList host={host} maxRows={node.max_rows} operate={mode === "operate"} />
       )
     case "button": {
@@ -423,7 +426,7 @@ function renderKind(
             )
           : pts.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x} ${y}`).join(" ")
       const flowB = node.bind["flow"]
-      const flowVal = flowB !== undefined ? resolveBinding(snapshot, flowB) : null
+      const flowVal = feedback.fresh && flowB !== undefined ? resolveBinding(snapshot, flowB) : null
       const flowing = flowVal != null && flowVal !== 0
       const casing = p["casing"] === true
       const arrow = p["arrow"] === true

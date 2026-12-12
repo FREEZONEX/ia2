@@ -113,11 +113,12 @@ cs run                                  # schedule everything in tasks.toml
 cs sim run scenarios/fill.toml          # PROVE behaviour against the sim device layer — CI-ready
 # Terminal-fault scenarios use expect_fault = { contains = "...", within_ms = 5000 }.
 # See examples/execution_budget for an ST infinite-loop regression.
+cs runtime status                       # compare running_project with the selected project
 cs runtime snapshot --vars level,pump   # live values
 cs runtime force pump_pct 50.0          # type-aware: REAL bit-packed, BOOL as 0/1
 cs get runtime/alarms && cs runtime ack level_high
 cs get runtime/history --query vars=level   # 1 Hz historian, ~2 h window
-cs stop                                 # requests stop immediately; cleanup continues
+cs stop                                 # global local stop, also cancels pending starts
 
 # ship it
 cs set edges/field_pi --host pi@plc.local
@@ -127,6 +128,13 @@ cs deploy field_pi                      # tar → ssh → versioned swap → sys
 # wrap a whole multi-step workflow in one steady takeover session
 cs agent run --label "build my_line" -- bash -c 'cs project create my_line; cs set pous/...; cs run'
 ```
+
+Try the [simulated tank](examples/loop_overview/) to generate a live HMI
+and compare commands with feedback without hardware. For Modbus, save the
+device, probe the target and import selected points before mapping them.
+Use **Monitor → Timing** to compare actual scan rate, missed deadlines and
+bus round trips. The last frame after Stop is historical. Verify device
+outputs separately.
 
 Every command's `--help` explains when to call it and
 what to call next — written for agent readers.

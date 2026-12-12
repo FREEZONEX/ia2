@@ -61,7 +61,9 @@ import {
 } from "@/lib/var-history"
 import { useRuntime, type RunningInfo } from "@/state/runtime"
 import { ScanOverruns, useScanOverruns } from "./ScanOverruns"
-import { liveFeedStore, useLastSnapshot } from "@/state/live-feed"
+import { MonitorRows, WINDOW_THRESHOLD } from "./MonitorRows"
+import { ScanDetails, type ScanTiming } from "./ScanDetails"
+import { liveFeedStore, useConnected, useLastSnapshot, useSnapshotFresh } from "@/state/live-feed"
 import type { AlarmState } from "@/types/generated/AlarmState"
 import type { VarSnapshot } from "@/types/generated/VarSnapshot"
 import type { VarValue } from "@/types/generated/VarValue"
@@ -75,7 +77,7 @@ const TREND_WINDOW_PRESETS = [
   { label: "5m", seconds: 300 },
 ] as const
 
-type QuickFilter = "all" | "pinned" | "forced"
+type QuickFilter = "all" | "pinned" | "forced" | "stale"
 
 function runningKeyOf(running: RunningInfo): string {
   if (!running) return "stopped"
@@ -95,9 +97,20 @@ export function MonitorPane({
   focused?: boolean
   onFocus?: () => void
 }) {
-  const { isRunning, running, attached, project } = useRuntime()
-  const lastSnapshot = useLastSnapshot()
-  const canWrite = isRunning && !attached
+  const { isRunning, running, runningProject, attached, project } = useRuntime()
+  const otherProject = !attached && runningProject && runningProject !== project?.name ? runningProject : null
+  const live = useLastSnapshot()
+  const connected = useConnected()
+  const fresh = useSnapshotFresh()
+  // Retain a read-only last frame for inspection after Stop. Never keep
+  // this frame in the shared feed where an HMI could treat it as current.
+  const held = useRef<{ project: string; frame: VarSnapshot } | null>(null)
+  useEffect(() => {
+    if (attached || otherProject || (isRunning && !live) || held.current?.project !== project?.name) held.current = null
+    if (live && project && !attached && !otherProject) held.current = { project: project.name, frame: live }
+  }, [project, live, attached, otherProject, isRunning])
+  const lastSnapshot = otherProject ? null : live ??
+    (!isRunning && !attached && held.current?.project === project?.name ? held.current?.frame ?? null : null)
 
   const [mode, setMode] = useState<"running" | "paused" | "step" | null>(null)
   const [forces, setForces] = useState<Set<string>>(new Set())
@@ -107,7 +120,9 @@ export function MonitorPane({
   const [retainAttention, setRetainAttention] = useState(false)
   const [statusError, setStatusError] = useState<string | null>(null)
   const [runtimeFault, setRuntimeFault] = useState<string | null>(null)
-  const [scanTiming, setScanTiming] = useState<{ lastUs: number; maxUs: number } | null>(null)
+  const [scanTiming, setScanTiming] = useState<ScanTiming | null>(null)
+  const feedStale = !!project && isRunning && !!live && (!connected || (!fresh && mode !== "paused"))
+  const canWrite = isRunning && !attached && !otherProject && !feedStale && !statusError
   const [query, setQuery] = useState("")
   const [quickFilter, setQuickFilter] = useState<QuickFilter>("all")
   const [trendWindowS, setTrendWindowS] = useState<number>(MONITOR_MAX_TREND_WINDOW_S)
@@ -133,9 +148,9 @@ export function MonitorPane({
       const data = await fetchRuntimeStatus()
       if (revision !== revisionRef.current || poll <= appliedPoll.current) return
       appliedPoll.current = poll
-      if (generation === liveFeedStore.getGeneration()) {
-        observe(data.running ? data : null, `${data.project}/${generation}`)
-      }
+      if (generation !== liveFeedStore.getGeneration()) return
+      liveFeedStore.setScanPeriodMs(data.scan_period_ms, generation)
+      observe(data.running ? data : null, `${data.running_project}/${generation}`)
       const retain = data.retain
       setRetainAttention(!!retain?.attention)
       setRetainNotice(
@@ -161,7 +176,7 @@ export function MonitorPane({
       const lastUs = data.last_scan_us != null ? Number(data.last_scan_us) : null
       const maxUs = data.max_scan_us != null ? Number(data.max_scan_us) : null
       setScanTiming(
-        data.running && lastUs != null && maxUs != null ? { lastUs, maxUs } : null,
+        data.running && lastUs != null && maxUs != null ? { lastUs, maxUs, periodMs: data.scan_period_ms } : null,
       )
       setStatusError(null)
     } catch (error) {
@@ -179,7 +194,9 @@ export function MonitorPane({
   // storm when stopped, while preserving RETAIN/fault visibility on stop!).
   useEffect(() => {
     observe(null)
-    if (attached) {
+    if (attached || otherProject) {
+      setStatusError(null)
+      setRuntimeFault(null)
       setRetainNotice(null)
       setMode(null)
       setForces(new Set())
@@ -202,12 +219,12 @@ export function MonitorPane({
       if (timer !== null) clearTimeout(timer)
       revisionRef.current++
     }
-  }, [isRunning, attached, refreshStatus, observe])
+  }, [isRunning, attached, refreshStatus, observe, otherProject, project?.name])
 
   // Local alarm polling: skipped while stopped or attached to a remote edge;
   // uses recursive setTimeout so slow responses never pile up.
   useEffect(() => {
-    if (!isRunning || attached) {
+    if (!isRunning || attached || otherProject) {
       setAlarms([])
       setAlarmPollError(null)
       setAlarmAckError(null)
@@ -232,7 +249,7 @@ export function MonitorPane({
       cancelled = true
       if (timer !== null) clearTimeout(timer)
     }
-  }, [isRunning, attached])
+  }, [isRunning, attached, otherProject, project?.name])
 
   const ackAlarm = useCallback(async (id: string) => {
     setAckingAlarmId(id)
@@ -290,7 +307,7 @@ export function MonitorPane({
 
   // Preserve pinned trends across POU tab switches! Reset history/pins only
   // when switching projects or starting a different running target.
-  const scopeKey = `${project?.name ?? ""}::${runningKeyOf(running)}`
+  const scopeKey = `${project?.name ?? ""}/${attached?.localPort ?? "local"}::${runningKeyOf(running)}`
   const prevScopeRef = useRef<string>(scopeKey)
   useEffect(() => {
     if (prevScopeRef.current === scopeKey) return
@@ -336,10 +353,11 @@ export function MonitorPane({
         if (tbuf) pushTimedHistory(tbuf, tsec, n, MONITOR_MAX_TREND_WINDOW_S)
       }
     }
-    setHistoryVersion((v) => v + 1)
-  }, [lastSnapshot])
+    if (!collapsed) setHistoryVersion((v) => v + 1)
+  }, [lastSnapshot, collapsed])
 
   const seedTrend = useCallback(async (name: string) => {
+    if (attached || otherProject) return
     const epoch = seedEpochRef.current
     try {
       const resp = await fetchRuntimeHistory([name], { stepMs: 1000 })
@@ -355,7 +373,7 @@ export function MonitorPane({
     } catch {
       /* history is best-effort; live feed fills forward */
     }
-  }, [])
+  }, [attached, otherProject])
 
   useEffect(() => {
     for (const name of pinned) {
@@ -406,16 +424,20 @@ export function MonitorPane({
   }, [collapsed, pinnedList, trendWindowS, historyVersion])
 
   const vars = lastSnapshot?.vars ?? []
-  const stale = !!lastSnapshot && !isRunning
+  const stale = !!lastSnapshot && (!isRunning || feedStale)
+  const staleCount = vars.reduce((total, v) => total + Number(v.input?.stale === true), 0)
   const lowerQuery = query.trim().toLowerCase()
 
   const visibleVars = useMemo(() => {
     if (collapsed) return []
+    if (quickFilter === "all" && !lowerQuery) return vars
     return vars.filter((variable) => {
       if (quickFilter === "pinned" && !pinned.has(variable.name)) return false
+      if (quickFilter === "stale" && !variable.input?.stale) return false
       if (quickFilter === "forced" && !forces.has(variable.name)) return false
       if (!lowerQuery) return true
-      return `${variable.name} ${variable.type_name}`.toLowerCase().includes(lowerQuery)
+      return [variable.name, variable.type_name, variable.input?.device, variable.input?.channel]
+        .some(field => field?.toLowerCase().includes(lowerQuery))
     })
   }, [collapsed, vars, quickFilter, pinned, forces, lowerQuery])
 
@@ -444,6 +466,7 @@ export function MonitorPane({
       commandError,
       statusError,
       runtimeFault,
+      feedStale && (connected ? "Scan feedback stale" : "Live feedback disconnected"),
       collapsed ? alarmError : null,
       collapsed && retainAttention ? retainNotice : null,
     ]
@@ -458,7 +481,9 @@ export function MonitorPane({
           title={focused ? "Runtime monitor" : "Monitor"}
           meta={
             <>
-              <RunningPill running={running} isRunning={isRunning} />
+              {otherProject
+                ? <span className="truncate text-warn">Running in {otherProject}</span>
+                : <RunningPill running={running} isRunning={isRunning} />}
               {mode && mode !== "running" && (
                 <span className="text-xs text-warn">
                   {mode === "step" ? "Stepping" : "Paused"}
@@ -478,15 +503,11 @@ export function MonitorPane({
           }
           actions={
             <>
+              {isRunning && !attached && !otherProject && !statusError && !feedStale && scanTiming && (
+                <ScanDetails timing={scanTiming} observation={observation} devices={lastSnapshot?.device_health ?? []} />
+              )}
               {lastSnapshot && (
-                <span
-                  className="font-mono text-xs tabular-nums text-muted-foreground/75"
-                  title={
-                    scanTiming
-                      ? `Last scan: ${fmtScanUs(scanTiming.lastUs)} · peak: ${fmtScanUs(scanTiming.maxUs)}`
-                      : undefined
-                  }
-                >
+                <span className="whitespace-nowrap font-mono text-xs tabular-nums text-muted-foreground">
                   {stale && "Last "}scan #{Number(lastSnapshot.scan_count)}
                 </span>
               )}
@@ -535,7 +556,7 @@ export function MonitorPane({
       )}
       {!collapsed && (
         <div id="monitor-content" className="flex min-h-0 flex-1 flex-col">
-          {(vars.length > 0 || (isRunning && !attached)) && (
+          {(vars.length > 0 || (isRunning && !attached && !otherProject)) && (
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-2">
               {vars.length > 0 && (
                 <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
@@ -562,7 +583,7 @@ export function MonitorPane({
                       {visibleVars.length}
                     </span>
                   </label>
-                  {(pinned.size > 0 || forces.size > 0 || quickFilter !== "all") && (
+                  {(pinned.size > 0 || forces.size > 0 || staleCount > 0 || quickFilter !== "all") && (
                     <div
                       className="inline-flex items-center rounded border border-border bg-secondary/40 p-0.5 text-xs"
                       role="group"
@@ -573,10 +594,12 @@ export function MonitorPane({
                           ["all", "All"],
                           ["pinned", `Pinned (${pinned.size})`],
                           ["forced", `Forced (${forces.size})`],
+                          ["stale", `Stale (${staleCount})`],
                         ] as const
-                      ).map(([key, lbl]) => (
+                      ).map(([key, lbl]) => key === "stale" && !staleCount && quickFilter !== "stale" ? null : (
                         <button
                           key={key}
+                          aria-pressed={quickFilter === key}
                           type="button"
                           onClick={() => setQuickFilter(key)}
                           className={cn(
@@ -621,7 +644,7 @@ export function MonitorPane({
             </div>
           )}
           <div className="min-h-0 flex-1 overflow-auto [scrollbar-gutter:stable]">
-            {isRunning && !attached && (alarms.length > 0 || !!alarmError) && (
+            {isRunning && !attached && !otherProject && (alarms.length > 0 || !!alarmError) && (
               <AlarmsSection
                 alarms={alarms}
                 alarmError={alarmError}
@@ -631,7 +654,7 @@ export function MonitorPane({
                 onAck={ackAlarm}
               />
             )}
-            {pinnedSeries.length > 0 && (
+            {!otherProject && pinnedSeries.length > 0 && (
               <div className="border-b border-border px-4 py-3">
                 <div className="mb-1 flex items-center justify-end gap-1">
                   {TREND_WINDOW_PRESETS.map((preset) => (
@@ -653,7 +676,10 @@ export function MonitorPane({
                 <TrendChart series={pinnedSeries} windowS={trendWindowS} />
               </div>
             )}
-            {!lastSnapshot ? (
+            {otherProject ? (
+              <EmptyState className="px-4 py-4" title={`The controller is running ${otherProject}`}
+                description="Open that project to inspect its values and issue debug commands." />
+            ) : !lastSnapshot ? (
               <EmptyState
                 className="px-4 py-4 [&_h2+div]:mt-1"
                 icon={<Play />}
@@ -674,10 +700,10 @@ export function MonitorPane({
               <EmptyState
                 className="px-4 py-4 [&_h2+div]:mt-1"
                 title="No matching variables"
-                description="Search by variable name or IEC type."
+                description="Search by variable, IEC type, input device or channel."
               />
             ) : (
-              <Table className="ia2-readings w-full min-w-[720px] table-fixed border-collapse">
+              <Table data-windowed={visibleVars.length > WINDOW_THRESHOLD || undefined} aria-rowcount={visibleVars.length + 1} className="ia2-readings w-full min-w-[720px] table-fixed border-collapse">
                 {/* Fixed 6-column layout: live values and history strips never shift column geometry. */}
                 <colgroup>
                   <col className="w-10" />
@@ -699,32 +725,24 @@ export function MonitorPane({
                     <th className="px-2 py-2 text-center font-medium">Force</th>
                   </tr>
                 </thead>
-                <tbody>
-                  {(() => {
-                    const seen = new Map<string, number>()
-                    return visibleVars.map((variable) => {
-                      const occ = seen.get(variable.name) ?? 0
-                      seen.set(variable.name, occ + 1)
-                      const rowKey = occ === 0 ? variable.name : `${variable.name}#${occ}`
-                      return (
-                        <VarRow
-                          key={rowKey}
-                          v={variable}
-                          history={historyRef.current.get(variable.name) ?? EMPTY_HISTORY}
-                          historyVersion={historyVersion}
-                          isPinned={pinned.has(variable.name)}
-                          sparkColor={colorByName[variable.name]}
-                          onPin={togglePin}
-                          stale={stale}
-                          canWrite={canWrite && !pendingCommand}
-                          forced={forces.has(variable.name)}
-                          onToggleForce={onToggleForce}
-                          onWrite={onWriteVar}
-                        />
-                      )
-                    })
-                  })()}
-                </tbody>
+                <MonitorRows variables={visibleVars} renderRow={(variable, key, rowIndex, top) => (
+                  <VarRow
+                    key={key}
+                    rowIndex={rowIndex}
+                    top={top}
+                    v={variable}
+                    history={historyRef.current.get(variable.name) ?? EMPTY_HISTORY}
+                    historyVersion={historyVersion}
+                    isPinned={pinned.has(variable.name)}
+                    sparkColor={colorByName[variable.name]}
+                    onPin={togglePin}
+                    stale={stale}
+                    canWrite={canWrite && !pendingCommand}
+                    forced={forces.has(variable.name)}
+                    onToggleForce={onToggleForce}
+                    onWrite={onWriteVar}
+                  />
+                )} />
               </Table>
             )}
           </div>
@@ -735,11 +753,6 @@ export function MonitorPane({
 }
 
 const EMPTY_HISTORY: (number | null)[] = []
-
-function fmtScanUs(us: number): string {
-  if (us >= 1000) return `${(us / 1000).toFixed(2)} ms`
-  return `${us} µs`
-}
 
 function RunningPill({
   running,
@@ -863,6 +876,8 @@ function Tag({
 }
 
 interface VarRowProps {
+  top?: number
+  rowIndex: number
   v: VarValue
   history: (number | null)[]
   historyVersion: number
@@ -877,6 +892,8 @@ interface VarRowProps {
 }
 
 const VarRow = memo(function VarRow({
+  top,
+  rowIndex,
   v,
   history,
   isPinned,
@@ -899,6 +916,8 @@ const VarRow = memo(function VarRow({
   )
   return (
     <tr
+      aria-rowindex={rowIndex}
+      style={top == null ? undefined : { top }}
       className={cn(
         "h-10 border-b border-border/50 hover:bg-muted/50",
         (stale || inputStale) && "text-muted-foreground",
@@ -926,7 +945,11 @@ const VarRow = memo(function VarRow({
       </td>
       <th scope="row" className="px-2 text-left font-mono font-normal" title={v.name}>
         <div className="flex min-w-0 items-center gap-2">
-          <span className="min-w-0 truncate">{v.name}</span>
+          <span className="flex min-w-0 flex-col">
+            <span className="truncate">{v.name}</span>
+            {v.input && <span className="truncate text-[11px] leading-4 text-muted-foreground"
+              title={`${v.input.device}/${v.input.channel}`}>{v.input.device}/{v.input.channel}</span>}
+          </span>
           {inputStale && (
             <span
               className="shrink-0 text-xs text-warn"
@@ -1038,9 +1061,6 @@ export function NumericEditor({
   const dirty = useRef(false)
   const valueRef = useRef(value)
   valueRef.current = value
-  useEffect(() => {
-    if (!editing) setDraft(value)
-  }, [value, editing])
   const commit = async () => {
     if (!dirty.current) return
     dirty.current = false
@@ -1061,8 +1081,11 @@ export function NumericEditor({
         inputMode="decimal"
         aria-label={`Value for ${name}`}
         aria-invalid={!!error}
-        value={draft}
-        onFocus={() => setEditing(true)}
+        value={editing ? draft : value}
+        onFocus={() => {
+          setDraft(value)
+          setEditing(true)
+        }}
         onChange={(event) => {
           dirty.current = true
           setDraft(event.target.value)

@@ -3,10 +3,7 @@ import { useHmiMutation } from "@/state/hmi-live"
 import type { HmiDoc } from "@/types/generated/HmiDoc"
 import type { HmiHost } from "./host"
 
-/** Per-element delay inside one spawn batch. */
-export const SPAWN_STAGGER_MS = 80
-
-export type SpawnAnimations = Map<string, { until: number; order: number }>
+export type SpawnAnimations = ReadonlySet<string>
 export type LoadedHmi = { doc: HmiDoc; revision: number }
 
 export function useHmiDocument(
@@ -44,40 +41,21 @@ export function useHmiDocument(
   }, [load])
   useEffect(() => { void load() }, [load, refreshToken])
 
-  // Spawn animation bookkeeping: ids touched by the latest mutation get
-  // the class until their timer expires. A ref map keeps timers out of
-  // render; the `anim` state just triggers the re-render.
-  const spawnRef = useRef<SpawnAnimations>(new Map())
-  const [, bumpAnim] = useState(0)
+  // CSS fades all touched nodes together for 180 ms. A full generation
+  // shouldn't schedule a second geometry search per node on every scan.
+  const [spawn, setSpawn] = useState<SpawnAnimations>(() => new Set())
   useEffect(() => {
-    spawnRef.current.clear()
-    bumpAnim((n) => n + 1)
-  }, [path])
-  useEffect(() => {
-    if (!mutation || mutation.path !== path) return
-    void load()
-    if (mutation.touched.length > 0) {
-      // Per-batch stagger: each touched element's frame/pop/glow chain
-      // starts SPAWN_STAGGER_MS after the previous one, so a batch
-      // reads as a wave of drawing. The expiry covers the last
-      // element's full chain.
-      const life = 1400 + mutation.touched.length * SPAWN_STAGGER_MS
-      const until = Date.now() + life
-      mutation.touched.forEach((id, order) => {
-        spawnRef.current.set(id, { until, order })
-      })
-      bumpAnim((n) => n + 1)
-      const t = setTimeout(() => {
-        const now = Date.now()
-        for (const [id, s] of spawnRef.current) {
-          if (s.until <= now) spawnRef.current.delete(id)
-        }
-        bumpAnim((n) => n + 1)
-      }, life + 50)
-      return () => clearTimeout(t)
+    if (!mutation || mutation.path !== path) {
+      setSpawn(new Set())
+      return
     }
+    void load()
+    setSpawn(new Set(mutation.touched))
+    if (mutation.touched.length === 0) return
+    const timer = setTimeout(() => setSpawn(new Set()), 300)
+    return () => clearTimeout(timer)
   }, [mutation, path, load])
 
   const isCurrentRevision = useCallback((revision: number) => loadRevision.current === revision, [])
-  return { loaded, loadError, load, isCurrentRevision, spawn: spawnRef.current }
+  return { loaded, loadError, load, isCurrentRevision, spawn }
 }

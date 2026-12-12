@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import type { DiagnosticIndex } from "@/components/editor/shared/diagnostics"
 import { powerClass } from "@/components/editor/shared/power"
 import { roundedOrthoPath } from "@/components/editor/sfc/layout"
@@ -119,19 +119,8 @@ export function FbdCanvas({
   } | null>(null)
   const svgRef = useRef<SVGSVGElement | null>(null)
 
-  // Expand viewBox leftwards when a block sits near x=0 so left-side live
-  // input value hints (`TRUE` / `FALSE` / numbers) never clip at x=0.
-  let minX = 0
-  if (liveValues) {
-    for (const b of prog.blocks) {
-      const lay = layout.blockById.get(b.id)
-      if (!lay) continue
-      if (b.inputs.some((inp) => inp.value.kind === "var")) {
-        minX = Math.min(minX, Math.floor(lay.x - 68))
-      }
-    }
-  }
-  const viewWidth = layout.width - minX
+  const { minX, width: viewWidth } = layout
+  const blocks = useMemo(() => new Map(prog.blocks.map((b) => [b.id, b])), [prog.blocks])
 
   const clientToSvg = (clientX: number, clientY: number): { x: number; y: number } => {
     const svg = svgRef.current
@@ -158,7 +147,7 @@ export function FbdCanvas({
         nx = Math.round(nx / 10) * 10
         ny = Math.round(ny / 10) * 10
       }
-      onMoveBlock(drag.id, { x: nx, y: ny })
+      onMoveBlock(drag.id, { x: Math.max(0, nx), y: Math.max(20, ny) })
       return
     }
     if (wireDrag) {
@@ -168,7 +157,10 @@ export function FbdCanvas({
   }
 
   const findDropTarget = (svgX: number, svgY: number): WireDropTarget | null => {
-    const HIT_RADIUS = 14
+    // The hit radius exceeds half the pin spacing. Resolve overlaps by
+    // distance so a drop on PT cannot silently bind the adjacent IN pin.
+    let bestDistance = 14
+    let target: WireDropTarget | null = null
     for (const block of prog.blocks) {
       if (wireDrag && block.id === wireDrag.fromBlockId) continue
       const lay = layout.blockById.get(block.id)
@@ -179,12 +171,13 @@ export function FbdCanvas({
         const x = lay.x - STUB_LEN
         const y = lay.y + HEADER_H + i * PIN_ROW_H + PIN_ROW_H / 2
         const d = Math.hypot(svgX - x, svgY - y)
-        if (d <= HIT_RADIUS) {
-          return { blockId: block.id, pin: input.pin }
+        if (d < bestDistance) {
+          target = { blockId: block.id, pin: input.pin }
+          bestDistance = d
         }
       }
     }
-    return null
+    return target
   }
 
   const onCanvasPointerUp = (e: React.PointerEvent) => {
@@ -249,21 +242,19 @@ export function FbdCanvas({
       {/* Orthogonal inter-block wires (drawn before blocks so cards sit crisp on top). */}
       {prog.blocks.flatMap((b) =>
         b.inputs
-          .filter((inp) => inp.value.kind === "block")
-          .map((inp) => {
+          .map((inp, targetPinIdx) => {
             const src = inp.value
             if (src.kind !== "block") return null
             const from = layout.blockById.get(src.block_id)
             const to = layout.blockById.get(b.id)
             if (!from || !to) return null
-            const targetPinIdx = b.inputs.findIndex((x) => x.pin === inp.pin)
             const x1 = from.x + from.w + STUB_LEN
-            const y1 = outputPinCy(prog.blocks, from, src.block_id, src.pin)
+            const srcBlock = blocks.get(src.block_id)
+            const y1 = outputPinCy(srcBlock, from, src.pin)
             const x2 = to.x - STUB_LEN
             const y2 = to.y + HEADER_H + targetPinIdx * PIN_ROW_H + PIN_ROW_H / 2
             const lane = wireCounter++
             const d = buildOrthogonalWirePath(x1, y1, x2, y2, from, to, lane)
-            const srcBlock = prog.blocks.find((bb) => bb.id === src.block_id)
             const powered =
               liveValues && srcBlock ? liveValues.pin(srcBlock, src.pin) : null
             const wireKey = `${src.block_id}.${src.pin}->${b.id}.${inp.pin}`
@@ -442,14 +433,14 @@ export function FbdCanvas({
         outCountBySourcePin.set(pinKey, stackIdx + 1)
 
         const x1 = from.x + from.w + STUB_LEN
-        const y1 = outputPinCy(prog.blocks, from, o.from_block, o.from_pin)
+        const srcBlock = blocks.get(o.from_block)
+        const y1 = outputPinCy(srcBlock, from, o.from_pin)
         const hasDownstream = pinsWithDownstreamWire.has(pinKey)
         const targetY = hasDownstream
           ? from.y + from.h + 18 + stackIdx * 24
           : y1 + stackIdx * 24
         const tapX = x1 + 10
         const x2 = hasDownstream ? tapX + 12 : x1 + 36
-        const srcBlock = prog.blocks.find((b) => b.id === o.from_block)
         const powered =
           liveValues && srcBlock ? liveValues.pin(srcBlock, o.from_pin) : null
         const liveText =

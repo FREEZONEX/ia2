@@ -10,6 +10,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "test": "vitest run",
+    "test:monitor-load": "node scripts/check-monitor-load.mjs",
     "test:monitor-layout": "node scripts/check-monitor-layout.mjs",
     "test:workbench": "node scripts/check-workbench.mjs",
     "test:operator-panel": "node scripts/check-operator-panel.mjs",

@@ -1,0 +1,69 @@
+import { Popover } from "radix-ui"
+import { Activity } from "@/components/ui/icons"
+import type { DeviceHealth } from "@/types/generated/DeviceHealth"
+import type { ScanObservation } from "./ScanOverruns"
+
+export type ScanTiming = { lastUs: number; maxUs: number; periodMs: number | null }
+
+function duration(us: number) {
+  if (us >= 1000) return `${(us / 1000).toFixed(2)} ms`
+  return `${us} µs`
+}
+
+/** Read-only timing inspection. Reuse status samples and transport diagnostics
+ * from the same run. There are no additional API requests on open. */
+export function ScanDetails({ timing, observation, devices }: {
+  timing: ScanTiming
+  observation: ScanObservation | null
+  devices: DeviceHealth[]
+}) {
+  const rate = observation?.hz
+  const period = timing.periodMs
+  return (
+    <Popover.Root>
+      <Popover.Trigger
+        aria-label="Scan timing and Modbus diagnostics"
+        className="inline-flex h-7 items-center gap-1.5 rounded px-1.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <Activity className="size-3.5" />
+        <span className="hidden font-mono tabular-nums md:inline">
+          {rate == null ? "Timing" : `${rate.toFixed(1)} Hz`}
+        </span>
+      </Popover.Trigger>
+      <Popover.Portal>
+        <Popover.Content align="end" sideOffset={6} collisionPadding={12}
+          aria-label="Scan timing"
+          className="z-50 max-h-[min(70vh,480px)] w-[min(360px,90vw)] overflow-auto rounded-md border border-border bg-card p-4 text-sm text-foreground shadow-lg">
+          <h3 className="mb-3 font-semibold">Scan timing</h3>
+          <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-xs [&_dd]:text-right [&_dd]:font-mono [&_dt]:text-muted-foreground">
+            <dt>Fastest task</dt><dd>{period ? `${period} ms` : "—"}</dd>
+            <dt>Observed rate</dt>
+            <dd>{rate == null ? "—" : `${rate.toFixed(2)} Hz`}</dd>
+            <dt>Execution · last / peak</dt><dd>{duration(timing.lastUs)} / {duration(timing.maxUs)}</dd>
+            <dt>Missed deadlines</dt><dd>{observation?.total.toLocaleString() ?? "—"}</dd>
+            {observation?.seconds != null && <>
+              <dt>Last {observation.seconds.toFixed(1)} s</dt><dd>+{observation.delta}</dd>
+            </>}
+          </dl>
+          {devices.map(({ name, healthy, modbus: bus }) => bus && (
+            <div key={name} className="mt-3 border-t border-border pt-3">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <span className="truncate font-mono text-xs" title={name}>{name}</span>
+                <span className={healthy && bus.connected ? "text-xs text-muted-foreground" : "text-xs text-warn"}>
+                  {healthy && bus.connected ? "Modbus" : "Link down"}
+                </span>
+              </div>
+              <dl className="grid grid-cols-[auto_1fr] gap-y-1.5 text-xs [&_dd]:text-right [&_dd]:font-mono [&_dt]:text-muted-foreground">
+                <dt>RTT · mean / peak</dt><dd>{bus.avg_rtt_ms.toFixed(2)} / {bus.max_rtt_ms.toFixed(2)} ms</dd>
+                <dt>Polls / overruns</dt><dd>{String(bus.poll_count)} / {String(bus.poll_overruns)}</dd>
+                <dt>Writes / coalesced</dt><dd>{String(bus.write_count)} / {String(bus.coalesced_writes)}</dd>
+                <dt>Transport / protocol errors</dt><dd>{String(bus.transport_errors)} / {String(bus.protocol_errors)}</dd>
+              </dl>
+              {bus.last_error && <p className="mt-2 break-words text-xs text-warn">{bus.last_error}</p>}
+            </div>
+          ))}
+        </Popover.Content>
+      </Popover.Portal>
+    </Popover.Root>
+  )
+}

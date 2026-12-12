@@ -13,6 +13,7 @@ import type { Direction } from "@/types/generated/Direction"
 import type { IoMap } from "@/types/generated/IoMap"
 import type { Mapping } from "@/types/generated/Mapping"
 import type { VariableInfo } from "@/types/generated/VariableInfo"
+import { PlcReading } from "./IoFeedback"
 
 // ============================================================
 //  Shared plumbing for the per-protocol device editors
@@ -60,6 +61,7 @@ export function DeviceSaveBar({
   onSave,
   reload,
   conflict,
+  validation,
 }: {
   name: string
   protocol: string
@@ -67,11 +69,12 @@ export function DeviceSaveBar({
   onSave: () => Promise<void>
   reload: () => Promise<void>
   conflict: boolean
+  validation?: string
 }) {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const save = useCallback(async () => {
-    if (saving || !dirty) return
+    if (saving || !dirty || validation) return
     setSaving(true)
     setError(null)
     try {
@@ -81,7 +84,7 @@ export function DeviceSaveBar({
     } finally {
       setSaving(false)
     }
-  }, [saving, dirty, onSave])
+  }, [saving, dirty, onSave, validation])
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -103,14 +106,14 @@ export function DeviceSaveBar({
         actions={
           <>
             <DocumentReloadButton reload={reload} conflict={conflict} />
-            <Button size="sm" onClick={() => void save()} disabled={!dirty || saving} aria-busy={saving}>
+            <Button size="sm" onClick={() => void save()} disabled={!dirty || saving || !!validation} aria-busy={saving}>
               <Save className="size-4" />
               {saving ? "Saving…" : "Save changes"}
             </Button>
           </>
         }
       />
-      {error && <ErrorBox className="m-4 mb-0">{error}</ErrorBox>}
+      {(validation || error) && <ErrorBox className="m-4 mb-0">{validation || error}</ErrorBox>}
     </>
   )
 }
@@ -151,15 +154,30 @@ function mappingKey(m: Mapping): string {
 export function LinkedToCell({
   channelName,
   link,
+  readOnly = false,
+  unsaved = false,
+  fresh,
 }: {
   channelName: string
   link: LinkProps
+  readOnly?: boolean
+  unsaved?: boolean
+  fresh?: boolean
 }) {
   const [adding, setAdding] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [pending, setPending] = useState(false)
   const attempt = async (operation: () => Promise<void>) => {
+    if (pending || unsaved) return
     setError(null)
-    try { await operation() } catch (e) { setError(String(e)) }
+    setPending(true)
+    try {
+      await operation()
+    } catch (e) {
+      setError(String(e))
+    } finally {
+      setPending(false)
+    }
   }
   const [draft, setDraft] = useState<{
     application: string
@@ -168,7 +186,7 @@ export function LinkedToCell({
   }>({
     application: link.apps[0] ?? "",
     variable: "",
-    direction: "output",
+    direction: readOnly ? "input" : "output",
   })
 
   const bindings = useMemo(
@@ -197,10 +215,17 @@ export function LinkedToCell({
   const commit = async () => {
     const variable = draft.variable.trim()
     if (!variable || !draft.application || !channelName) return
+    const direction = readOnly ? "input" : draft.direction
+    const writer = bindings.find((m) => m.direction === "output" &&
+      (m.application !== draft.application || m.variable !== variable))
+    if (direction === "output" && writer) {
+      setError(`Already driven by ${writer.application}.${writer.variable}. Unlink it before assigning a different output.`)
+      return
+    }
     const newMapping: Mapping = {
       application: draft.application,
       variable,
-      direction: draft.direction,
+      direction,
       device: link.deviceName,
       channel: channelName,
     }
@@ -249,13 +274,19 @@ export function LinkedToCell({
           >
             {m.direction === "input" ? "←" : "→"}
           </span>
-          <span className="truncate max-w-[14ch]">
+          <span className="truncate max-w-[20ch]">
             {m.application}.{m.variable}
           </span>
+          {fresh != null && !unsaved && (
+            <span className="max-w-[18ch] truncate">
+              <PlcReading application={m.application} variable={m.variable} mapping={m} fresh={fresh} />
+            </span>
+          )}
           <button
             type="button"
             onClick={() => void attempt(() => remove(m))}
             className="inline-flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent/40 hover:text-destructive"
+            disabled={pending || unsaved}
             title="Unlink"
           >
             <X className="size-3" />
@@ -263,16 +294,20 @@ export function LinkedToCell({
         </span>
       ))}
       {error && <span role="alert" className="text-xs text-destructive">{error}</span>}
-      {adding ? (
+      {unsaved ? (
+        bindings.length === 0 && <span className="text-xs text-muted-foreground">—</span>
+      ) : adding ? (
         <div className="flex flex-wrap items-center gap-2 bg-muted/40 p-2">
           <EnumSelect
             value={draft.application}
+            disabled={pending}
             onValueChange={(v) => setDraft({ ...draft, application: v })}
             options={link.apps.map((a) => ({ value: a, label: a }))}
             placeholder="app"
             className="h-7 w-32 text-xs"
           />
           <Input
+            disabled={pending}
             list={varListId}
             value={draft.variable}
             onChange={(e) => setDraft({ ...draft, variable: e.target.value })}
@@ -292,7 +327,8 @@ export function LinkedToCell({
             ))}
           </datalist>
           <EnumSelect<Direction>
-            value={draft.direction}
+            value={readOnly ? "input" : draft.direction}
+            disabled={readOnly || pending}
             onValueChange={(v) => setDraft({ ...draft, direction: v })}
             options={[
               { value: "output", label: "→ output" },
@@ -304,13 +340,14 @@ export function LinkedToCell({
             size="sm"
             variant="outline"
             onClick={() => void attempt(commit)}
-            disabled={!draft.variable.trim() || !draft.application}
+            disabled={pending || !draft.variable.trim() || !draft.application}
             className="h-7 px-2 text-xs"
           >
             Link
           </Button>
           <button
             type="button"
+            disabled={pending}
             onClick={() => setAdding(false)}
             className="inline-flex size-7 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent/40 hover:text-foreground"
             title="Cancel"
@@ -322,17 +359,20 @@ export function LinkedToCell({
         <button
           type="button"
           onClick={() => {
+            setError(null)
             setAdding(true)
             // If the previously-chosen app no longer exists, fall back.
-            if (!link.apps.includes(draft.application)) {
-              setDraft((d) => ({ ...d, application: link.apps[0] ?? "" }))
-            }
+            setDraft((d) => ({
+              ...d,
+              application: link.apps.includes(d.application) ? d.application : link.apps[0] ?? "",
+              direction: readOnly ? "input" : d.direction,
+            }))
           }}
           className="inline-flex min-h-8 items-center gap-1 rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-accent/40 hover:text-foreground"
           title="Link this channel to a POU variable"
         >
           <Link2 className="size-3" />
-          Link variable
+          {bindings.length ? <span className="sr-only">Link variable</span> : "Link variable"}
         </button>
       )}
     </div>

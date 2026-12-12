@@ -22,6 +22,8 @@ import type { RuntimeMode } from "@/types/generated/RuntimeMode"
 export type HmiRuntimeState = {
   retainProblem?: string | null
   running: boolean
+  /** Some read-only connections report a count without alarm details. */
+  alarmsStanding?: number
   /** Active fault / last error to show in the alarm bar; null when calm. */
   alarm: string | null
   /** Scan-loop mode when the host's status carries it — paused/step
@@ -55,15 +57,14 @@ export type HmiHost = {
    *  state, or null/absent when they are available.
    *
    *  The IDE sets it while attached to a remote edge. The canvas is then
-   *  showing the EDGE's snapshot stream, but `write` goes to the project
-   *  server's own runtime — there is no edge write proxy — so a write would
-   *  land on a different runtime than the one the operator is looking at and
-   *  than every check was judged against. The Monitor pane has always refused
-   *  in this state ("Remote values · read only"); the canvas now does too.
+   *  showing the edge's snapshot stream. Local writes and acknowledgements
+   *  would command a different runtime and must stay unavailable.
    *
    *  A plain value, not a getter, so the host object's identity changes when
    *  it changes — which is what invalidates an outstanding confirmation. */
   writesBlocked?: string | null
+  /** A read-only status proxy can provide an alarm count but no list. */
+  alarmSummaryOnly?: boolean
   fetchDoc(path: string): Promise<HmiDoc>
   /** Same-origin client for the runtime operation API mounted by this host. */
   operationFetch?(path: string, init?: RequestInit): Promise<Response>

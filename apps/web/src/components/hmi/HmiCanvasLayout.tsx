@@ -8,7 +8,7 @@ import type { VarSnapshot } from "@/types/generated/VarSnapshot"
 import { HmiCanvasNode } from "./HmiCanvasNode"
 import type { RequestHmiAction } from "./HmiCanvasActions"
 import { fitCanvasScale, type CanvasMode } from "./canvas-viewport"
-import { SPAWN_STAGGER_MS, type SpawnAnimations } from "./use-hmi-document"
+import type { SpawnAnimations } from "./use-hmi-document"
 
 export type BeginHmiMove = (doc: HmiDoc, node: HmiNode) => (x: number, y: number) => void
 export type BeginHmiResize = (doc: HmiDoc, node: HmiNode) => (w: number, h: number) => void
@@ -97,7 +97,7 @@ export function HmiCanvasLayout({
   } | null>(null)
   const [resizeSize, setResizeSize] = useState<{ id: string; w: number; h: number } | null>(null)
 
-  const onNodePointerDown = (n: HmiNode, e: PointerEvent) => {
+  const onNodePointerDown = useCallback((n: HmiNode, e: PointerEvent) => {
     if (mode !== "arrange") return
     onSelect(n.id)
     if (!doc || !beginMove) return
@@ -119,7 +119,7 @@ export function HmiCanvasLayout({
       snap: Math.max(1, doc.grid.snap),
       commit: beginMove(doc, n),
     }
-  }
+  }, [mode, onSelect, doc, beginMove, scale])
   const onResizeHandleDown = (n: HmiNode, edge: "e" | "s" | "se", e: PointerEvent) => {
     if (mode !== "arrange" || !doc || !beginResize) return
     e.stopPropagation()
@@ -236,12 +236,15 @@ export function HmiCanvasLayout({
             {controlsView && <p className="hmi-controls-empty text-sm text-muted-foreground">This screen has no controls or readings. Choose Fit to see the diagram.</p>}
             {rootChildren.map((n) => {
               const effNode = resizeSize ? applyResizeOverride(n, resizeSize) : n
+              // Static decoration needs no live bindings or history. Keep
+              // these memoized while data-bearing nodes follow the scan.
+              const staticArt = (n.type === "shape" || n.type === "text") && Object.keys(n.bind).length === 0
               return (
                 <HmiCanvasNode
                   key={n.id}
                   node={effNode}
-                  snapshot={snapshot}
-                  snapshotFresh={snapshotFresh}
+                  snapshot={staticArt ? null : snapshot}
+                  snapshotFresh={staticArt || snapshotFresh}
                   spawn={spawn}
                   selected={selected}
                   mode={mode}
@@ -288,28 +291,6 @@ export function HmiCanvasLayout({
                 </>
               )
             })()}
-            {/* Spawn overlays — the dashed sketch frame + glow live outside
-                the element so they're visible while it is still fading in.
-                Coordinates are accumulated to canvas space: a node inside a
-                nested group carries group-relative x/y. */}
-            {!controlsView && [...spawn.entries()].map(([id, sp]) => {
-              const hit = findNodeAbs(doc.root, id, 0, 0)
-              if (!hit) return null
-              const { node: n, x, y } = hit
-              return (
-                <div
-                  key={`spawn-${id}`}
-                  className="hmi-spawn-overlay"
-                  style={{
-                    left: x,
-                    top: y,
-                    width: n.w > 0 ? n.w : 120,
-                    height: n.h > 0 ? n.h : 32,
-                    ...({ "--spawn-delay": `${sp.order * SPAWN_STAGGER_MS}ms` } as React.CSSProperties),
-                  }}
-                />
-              )
-            })}
           </div>
         </div>
       </div>
@@ -341,7 +322,7 @@ function applyResizeOverride(
 }
 
 /** Same lookup as findNode, but accumulating group offsets into canvas
- *  coordinates (spawn overlays render at the root layer). */
+ *  coordinates for the resize handles at the root layer. */
 function findNodeAbs(
   n: HmiNode,
   id: string,

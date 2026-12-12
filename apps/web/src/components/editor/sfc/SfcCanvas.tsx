@@ -10,12 +10,13 @@
  *     forks, clickable condition pills (with live boolean dot when online), and
  *     staggered left-margin rounded orthogonal return channels with arrowheads.
  */
-import { useState } from "react"
+import { useId, useState } from "react"
 import { cn } from "@/lib/utils"
 import type { DiagnosticIndex } from "@/components/editor/shared/diagnostics"
 import { onlineBool, type OnlineVars } from "@/lib/online-vars"
 import {
   ACTION_QUAL_W,
+  fitLabel,
   STEP_H,
   TRANS_BAR_H,
   TRANS_BAR_W,
@@ -86,10 +87,17 @@ function evalSimpleCondition(
   return null
 }
 
-function truncateMono(text: string, maxChars: number): string {
-  const oneLine = text.replace(/\s+/g, " ").trim()
-  if (oneLine.length <= maxChars) return oneLine
-  return `${oneLine.slice(0, Math.max(1, maxChars - 1))}…`
+function activation(action: () => void) {
+  return {
+    tabIndex: 0,
+    onClick: action,
+    onKeyDown: (event: React.KeyboardEvent<SVGGElement>) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault()
+        action()
+      }
+    },
+  }
 }
 
 export function SfcCanvas({
@@ -113,19 +121,30 @@ export function SfcCanvas({
 }) {
   const [hoveredEdge, setHoveredEdge] = useState<number | null>(null)
 
+  const prefix = useId()
+  const arrow = (active: boolean) => `url(#${prefix}-${active ? "active" : "default"})`
+  const stepFocus = selection?.kind === "step" ? selection.name :
+    selection?.kind === "action" ? selection.step : null
+  const transitionFocus = layout.edges.find(edge =>
+    edge.index === (hoveredEdge ?? (selection?.kind === "transition" ? selection.index : -1)))?.transition
+  const inFocus = (name: string) => name === stepFocus ||
+    name === transitionFocus?.from || name === transitionFocus?.to
+
   return (
     <svg
       viewBox={`0 0 ${layout.width} ${layout.height}`}
       width={layout.width}
       height={layout.height}
-      className="block select-none"
+      className="block select-none [&_[role=button]:focus-visible]:outline-2 [&_[role=button]:focus-visible]:outline-ring"
+      aria-label="Sequential function chart"
+      onKeyDown={event => { if (event.key === "Escape") onSelect(null) }}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onSelect(null)
       }}
     >
       <defs>
         <marker
-          id="sfc-arrow-default"
+          id={`${prefix}-default`}
           viewBox="0 0 10 10"
           refX="8.5"
           refY="5"
@@ -136,7 +155,7 @@ export function SfcCanvas({
           <path d="M 1 1.5 L 9 5 L 1 8.5 z" className="fill-foreground/75" />
         </marker>
         <marker
-          id="sfc-arrow-active"
+          id={`${prefix}-active`}
           viewBox="0 0 10 10"
           refX="8.5"
           refY="5"
@@ -198,7 +217,7 @@ export function SfcCanvas({
               y2={rail.stemY2}
               className={isActive ? "stroke-highlight" : "stroke-foreground/75"}
               strokeWidth={isActive ? 2 : 1.5}
-              markerEnd={isActive ? "url(#sfc-arrow-active)" : "url(#sfc-arrow-default)"}
+              markerEnd={arrow(isActive)}
               vectorEffect="non-scaling-stroke"
             />
           </g>
@@ -211,28 +230,23 @@ export function SfcCanvas({
         const isSelected =
           selection?.kind === "transition" && selection.index === edge.index
         const isHovered = hoveredEdge === edge.index
-        const emphasized = fromActive || isSelected || isHovered
+        const related = stepFocus === edge.transition.from || stepFocus === edge.transition.to
+        const emphasized = related || isSelected || isHovered
         const condLive = evalSimpleCondition(edge.transition.condition, online)
         const strokeCls = emphasized
-          ? "stroke-highlight"
-          : edge.kind === "back"
+          ? "stroke-trend"
+          : edge.kind !== "forward"
             ? "stroke-muted-foreground"
-            : "stroke-foreground/75"
-        const marker =
-          edge.postPath.endsWith(` ${edge.arrowTip.x} ${edge.arrowTip.y}`)
-            ? emphasized
-              ? "url(#sfc-arrow-active)"
-              : "url(#sfc-arrow-default)"
-            : undefined
-        const condText = truncateMono(edge.transition.condition || "TRUE", 34)
-        const targetHint =
-          edge.kind !== "forward" ? ` → ${edge.transition.to}` : ""
-        const pillText = `${condText}${targetHint}`
-        const pillW = Math.min(300, Math.max(66, pillText.length * 7.2 + (condLive !== null ? 28 : 18) + (edge.siblingCount > 1 ? 24 : 0)))
+            : "stroke-foreground/70"
+        const marker = edge.postPath.endsWith(` ${edge.arrowTip.x} ${edge.arrowTip.y}`)
+          ? arrow(emphasized) : undefined
+        const pillW = edge.labelW
+        const returning = edge.kind !== "forward"
 
         return (
           <g
             key={`edge-${edge.index}`}
+            opacity={(stepFocus || transitionFocus) && !emphasized && !fromActive ? 0.48 : 1}
             onMouseEnter={() => setHoveredEdge(edge.index)}
             onMouseLeave={() => setHoveredEdge((h) => (h === edge.index ? null : h))}
           >
@@ -261,8 +275,9 @@ export function SfcCanvas({
               markerEnd={marker}
               vectorEffect="non-scaling-stroke"
             />
-            {/* Subtle animated flow streak along outbound edge of the active step */}
-            {fromActive && (
+            {/* An active step alone cannot tell which transition fired.
+                Trace a path only on explicit inspection. */}
+            {(isHovered || isSelected) && (
               <path
                 d={edge.postPath}
                 fill="none"
@@ -274,7 +289,8 @@ export function SfcCanvas({
 
             {/* Clickable IEC horizontal transition cross-bar */}
             <g
-              onClick={() => onSelect({ kind: "transition", index: edge.index })}
+              {...activation(() => onSelect({ kind: "transition", index: edge.index }))}
+              aria-pressed={isSelected}
               className="cursor-pointer"
               role="button"
               aria-label={`Transition ${edge.transition.from} to ${edge.transition.to}`}
@@ -308,7 +324,7 @@ export function SfcCanvas({
                 width={TRANS_BAR_W}
                 height={TRANS_BAR_H}
                 rx={2}
-                className={emphasized ? "fill-highlight" : "fill-foreground"}
+                className={emphasized ? "fill-trend" : "fill-foreground"}
               />
 
               {/* Condition pill cleanly anchored to the right of the transition bar */}
@@ -319,12 +335,8 @@ export function SfcCanvas({
                 height={22}
                 rx={4}
                 className={cn(
-                  "fill-card",
-                  isSelected
-                    ? "stroke-highlight"
-                    : emphasized
-                      ? "stroke-highlight/60"
-                      : "stroke-border",
+                  emphasized ? "fill-selection stroke-trend" : "fill-card stroke-border",
+                  fromActive && "stroke-highlight",
                 )}
                 strokeWidth={isSelected ? 1.5 : 1}
               />
@@ -342,7 +354,7 @@ export function SfcCanvas({
               )}
               {condLive !== null && (
                 <circle
-                  cx={edge.labelX + (edge.siblingCount > 1 ? 26 : 10)}
+                  cx={edge.labelX + (edge.siblingCount > 1 ? 34 : 10)}
                   cy={edge.labelY}
                   r={3.2}
                   className={
@@ -356,8 +368,8 @@ export function SfcCanvas({
               <text
                 x={
                   edge.labelX +
-                  (edge.siblingCount > 1 ? 24 : 8) +
-                  (condLive !== null ? 10 : 0)
+                  (edge.siblingCount > 1 ? 32 : 8) +
+                  (condLive !== null ? 12 : 0)
                 }
                 y={edge.labelY + 3.5}
                 className={cn(
@@ -366,10 +378,8 @@ export function SfcCanvas({
                 fontSize="11"
                 fontFamily='"IBM Plex Mono", ui-monospace, monospace'
               >
-                {condText}
-                {targetHint && (
-                  <tspan className="fill-muted-foreground">{targetHint}</tspan>
-                )}
+                {edge.label}
+                {returning && <tspan className="fill-muted-foreground"> ↩</tspan>}
               </text>
             </g>
           </g>
@@ -377,7 +387,7 @@ export function SfcCanvas({
       })}
 
       {/* Step boxes + right-side action stacks */}
-      {layout.steps.map((step) => {
+      {layout.steps.map((step, stepIndex) => {
         const isActive = activeStep === step.name
         const isSelected =
           selection?.kind === "step" && selection.name === step.name
@@ -403,7 +413,8 @@ export function SfcCanvas({
 
             {/* Step box — classic IEC double frame for initial step */}
             <g
-              onClick={() => onSelect({ kind: "step", name: step.name })}
+              {...activation(() => onSelect({ kind: "step", name: step.name }))}
+              aria-pressed={isSelected}
               className="cursor-pointer"
               role="button"
               aria-label={`Step ${step.name}`}
@@ -416,7 +427,7 @@ export function SfcCanvas({
                   height={step.h + 8}
                   rx={6}
                   fill="none"
-                  className="stroke-highlight"
+                  className="stroke-trend"
                   strokeWidth={2}
                 />
               )}
@@ -431,9 +442,11 @@ export function SfcCanvas({
                     ? "fill-card stroke-destructive"
                     : isActive
                       ? "fill-highlight stroke-highlight"
-                      : "fill-card stroke-foreground",
+                      : inFocus(step.name)
+                        ? "fill-selection stroke-trend"
+                        : "fill-card stroke-foreground/65",
                 )}
-                strokeWidth={step.isInitial ? 1.75 : 1.75}
+                strokeWidth={step.isInitial || isActive ? 1.75 : 1.25}
                 strokeDasharray={!step.reachable ? "4 3" : undefined}
               />
               {step.isInitial && (
@@ -455,8 +468,15 @@ export function SfcCanvas({
                   pointerEvents="none"
                 />
               )}
+              <rect x={step.x + 10} y={step.y + 10} width={32} height={24} rx={3}
+                className={isActive ? "fill-highlight-foreground/15" : "fill-muted"} />
+              <text x={step.x + 26} y={midY + 4} textAnchor="middle"
+                className={cn("font-mono", isActive ? "fill-highlight-foreground" : "fill-muted-foreground")}
+                fontSize="11" fontWeight={500}>
+                {String(stepIndex + 1).padStart(2, "0")}
+              </text>
               <text
-                x={step.cx}
+                x={step.cx + 17}
                 y={midY + 4.5}
                 textAnchor="middle"
                 className={cn(
@@ -534,18 +554,17 @@ export function SfcCanvas({
               const emptyBody = !act.action.body.trim()
               const bodyDisplay = emptyBody
                 ? "empty — add ST"
-                : truncateMono(act.action.body, Math.floor((act.w - ACTION_QUAL_W - 14) / 7.2))
+                : fitLabel(act.action.body, act.w - ACTION_QUAL_W - 14, 7.2)
               return (
                 <g
                   key={`act-${step.name}-${act.index}`}
-                  onClick={() =>
-                    onSelect({ kind: "action", step: step.name, index: act.index })
-                  }
+                  {...activation(() => onSelect({ kind: "action", step: step.name, index: act.index }))}
+                  aria-pressed={actSelected}
                   className="cursor-pointer"
                   role="button"
                   aria-label={`Action ${act.action.qualifier} on ${step.name}`}
                 >
-                  <title>{qualifierTooltip(act.action.qualifier)}</title>
+                  <title>{qualifierTooltip(act.action.qualifier)}{"\n"}{act.action.body}</title>
                   <rect
                     x={act.x}
                     y={act.y}
@@ -610,7 +629,7 @@ export function SfcCanvas({
             {/* Subtle inline `+ action` pill right beside/below the step's actions */}
             {!readOnly && (
               <g
-                onClick={() => onAddAction(step.name)}
+                {...activation(() => onAddAction(step.name))}
                 className="cursor-pointer opacity-65 transition-opacity hover:opacity-100"
                 role="button"
                 aria-label={`Add an action to ${step.name}`}
@@ -619,7 +638,7 @@ export function SfcCanvas({
                 <rect
                   x={step.addActionPos.x}
                   y={step.addActionPos.y}
-                  width={72}
+                  width={22}
                   height={22}
                   rx={4}
                   className="fill-card/70 stroke-muted-foreground/45"
@@ -627,14 +646,14 @@ export function SfcCanvas({
                   strokeDasharray="3 2"
                 />
                 <text
-                  x={step.addActionPos.x + 36}
-                  y={step.addActionPos.y + 14.5}
+                  x={step.addActionPos.x + 11}
+                  y={step.addActionPos.y + 16}
                   textAnchor="middle"
                   className="fill-muted-foreground"
-                  fontSize="11"
+                  fontSize="17"
                   fontFamily='"IBM Plex Sans", system-ui, sans-serif'
                 >
-                  + action
+                  +
                 </text>
               </g>
             )}

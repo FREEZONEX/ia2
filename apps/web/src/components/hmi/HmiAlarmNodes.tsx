@@ -49,7 +49,7 @@ function PriorityMark({ shape, className }: { shape: PriorityShape; className?: 
   )
 }
 
-export function AlarmBar({ host }: { host: HmiHost }) {
+export function AlarmBar({ host, summary = false }: { host: HmiHost; summary?: boolean }) {
   const [state, setState] = useState<HmiRuntimeState | null>(null)
   const [failedPolls, setFailedPolls] = useState(0)
   useEffect(() => {
@@ -67,7 +67,9 @@ export function AlarmBar({ host }: { host: HmiHost }) {
       } catch {
         if (!cancelled && generation === liveFeedStore.getGeneration()) setFailedPolls((n) => n + 1)
       }
-      if (!cancelled) timer = setTimeout(() => void tick(), 2000)
+      // Remote summaries make a shared SSH-backed read. Keep them off
+      // the faster local poll and never queue a second outstanding call.
+      if (!cancelled) timer = setTimeout(() => void tick(), host.alarmSummaryOnly ? 10_000 : 2000)
     }
     void tick()
     return () => {
@@ -75,8 +77,23 @@ export function AlarmBar({ host }: { host: HmiHost }) {
       if (timer !== null) clearTimeout(timer)
     }
   }, [host])
+  const unavailable = host.alarmSummaryOnly && failedPolls > 0
   const health = derivePanelHealth(state, failedPolls)
-  const tone = ALARM_TONES[health.tone]
+  if (summary) {
+    const count = !unavailable ? state?.alarmsStanding : undefined
+    return (
+      <div role="status" className="flex h-full flex-col justify-center gap-1 rounded border border-hmi-line px-3 py-2 text-xs">
+        <span className="font-medium text-hmi-warn">
+          {count == null ? "Alarm count unavailable" : `${count} standing · last edge status`}
+        </span>
+        <span className="text-hmi-text-muted">Alarm details unavailable · Read only</span>
+      </div>
+    )
+  }
+  const tone = ALARM_TONES[unavailable ? "warn" : health.tone]
+  const text = unavailable ? "Edge status unavailable"
+    : host.alarmSummaryOnly && health.kind === "running" ? "Running · last edge status"
+    : health.text
   return (
     <div
       className={cn(
@@ -85,7 +102,7 @@ export function AlarmBar({ host }: { host: HmiHost }) {
       )}
     >
       <PriorityMark shape={tone.mark} />
-      <span className="truncate">{health.text}</span>
+      <span className="truncate">{text}</span>
     </div>
   )
 }
@@ -138,7 +155,7 @@ export function AlarmList({
   }, [host])
 
   const ack = async (id: string) => {
-    if (!operate || acking) return
+    if (!operate || host.writesBlocked || acking) return
     setAcking(id)
     setAckError(null)
     try {
@@ -197,7 +214,7 @@ export function AlarmList({
                 <span className="shrink-0 font-mono text-[11px] tabular-nums text-hmi-text-muted">
                   {a.count === 0 ? "Never raised" : fmtAlarmClock(a.raised_at_us)}
                 </span>
-                {operate && !a.acked && (
+                {operate && !host.writesBlocked && !a.acked && (
                   <button
                     type="button"
                     onClick={() => void ack(a.id)}

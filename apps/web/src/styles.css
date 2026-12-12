@@ -362,7 +362,6 @@ input, textarea { font: inherit; }
 /* Newly authored elements settle in without bouncing or glowing. */
 @keyframes hmi-spawn-fade { from { opacity: 0.35; } to { opacity: 1; } }
 .hmi-spawn { animation: hmi-spawn-fade 180ms ease-out both; }
-.hmi-spawn-overlay { display: none; }
 @media (prefers-reduced-motion: reduce) { .hmi-spawn { animation: none; } }
 
 /* Live process motion — fan blades turn, flowing lines travel,
@@ -551,13 +550,15 @@ input, textarea { font: inherit; }
   border-radius: 10px;
 }
 .hmi-controls-view [data-hmi-type="value"] > div { border-bottom: 0; }
+.hmi-controls-view [data-hmi-row]:not([data-hmi-geometry]) { display: flex; align-items: center; gap: 8px; min-height: 44px; }
+.hmi-controls-view [data-hmi-row] > :first-child { min-width: 0; flex: 1; height: auto; }
 .hmi-controls-view [data-hmi-type="symbol"][role="button"] {
   display: flex;
   align-items: center;
   gap: 12px;
   cursor: pointer;
 }
-.hmi-controls-view [data-hmi-type="symbol"][role="button"] > :first-child { width: 52px; height: 52px; flex: none; }
+.hmi-controls-view [data-hmi-type="symbol"][role="button"]:not([data-hmi-row]) > :first-child { width: 52px; height: 52px; flex: none; }
 .hmi-controls-view :is(button, input, [role="button"], [data-hmi-type="alarmbar"] > div) { min-width: 44px; min-height: 44px; }
 .hmi-controls-view :is([data-hmi-type="button"] button, [data-hmi-type="nav"] > div, [data-hmi-type="input"] input) { font-size: 14px; }
 .hmi-controls-view [data-hmi-type="input"] > div { flex-wrap: wrap; overflow: visible; }

@@ -5,10 +5,9 @@ import {
   Play,
   Plus,
   Save,
-  Square,
   Trash2,
 } from "@/components/ui/icons"
-import { useEffect, useState } from "react"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
 
 import { Button } from "@/components/ui/button"
 import { Field } from "@/components/ui/field"
@@ -29,6 +28,7 @@ import { useRuntime } from "@/state/runtime"
 import type { PouInProject } from "@/types/generated/PouInProject"
 import type { ProgramInstance } from "@/types/generated/ProgramInstance"
 import type { Task } from "@/types/generated/Task"
+import { LocalRunAction } from "./LocalRunAction"
 
 /**
  * Project-level scheduling editor.
@@ -47,8 +47,7 @@ import type { Task } from "@/types/generated/Task"
  * — we just unflatten in the UI. Save serialises back to flat.
  */
 export function TasksPane() {
-  const { project, tasks, saveTasks, migrateTasks, isRunning, run, stop } =
-    useRuntime()
+  const { project, tasks, saveTasks, migrateTasks } = useRuntime()
   const { draft, setDraft, dirty, conflict, reload } = useDocumentDraft(tasks, project?.name ?? "")
   const [migrating, setMigrating] = useState(false)
   const [migrationNote, setMigrationNote] = useState<string | null>(null)
@@ -219,7 +218,7 @@ export function TasksPane() {
 
   return (
     <main className="ia2-pane">
-      <Header dirty={dirty} isRunning={isRunning} run={run} stop={stop} save={() => saveTasks(draft)}
+      <Header dirty={dirty} save={() => saveTasks(draft)}
         reload={() => reload(fetchTasks)} conflict={conflict} />
 
       <div className="min-h-0 flex-1 space-y-6 overflow-auto px-4 pb-6 md:px-6">
@@ -294,23 +293,29 @@ export function TasksPane() {
 //  Subcomponents
 // ============================================================
 
-function Header({ dirty, isRunning, run, stop, save, reload, conflict }: {
+function Header({ dirty, save, reload, conflict }: {
   dirty: boolean
-  isRunning: boolean
-  run: () => Promise<void>
-  stop: () => Promise<void>
   save: () => Promise<void>
   reload: () => Promise<void>
   conflict: boolean
 }) {
+  const { project, attached, isRunning, run, stop } = useRuntime()
   const [pending, setPending] = useState<"save" | "run" | "stop" | null>(null)
+  // While a schedule is saving, another window can start a different project
+  // or this window can switch projects, leave Tasks or attach to an edge.
+  const runRevision = useRef(0)
+  useLayoutEffect(() => () => { runRevision.current++ }, [project?.name, attached, isRunning])
   const act = async (action: "save" | "run" | "stop") => {
     if (pending) return
     setPending(action)
     try {
       if (action === "run") {
         // Save dirty task schedule automatically before running, matching ProgramPane's Run UX.
-        if (dirty) await save()
+        if (dirty) {
+          const revision = runRevision.current
+          await save()
+          if (runRevision.current !== revision) return
+        }
         await run()
       } else if (action === "save") {
         await save()
@@ -345,15 +350,14 @@ function Header({ dirty, isRunning, run, stop, save, reload, conflict }: {
         <Button size="sm" variant={dirty ? "primary" : "outline"} disabled={!dirty || pending !== null} onClick={() => void act("save")}>
           <Save className="size-4" /> {pending === "save" ? "Saving…" : "Save changes"}
         </Button>
-        {isRunning ? (
-          <Button size="sm" variant="outline" className="text-destructive" disabled={pending !== null} onClick={() => void act("stop")}>
-            <Square className="size-4" /> {pending === "stop" ? "Stopping…" : "Stop project"}
-          </Button>
-        ) : (
+        <LocalRunAction
+          placement="tasks" disabled={pending !== null} stopping={pending === "stop"}
+          onStop={() => void act("stop")}
+        >
           <Button size="sm" disabled={pending !== null} title={dirty ? "Save schedule and compile/run all scheduled programs" : "Compile and run all scheduled programs"} onClick={() => void act("run")}>
             <Play className="size-4" /> {pending === "run" ? "Starting…" : "Run project"}
           </Button>
-        )}
+        </LocalRunAction>
       </>}
     />
   )

@@ -1,0 +1,34 @@
+/* Keep the scroll extent independent of the mounted rows. In WebKit large
+   spacer cells in a border-collapsed table can keep a previous row's size
+   for a frame, making the scrollbar jump while scrolling quickly. */
+.ia2-readings[data-windowed] {
+  display: block;
+  overflow-anchor: none;
+}
+.ia2-readings[data-windowed] :is(thead, tbody) {
+  display: block;
+}
+.ia2-readings[data-windowed] tr {
+  display: grid;
+  grid-template-columns: 40px 26% 96px minmax(0, 1fr) 176px 64px;
+  align-items: center;
+  width: 100%;
+}
+.ia2-readings[data-windowed] :is(td, th) {
+  min-width: 0;
+}
+.ia2-readings[data-windowed] tbody tr {
+  position: absolute;
+}
+.ia2-readings[data-windowed] tr:focus-within {
+  z-index: 1;
+}
+.ia2-readings[data-windowed] [role="alert"] {
+  position: absolute;
+  right: 4rem;
+  top: 100%;
+  max-width: 19rem;
+  background: var(--card);
+  padding: 4px;
+  z-index: 2;
+}

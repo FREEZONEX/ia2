@@ -1,6 +1,6 @@
 import { Table } from "@/components/ui/table"
-import { Cable, Plus, Save, Settings, Table2, Trash2 } from "@/components/ui/icons"
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react"
+import { AlertCircle, Cable, Plus, Save, Settings, Table2, Trash2 } from "@/components/ui/icons"
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -15,30 +15,49 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { fetchIomap, fetchProjectVariables } from "@/lib/api"
-import { snapshotVariable } from "@/lib/hmi-binding"
 import { DocumentReloadButton, useDocumentDraft } from "@/lib/use-document-draft"
 import { cn } from "@/lib/utils"
-import { useLastSnapshot } from "@/state/live-feed"
+import { useSnapshotFresh } from "@/state/live-feed"
 import { useRuntime } from "@/state/runtime"
 import type { Direction } from "@/types/generated/Direction"
 import type { Mapping } from "@/types/generated/Mapping"
-import type { VarSnapshot } from "@/types/generated/VarSnapshot"
 import type { VariableInfo } from "@/types/generated/VariableInfo"
 import { IoPatchbay } from "./IoPatchbay"
+import { PlcReading } from "./IoFeedback"
+import { chPortKey, inspectWiring, type ChannelDescriptor, type WiringProblem } from "./ioWiring"
 
 export function IoMapPane() {
-  const { project, iomap, isRunning, saveIomap, selectDevice } = useRuntime()
-  const lastSnapshot = useLastSnapshot()
+  const { project, iomap, isRunning, runningProject, saveIomap, selectDevice } = useRuntime()
+  const localRun = isRunning && !!runningProject && runningProject === project?.name
+  const fresh = useSnapshotFresh()
   const { draft, setDraft, dirty, conflict, reload } = useDocumentDraft(iomap, project?.name ?? "")
   const [saving, setSaving] = useState(false)
   const [vars, setVars] = useState<Record<string, VariableInfo[]>>({})
   const [expandedRow, setExpandedRow] = useState<number | null>(null)
   const [mode, setMode] = useState<"wire" | "table">("wire")
+  const [variableError, setVariableError] = useState<string | null>(null)
+  const [jumpRow, setJumpRow] = useState<number | null>(null)
+  const tableRef = useRef<HTMLDivElement>(null)
+  const listId = useId()
+  const { byDevice, channels, problems } = useMemo(
+    () => inspectWiring(project?.devices ?? [], draft.mappings),
+    [project?.devices, draft.mappings],
+  )
+  const errors = Array.from(problems).filter(([, issue]) => issue.severity === "error")
+  const [firstIndex, firstProblem] = errors[0] ?? Array.from(problems)[0] ?? []
+  const problemRow = draft.mappings[firstIndex]
+  useEffect(() => {
+    if (jumpRow == null || mode !== "table") return
+    const row = tableRef.current?.querySelector(`[data-mapping-index="${jumpRow}"]`)
+    row?.scrollIntoView?.({ block: "center", inline: "nearest" })
+    setJumpRow(null)
+  }, [mode, jumpRow])
 
   // Single HTTP call fetches every variable across the project's own POUs.
   useEffect(() => {
     if (!project) return
     let cancelled = false
+    setVariableError(null)
     fetchProjectVariables(project.name)
       .then((res) => {
         if (cancelled) return
@@ -50,7 +69,11 @@ export function IoMapPane() {
         }
         setVars(grouped)
       })
-      .catch(() => {})
+      .catch((error) => {
+        if (cancelled) return
+        setVars({})
+        setVariableError(String(error))
+      })
     return () => {
       cancelled = true
     }
@@ -62,7 +85,7 @@ export function IoMapPane() {
   )
 
   const handleSave = useCallback(async () => {
-    if (saving || !dirty) return
+    if (saving || !dirty || errors.length) return
     setSaving(true)
     try {
       await saveIomap(draft)
@@ -71,7 +94,7 @@ export function IoMapPane() {
     } finally {
       setSaving(false)
     }
-  }, [saving, dirty, saveIomap, draft])
+  }, [saving, dirty, errors.length, saveIomap, draft])
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -101,6 +124,7 @@ export function IoMapPane() {
 
   const add = () => {
     setMode("table")
+    setJumpRow(draft.mappings.length)
     setDraft({
       ...draft,
       mappings: [
@@ -108,7 +132,7 @@ export function IoMapPane() {
         {
           application: applications[0] ?? "",
           variable: "",
-          direction: "output",
+          direction: "input",
           device: project?.devices[0]?.name ?? "",
           channel: "",
         },
@@ -123,7 +147,7 @@ export function IoMapPane() {
   }
 
   return (
-    <main className="ia2-pane">
+    <main className="ia2-pane [&_.ia2-pane-header>div:first-child]:min-w-40">
       <PaneHeader
         title="IO Mapping"
         meta={dirty ? <span className="text-warn">Unsaved changes</span> : `${draft.mappings.length} bindings`}
@@ -167,27 +191,48 @@ export function IoMapPane() {
             <Button size="sm" variant="outline" onClick={add}>
               <Plus className="size-4" /> Add mapping
             </Button>
-            <Button size="sm" disabled={!dirty || saving} aria-busy={saving} onClick={() => void handleSave()}>
+            <Button size="sm" disabled={!dirty || saving || errors.length > 0} aria-busy={saving} onClick={() => void handleSave()}>
               <Save className="size-4" /> {saving ? "Saving…" : "Save changes"}
             </Button>
           </>
         }
       />
+      {variableError && <div role="alert" className="px-4 py-2 text-xs text-destructive">Variable list unavailable · {variableError}</div>}
+      {firstProblem && problemRow && (
+        <div role="status" className={cn(
+          "flex shrink-0 items-center gap-2 border-b border-border px-4 py-1.5 text-xs md:px-6",
+          errors.length ? "bg-destructive/5 text-destructive" : "bg-warn/5 text-warn",
+        )}>
+          <AlertCircle className="size-4 shrink-0" />
+          <span className="min-w-0 flex-1 break-words">
+            <strong>Row {firstIndex + 1}</strong>
+            {problemRow.channel && <span className="font-mono"> · {problemRow.device}/{problemRow.channel}</span>}
+            {" · "}{firstProblem.message}
+          </span>
+          <Button size="xs" variant="outline" onClick={() => {
+            setMode("table")
+            setJumpRow(firstIndex)
+          }}>Review ({problems.size})</Button>
+        </div>
+      )}
       {mode === "wire" ? (
         <IoPatchbay
           applications={applications}
           varsByApp={vars}
           devices={project?.devices ?? []}
           mappings={draft.mappings}
-          lastSnapshot={lastSnapshot}
-          isRunning={isRunning}
+          isRunning={localRun}
+          fresh={fresh}
+          problems={problems}
           onAddMapping={addMapping}
           onUpdateMapping={set}
           onRemoveMapping={remove}
-          onSelectDevice={(name) => void selectDevice(name)}
+          onSelectDevice={(name) => {
+            if (!dirty || window.confirm("Discard unsaved IO mappings and open the device?")) void selectDevice(name)
+          }}
         />
       ) : (
-        <div className="min-h-0 flex-1 overflow-auto px-4 pb-6 md:px-6">
+        <div ref={tableRef} className="min-h-0 flex-1 overflow-auto px-4 pb-6 md:px-6">
           {draft.mappings.length === 0 ? (
             <EmptyState
               title="No variable bindings"
@@ -199,6 +244,18 @@ export function IoMapPane() {
             />
           ) : (
             <div className="min-w-0 overflow-x-auto">
+              {Object.entries(vars).map(([app, variables]) => (
+                <datalist key={app} id={`${listId}-vars-${encodeURIComponent(app)}`}>
+                  {variables.map((v, i) => (
+                    <option key={i} value={v.name}>{v.type_name} · {v.direction}</option>
+                  ))}
+                </datalist>
+              ))}
+              {Array.from(byDevice.values(), (group) => (
+                <datalist key={group.name} id={`${listId}-channels-${encodeURIComponent(group.name)}`}>
+                  {group.channels.map((c) => <option key={c.name} value={c.name} label={c.tag} />)}
+                </datalist>
+              ))}
               <Table className="ia2-table w-full min-w-[740px]">
                 <thead className="text-xs text-muted-foreground">
                   <tr className="border-b border-border">
@@ -207,7 +264,7 @@ export function IoMapPane() {
                     <th className="px-2 py-1.5 text-left">Direction</th>
                     <th className="px-2 py-1.5 text-left">Device</th>
                     <th className="px-2 py-1.5 text-left">Channel</th>
-                    <th className="px-2 py-1.5 text-left">Current</th>
+                    <th className="px-2 py-1.5 text-left">PLC value</th>
                     <th className="px-2 py-1.5 text-left">Meta</th>
                     <th className="px-2 py-1.5"></th>
                   </tr>
@@ -219,12 +276,14 @@ export function IoMapPane() {
                       <MappingRow
                         key={i}
                         mapping={m}
-                        appVars={vars[m.application] ?? []}
-                        channelNames={channelsOf(project, m.device)}
-                        live={liveMappingValue(m, lastSnapshot)}
+                        listId={listId}
+                        index={i}
+                        problem={problems.get(i)}
+                        channel={channels.get(chPortKey(m.device, m.channel))}
+                        fresh={fresh}
                         applications={applications}
                         devices={project?.devices.map((d) => d.name) ?? []}
-                        isRunning={isRunning}
+                        isRunning={localRun}
                         expanded={expanded}
                         onToggleExpand={() => setExpandedRow(expanded ? null : i)}
                         onChange={(patch) => set(i, patch)}
@@ -244,9 +303,11 @@ export function IoMapPane() {
 
 function MappingRow({
   mapping,
-  appVars,
-  channelNames,
-  live,
+  listId,
+  index,
+  problem,
+  channel,
+  fresh,
   applications,
   devices,
   isRunning,
@@ -256,9 +317,11 @@ function MappingRow({
   onRemove,
 }: {
   mapping: Mapping
-  appVars: VariableInfo[]
-  channelNames: string[]
-  live: { value: string; stale: boolean } | null
+  listId: string
+  index: number
+  problem?: WiringProblem
+  channel?: ChannelDescriptor
+  fresh: boolean
   applications: string[]
   devices: string[]
   isRunning: boolean
@@ -267,14 +330,6 @@ function MappingRow({
   onChange: (patch: Partial<Mapping>) => void
   onRemove: () => void
 }) {
-  const varListId = useMemo(
-    () => `vars-${mapping.application || "_"}`,
-    [mapping.application],
-  )
-  const chListId = useMemo(
-    () => `chs-${mapping.device || "_"}`,
-    [mapping.device],
-  )
   const hasMeta =
     Boolean(mapping.unit) ||
     mapping.min != null ||
@@ -283,7 +338,10 @@ function MappingRow({
 
   return (
     <Fragment>
-      <tr className="border-b border-border last:border-0">
+      <tr data-mapping-index={index} className={cn(
+        "border-b border-border last:border-0",
+        problem && (problem.severity === "error" ? "bg-destructive/5" : "bg-warn/5"),
+      )}>
         <td className="px-2 py-1.5">
           <Select
             value={mapping.application}
@@ -306,31 +364,25 @@ function MappingRow({
         </td>
         <td className="px-2 py-1.5">
           <Input
-            list={varListId}
+            aria-label={`Variable ${index + 1}`}
+            list={`${listId}-vars-${encodeURIComponent(mapping.application)}`}
             value={mapping.variable}
             onChange={(e) => onChange({ variable: e.target.value })}
             className="h-8 w-40 font-mono"
             placeholder="counter"
           />
-          <datalist id={varListId}>
-            {appVars.map((v) => (
-              <option key={v.name} value={v.name}>
-                {v.type_name} · {v.direction}
-              </option>
-            ))}
-          </datalist>
         </td>
         <td className="px-2 py-1.5">
           <Select
             value={mapping.direction}
             onValueChange={(v) => onChange({ direction: v as Direction })}
           >
-            <SelectTrigger className="h-8 w-28">
+            <SelectTrigger aria-label={`Direction ${index + 1}`} className="h-8 w-28">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="input">← input</SelectItem>
-              <SelectItem value="output">→ output</SelectItem>
+              <SelectItem value="input" disabled={channel?.outputOnly}>← input</SelectItem>
+              <SelectItem value="output" disabled={channel?.readOnly}>→ output</SelectItem>
             </SelectContent>
           </Select>
         </td>
@@ -353,32 +405,18 @@ function MappingRow({
         </td>
         <td className="px-2 py-1.5">
           <Input
-            list={chListId}
+            aria-label={`Channel ${index + 1}`}
+            list={`${listId}-channels-${encodeURIComponent(mapping.device)}`}
             value={mapping.channel}
             onChange={(e) => onChange({ channel: e.target.value })}
             className="h-8 w-40 font-mono"
             placeholder="ch_0"
           />
-          <datalist id={chListId}>
-            {channelNames.map((c) => (
-              <option key={c} value={c} />
-            ))}
-          </datalist>
         </td>
         <td className="px-2 py-1.5 font-mono tabular-nums text-[13px]">
           {isRunning ? (
-            live ? (
-              <span className={cn(live.stale && "text-warn")}>
-                {live.value}
-                {mapping.unit ? ` ${mapping.unit}` : ""}
-                {live.stale && <span className="ml-1 font-sans text-[11px]">Stale</span>}
-              </span>
-            ) : (
-              <span className="text-muted-foreground">—</span>
-            )
-          ) : (
-            <span className="text-muted-foreground/60">·</span>
-          )}
+            <PlcReading application={mapping.application} variable={mapping.variable} mapping={mapping} fresh={fresh} />
+          ) : <span className="text-muted-foreground">—</span>}
         </td>
         <td className="px-2 py-1.5">
           <button
@@ -407,6 +445,11 @@ function MappingRow({
           </button>
         </td>
       </tr>
+      {problem && (
+        <tr className={problem.severity === "error" ? "text-destructive" : "text-warn"}>
+          <td colSpan={8} className="px-2 py-1 text-xs">Row {index + 1} · {problem.message}</td>
+        </tr>
+      )}
       {expanded && (
         <tr className="border-b border-border bg-secondary/25">
           <td colSpan={8} className="px-4 py-3">
@@ -463,35 +506,4 @@ function MappingRow({
       )}
     </Fragment>
   )
-}
-
-function channelsOf(
-  project: ReturnType<typeof useRuntime>["project"],
-  deviceName: string,
-): string[] {
-  const device = project?.devices.find((d) => d.name === deviceName)
-  if (!device) return []
-  const names = device.channels.map((c) => c.name)
-  // Modbus exposes built-in virtual link-health channels for closed-loop safety logic.
-  if (device.protocol === "modbus") {
-    names.push("_healthy", "_poll_age_ms")
-  }
-  return names
-}
-
-/** Resolve a mapping's live value directly from the runtime VarSnapshot so
- *  ALL protocols (Modbus TCP/RTU, EtherCAT, OPC UA, CANopen) show live values. */
-function liveMappingValue(
-  mapping: Mapping,
-  snapshot: VarSnapshot | null,
-): { value: string; stale: boolean } | null {
-  if (!snapshot || !mapping.variable) return null
-  const qualified = mapping.application
-    ? `${mapping.application}.${mapping.variable}`
-    : mapping.variable
-  const found =
-    snapshotVariable(snapshot, qualified) ??
-    snapshotVariable(snapshot, mapping.variable)
-  if (!found) return null
-  return { value: found.value, stale: found.input?.stale === true }
 }

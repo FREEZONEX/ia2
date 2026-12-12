@@ -1,5 +1,6 @@
 import {
   ArrowLeftRight,
+  Lock,
   ChevronDown,
   ChevronRight,
   Cpu,
@@ -20,22 +21,14 @@ import {
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { NumberCell } from "@/components/ui/number-cell"
-import { snapshotVariable } from "@/lib/hmi-binding"
+import { buildDeviceGroups, chPortKey, type WiringProblem } from "./ioWiring"
+import { DeviceLink, InputSignal, PlcReading } from "./IoFeedback"
 import { cn } from "@/lib/utils"
 import type { Device } from "@/types/generated/Device"
 import type { Direction } from "@/types/generated/Direction"
 import type { Mapping } from "@/types/generated/Mapping"
 import type { VarSnapshot } from "@/types/generated/VarSnapshot"
 import type { VariableInfo } from "@/types/generated/VariableInfo"
-
-export interface ChannelDescriptor {
-  device: string
-  name: string
-  tag: string
-  readOnly: boolean
-  virtual?: boolean
-  missing?: boolean
-}
 
 interface PortCoord {
   x: number
@@ -53,121 +46,6 @@ type HoverTarget =
 
 function varPortKey(application: string, variable: string): string {
   return `${application}::${variable}`
-}
-
-function chPortKey(device: string, channel: string): string {
-  return `${device}::${channel}`
-}
-
-/** Build normalized channel descriptors for every device in the project, plus
- *  Modbus built-in virtual health channels and any dangling mapping targets. */
-function buildDeviceGroups(
-  devices: Device[],
-  mappings: Mapping[],
-): Array<{ name: string; protocol: string; channels: ChannelDescriptor[] }> {
-  const groups: Array<{ name: string; protocol: string; channels: ChannelDescriptor[] }> =
-    devices.map((dev) => {
-    const channels: ChannelDescriptor[] = []
-    if (dev.protocol === "modbus") {
-      for (const ch of dev.channels) {
-        const kindTag =
-          ch.kind === "coil"
-            ? "COIL"
-            : ch.kind === "discrete_input"
-              ? "DI"
-              : ch.kind === "input_register"
-                ? "IR"
-                : "HR"
-        const ro =
-          ch.kind === "discrete_input" ||
-          ch.kind === "input_register" ||
-          ch.access === "read"
-        const typeSuffix =
-          ch.kind === "holding_register" || ch.kind === "input_register"
-            ? ch.bit != null
-              ? ` .${ch.bit}`
-              : ` ${ch.data_type ?? "u16"}`
-            : ""
-        channels.push({
-          device: dev.name,
-          name: ch.name,
-          tag: `${kindTag} ${ch.address}${typeSuffix}${ro ? " · RO" : ""}`,
-          readOnly: ro,
-        })
-      }
-      channels.push(
-        {
-          device: dev.name,
-          name: "_healthy",
-          tag: "SYS · BOOL · RO",
-          readOnly: true,
-          virtual: true,
-        },
-        {
-          device: dev.name,
-          name: "_poll_age_ms",
-          tag: "SYS · DINT · RO",
-          readOnly: true,
-          virtual: true,
-        },
-      )
-    } else if (dev.protocol === "ethercat") {
-      for (const ch of dev.channels) {
-        const ro = ch.direction === "tx_pdo"
-        channels.push({
-          device: dev.name,
-          name: ch.name,
-          tag: `${ro ? "TxPDO" : "RxPDO"} · ${ch.data_type}`,
-          readOnly: ro,
-        })
-      }
-    } else if (dev.protocol === "opcua") {
-      for (const ch of dev.channels) {
-        const ro = ch.access === "read"
-        channels.push({
-          device: dev.name,
-          name: ch.name,
-          tag: `${ch.data_type}${ro ? " · RO" : " · RW"}`,
-          readOnly: ro,
-        })
-      }
-    } else if (dev.protocol === "canopen") {
-      for (const ch of dev.channels) {
-        const ro = ch.access === "read"
-        const hex = `0x${ch.index.toString(16).toUpperCase().padStart(4, "0")}`
-        const txKind = ch.transport.kind.toUpperCase()
-        channels.push({
-          device: dev.name,
-          name: ch.name,
-          tag: `${txKind} ${hex} · ${ch.data_type}${ro ? " · RO" : ""}`,
-          readOnly: ro,
-        })
-      }
-    }
-    return { name: dev.name, protocol: dev.protocol, channels }
-  })
-
-  // Surface any mapped channel that isn't declared yet so existing wires never disappear.
-  const byDev = new Map(groups.map((g) => [g.name, g]))
-  for (const m of mappings) {
-    if (!m.device || !m.channel) continue
-    let group = byDev.get(m.device)
-    if (!group) {
-      group = { name: m.device, protocol: "unknown", channels: [] }
-      groups.push(group)
-      byDev.set(m.device, group)
-    }
-    if (!group.channels.some((c) => c.name === m.channel)) {
-      group.channels.push({
-        device: m.device,
-        name: m.channel,
-        tag: "unconfigured",
-        readOnly: m.direction === "input",
-        missing: true,
-      })
-    }
-  }
-  return groups
 }
 
 function inferDirection(varDirection: string, chReadOnly: boolean): Direction {
@@ -188,6 +66,8 @@ export function IoPatchbay({
   devices,
   mappings,
   lastSnapshot,
+  fresh = true,
+  problems,
   isRunning,
   onAddMapping,
   onUpdateMapping,
@@ -198,7 +78,9 @@ export function IoPatchbay({
   varsByApp: Record<string, VariableInfo[]>
   devices: Device[]
   mappings: Mapping[]
-  lastSnapshot: VarSnapshot | null
+  lastSnapshot?: VarSnapshot | null
+  fresh?: boolean
+  problems?: Map<number, WiringProblem>
   isRunning: boolean
   onAddMapping: (mapping: Mapping) => void
   onUpdateMapping: (idx: number, patch: Partial<Mapping>) => void
@@ -211,7 +93,7 @@ export function IoPatchbay({
 
   const [varQuery, setVarQuery] = useState("")
   const [chQuery, setChQuery] = useState("")
-  const [varFilter, setVarFilter] = useState<"all" | "mapped" | "unmapped">("all")
+  const [portFilter, setPortFilter] = useState<"all" | "mapped" | "unmapped">("all")
   const [collapsedApps, setCollapsedApps] = useState<Record<string, boolean>>({})
   const [collapsedDevs, setCollapsedDevs] = useState<Record<string, boolean>>({})
 
@@ -230,11 +112,7 @@ export function IoPatchbay({
     moved: boolean
     hover: HoverTarget | null
   } | null>(null)
-  const [armed, setArmed] = useState<
-    | { side: "var"; application: string; variable: string; varDirection: string }
-    | { side: "ch"; device: string; channel: string; readOnly: boolean }
-    | null
-  >(null)
+  const [armed, setArmed] = useState<HoverTarget | null>(null)
 
   const removeAt = useCallback(
     (idx: number) => {
@@ -269,6 +147,8 @@ export function IoPatchbay({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null
+      if (e.defaultPrevented || document.querySelector('[role="dialog"], [role="alertdialog"]')) return
+      if (target && target !== document.body && !stageRef.current?.parentElement?.contains(target)) return
       const inInput =
         target &&
         (target.tagName === "INPUT" ||
@@ -326,36 +206,41 @@ export function IoPatchbay({
         const declared = (varsByApp[app] ?? []).filter(
           (v) => v.direction !== "fb_instance",
         )
-        const existingNames = new Set(declared.map((v) => v.name))
-        const extras: VariableInfo[] = mappings
-          .filter((m) => m.application === app && m.variable && !existingNames.has(m.variable))
-          .map((m) => ({
-            name: m.variable,
-            type_name: "?",
-            direction: m.direction,
-          }))
-        const all = [...declared, ...extras]
+        const names = new Map(declared.map((v) => [v.name, v]))
+        for (const m of mappings) {
+          if (m.application === app && m.variable && !names.has(m.variable)) {
+            names.set(m.variable, { name: m.variable, type_name: "?", direction: m.direction })
+          }
+        }
+        const all = Array.from(names.values())
         const filtered = all.filter((v) => {
           const k = varPortKey(app, v.name)
-          if (varFilter === "mapped" && !mappedVarKeys.has(k)) return false
-          if (varFilter === "unmapped" && mappedVarKeys.has(k)) return false
+          if (portFilter === "mapped" && !mappedVarKeys.has(k)) return false
+          if (portFilter === "unmapped" && mappedVarKeys.has(k)) return false
           if (!q) return true
           return `${app} ${v.name} ${v.type_name}`.toLowerCase().includes(q)
         })
         return { app, total: all.length, vars: filtered }
       })
       .filter((g) => g.total > 0)
-  }, [applications, varsByApp, mappings, varQuery, varFilter, mappedVarKeys])
+  }, [applications, varsByApp, mappings, varQuery, portFilter, mappedVarKeys])
 
+  const allDevices = useMemo(() => buildDeviceGroups(devices, mappings), [devices, mappings])
+  const channelIndex = useMemo(() => new Map(allDevices.flatMap((g) =>
+    g.channels.map((c) => [chPortKey(g.name, c.name), c] as const),
+  )), [allDevices])
   const deviceGroups = useMemo(() => {
     const q = chQuery.trim().toLowerCase()
-    return buildDeviceGroups(devices, mappings).map((g) => ({
+    return allDevices.map((g) => ({
       ...g,
-      channels: g.channels.filter((ch) =>
-        !q ? true : `${g.name} ${ch.name} ${ch.tag}`.toLowerCase().includes(q),
-      ),
+      channels: g.channels.filter((ch) => {
+        const key = chPortKey(g.name, ch.name)
+        if (portFilter === "mapped" && !mappedChKeys.has(key)) return false
+        if (portFilter === "unmapped" && mappedChKeys.has(key)) return false
+        return !q || `${g.name} ${ch.name} ${ch.tag}`.toLowerCase().includes(q)
+      }),
     }))
-  }, [devices, mappings, chQuery])
+  }, [allDevices, chQuery, mappedChKeys, portFilter])
 
   const measurePorts = useCallback(() => {
     const stage = stageRef.current
@@ -458,17 +343,36 @@ export function IoPatchbay({
         setSelectedIdx(existingIdx)
         return
       }
-      const direction = inferDirection(varDirection, chReadOnly)
+      const target = channelIndex.get(chPortKey(device, channel))
+      const direction = target?.outputOnly ? "output" : inferDirection(varDirection, target?.readOnly ?? chReadOnly)
       onAddMapping({ application, variable, direction, device, channel })
       setSelectedIdx(mappings.length)
     },
-    [mappings, onAddMapping],
+    [mappings, onAddMapping, channelIndex],
   )
+
+  // Preserve the same pairing rules for mouse, touch, keyboard and assistive technology.
+  const choosePort = (port: HoverTarget) => {
+    if (armed && armed.side !== port.side) {
+      const v = port.side === "var" ? port : armed
+      const ch = port.side === "ch" ? port : armed
+      if (v.side === "var" && ch.side === "ch") {
+        commitConnection(v.application, v.variable, v.varDirection, ch.device, ch.channel, ch.readOnly)
+      }
+      setArmed(null)
+      return
+    }
+    const same = port.side === "var"
+      ? armed?.side === "var" && armed.application === port.application && armed.variable === port.variable
+      : armed?.side === "ch" && armed.device === port.device && armed.channel === port.channel
+    setArmed(same ? null : port)
+    setSelectedIdx(null)
+  }
 
   const dragRef = useRef(drag)
   dragRef.current = drag
-  const armedRef = useRef(armed)
-  armedRef.current = armed
+  const chooseRef = useRef(choosePort)
+  chooseRef.current = choosePort
   const commitRef = useRef(commitConnection)
   commitRef.current = commitConnection
   const isDragging = drag !== null
@@ -571,61 +475,7 @@ export function IoPatchbay({
         return
       }
 
-      // Short click without drag -> click-to-wire arming / completing!
-      if (!moved) {
-        const curArmed = armedRef.current
-        if (origin.side === "var") {
-          if (curArmed?.side === "ch") {
-            commitRef.current(
-              origin.application,
-              origin.variable,
-              origin.varDirection,
-              curArmed.device,
-              curArmed.channel,
-              curArmed.readOnly,
-            )
-            setArmed(null)
-          } else if (
-            curArmed?.side === "var" &&
-            curArmed.application === origin.application &&
-            curArmed.variable === origin.variable
-          ) {
-            setArmed(null)
-          } else {
-            setArmed({
-              side: "var",
-              application: origin.application,
-              variable: origin.variable,
-              varDirection: origin.varDirection,
-            })
-          }
-        } else {
-          if (curArmed?.side === "var") {
-            commitRef.current(
-              curArmed.application,
-              curArmed.variable,
-              curArmed.varDirection,
-              origin.device,
-              origin.channel,
-              origin.readOnly,
-            )
-            setArmed(null)
-          } else if (
-            curArmed?.side === "ch" &&
-            curArmed.device === origin.device &&
-            curArmed.channel === origin.channel
-          ) {
-            setArmed(null)
-          } else {
-            setArmed({
-              side: "ch",
-              device: origin.device,
-              channel: origin.channel,
-              readOnly: origin.readOnly,
-            })
-          }
-        }
-      }
+      if (!moved) chooseRef.current(origin)
     }
 
     const onCancel = () => {
@@ -738,15 +588,62 @@ export function IoPatchbay({
   }, [drag, varPorts, chPorts])
 
   const selectedMapping = selectedIdx != null ? mappings[selectedIdx] ?? null : null
+  const selectedChannel = selectedMapping
+    ? channelIndex.get(chPortKey(selectedMapping.device, selectedMapping.channel))
+    : undefined
+  const directionLocked = selectedMapping?.direction === "input"
+    ? selectedChannel?.readOnly
+    : selectedChannel?.outputOnly
+  const inputCount = useMemo(() => mappings.filter((m) => m.direction === "input").length, [mappings])
   const anyHighlight =
     hoveredIdx != null || hoveredVarKey != null || hoveredChKey != null || selectedIdx != null
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-b border-border bg-card px-4 py-1 text-xs md:px-6">
+        <div className="inline-flex rounded border border-border bg-secondary/40 p-0.5 text-xs" role="group" aria-label="Show ports">
+          {(["all", "mapped", "unmapped"] as const).map((f) => (
+            <button
+              key={f}
+              type="button"
+              aria-pressed={portFilter === f}
+              onClick={() => setPortFilter(f)}
+              className={cn(
+                "rounded px-2 py-1 capitalize transition-colors",
+                portFilter === f
+                  ? "bg-background font-medium text-foreground shadow-xs"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              {f}
+            </button>
+          ))}
+        </div>
+        <span className="font-mono text-trend">← {inputCount} in</span>
+        <span className="font-mono text-highlight">{mappings.length - inputCount} out →</span>
+        <span role="status" className="min-w-32 flex-1 truncate text-muted-foreground">
+          {armed ? (
+            <>
+              <strong className="font-mono text-foreground">
+                {armed.side === "var" ? `${armed.application}.${armed.variable}` : `${armed.device}/${armed.channel}`}
+              </strong>
+              {armed.side === "var" ? " · Select a channel" : " · Select a variable"}
+            </>
+          ) : isRunning && !fresh ? (
+            <span className="text-warn">Stale snapshot · Showing last PLC values</span>
+          ) : isRunning ? (
+            "PLC values · Moving lines show fresh inputs"
+          ) : (
+            "Drag or select two ports to connect"
+          )}
+        </span>
+        {armed && <Button size="xs" variant="ghost" onClick={() => setArmed(null)}>Cancel</Button>}
+      </div>
+      <div className="flex min-h-0 flex-1 overflow-x-auto">
       <div
         ref={stageRef}
         className={cn(
-          "ia2-diagram-grid relative flex min-h-0 flex-1 select-none items-stretch justify-between gap-4 overflow-hidden px-4 py-3 md:px-6",
+          "ia2-diagram-grid relative flex min-h-0 min-w-[640px] flex-1 select-none items-stretch justify-between gap-4 overflow-hidden px-4 py-3 md:px-6",
           drag?.moved && "cursor-crosshair",
         )}
         onClick={(e) => {
@@ -759,29 +656,15 @@ export function IoPatchbay({
         {/* LEFT COLUMN — PLC Program Variables */}
         <section
           aria-label="Program variables"
-          className="z-10 flex w-[36%] min-w-[230px] max-w-[380px] flex-col overflow-hidden rounded-md border border-border bg-card/95 shadow-xs backdrop-blur-xs"
+          className="z-10 flex w-[37%] min-w-[263px] max-w-[408px] flex-col overflow-hidden rounded-md border border-border bg-card/95 shadow-xs backdrop-blur-xs"
         >
-          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2">
+          <div className="flex min-h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2">
             <span className="text-xs font-semibold tracking-wide text-foreground">
               Program variables
             </span>
-            <div className="inline-flex rounded border border-border bg-secondary/40 p-0.5 text-[11px]">
-              {(["all", "mapped", "unmapped"] as const).map((f) => (
-                <button
-                  key={f}
-                  type="button"
-                  onClick={() => setVarFilter(f)}
-                  className={cn(
-                    "rounded px-1.5 py-0.5 capitalize transition-colors",
-                    varFilter === f
-                      ? "bg-background font-medium text-foreground shadow-xs"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  {f}
-                </button>
-              ))}
-            </div>
+            <span className="font-mono text-[11px] text-muted-foreground">
+              {appGroups.reduce((total, group) => total + group.vars.length, 0)}
+            </span>
           </div>
           <div className="shrink-0 border-b border-border px-2.5 py-1.5">
             <label className="flex h-7 items-center gap-1.5 rounded border border-input bg-background px-2">
@@ -805,9 +688,9 @@ export function IoPatchbay({
             </label>
           </div>
           <div ref={leftScrollRef} className="min-h-0 flex-1 overflow-y-auto py-1">
-            {appGroups.length === 0 ? (
+            {appGroups.every((g) => !g.vars.length) ? (
               <div className="px-3 py-6 text-center text-xs text-muted-foreground">
-                No variables declared yet.
+                {appGroups.length ? "No matching variables." : "No variables declared yet."}
               </div>
             ) : (
               appGroups.map((g) => {
@@ -819,7 +702,7 @@ export function IoPatchbay({
                       onClick={() =>
                         setCollapsedApps((prev) => ({ ...prev, [g.app]: !collapsed }))
                       }
-                      className="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-left text-xs font-medium text-muted-foreground hover:bg-accent/40 hover:text-foreground"
+                      className="flex h-8 w-full items-center gap-1.5 px-2.5 py-1.5 text-left text-xs font-medium text-muted-foreground hover:bg-accent/40 hover:text-foreground"
                     >
                       {collapsed ? (
                         <ChevronRight className="size-3 shrink-0" />
@@ -845,13 +728,16 @@ export function IoPatchbay({
                           drag.hover?.side === "var" &&
                           drag.hover.application === g.app &&
                           drag.hover.variable === v.name
-                        const liveVal = isRunning
-                          ? liveVarReading(g.app, v.name, lastSnapshot)
-                          : null
                         const wireDir = wireDirByVar.get(key)
                         return (
-                          <div
+                          <button
+                            type="button"
                             key={key}
+                            aria-label={`Wire ${g.app}.${v.name}`}
+                            aria-pressed={isArmed}
+                            onClick={(e) => {
+                              if (e.detail === 0) choosePort({ side: "var", application: g.app, variable: v.name, varDirection: v.direction })
+                            }}
                             data-var-row=""
                             data-var-app={g.app}
                             data-var-name={v.name}
@@ -862,7 +748,7 @@ export function IoPatchbay({
                               setHoveredVarKey((cur) => (cur === key ? null : cur))
                             }
                             className={cn(
-                              "group flex h-9 cursor-grab items-center gap-2 pl-5 pr-2.5 text-xs transition-colors active:cursor-grabbing",
+                              "group flex h-10 w-full cursor-grab text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring items-center gap-2 pl-5 pr-2.5 text-xs transition-colors active:cursor-grabbing",
                               isDropHover
                                 ? "bg-highlight/15 ring-1 ring-inset ring-highlight"
                                 : isArmed
@@ -878,22 +764,14 @@ export function IoPatchbay({
                             >
                               {v.name}
                             </span>
-                            {liveVal && (
-                              <span
-                                className={cn(
-                                  "shrink-0 rounded bg-secondary px-1.5 py-0.5 font-mono text-[11px] tabular-nums",
-                                  liveVal.stale ? "text-warn" : "text-foreground",
-                                )}
-                              >
-                                {liveVal.value}
-                              </span>
+                            {isRunning && (
+                              <PlcReading application={g.app} variable={v.name} fresh={fresh} snapshot={lastSnapshot} />
                             )}
                             <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
                               {v.type_name}
                             </span>
                             <span
                               data-var-port={key}
-                              aria-label={`Wire ${g.app}.${v.name}`}
                               className={cn(
                                 "ml-1 size-3.5 shrink-0 rounded-full border-2 transition-transform",
                                 isDropHover || isArmed
@@ -905,7 +783,7 @@ export function IoPatchbay({
                                     : "border-muted-foreground/50 bg-background group-hover:scale-110 group-hover:border-foreground",
                               )}
                             />
-                          </div>
+                          </button>
                         )
                       })}
                   </div>
@@ -918,14 +796,14 @@ export function IoPatchbay({
         {/* RIGHT COLUMN — Field Device Channels */}
         <section
           aria-label="Device channels"
-          className="z-10 flex w-[36%] min-w-[230px] max-w-[380px] flex-col overflow-hidden rounded-md border border-border bg-card/95 shadow-xs backdrop-blur-xs"
+          className="z-10 flex w-[37%] min-w-[263px] max-w-[408px] flex-col overflow-hidden rounded-md border border-border bg-card/95 shadow-xs backdrop-blur-xs"
         >
-          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2">
+          <div className="flex min-h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2">
             <span className="text-xs font-semibold tracking-wide text-foreground">
               Device channels
             </span>
             <span className="font-mono text-[11px] text-muted-foreground">
-              {devices.length} {devices.length === 1 ? "device" : "devices"}
+              {deviceGroups.reduce((total, group) => total + group.channels.length, 0)}
             </span>
           </div>
           <div className="shrink-0 border-b border-border px-2.5 py-1.5">
@@ -959,7 +837,7 @@ export function IoPatchbay({
                 const collapsed = collapsedDevs[g.name] ?? false
                 return (
                   <div key={g.name} className="mb-1">
-                    <div className="flex items-center gap-1 pr-2">
+                    <div className="flex h-8 items-center gap-1 pr-2">
                       <button
                         type="button"
                         onClick={() =>
@@ -976,6 +854,7 @@ export function IoPatchbay({
                         <span className="min-w-0 flex-1 truncate font-mono text-foreground">
                           {g.name}
                         </span>
+                        {isRunning && <DeviceLink device={g.name} snapshot={lastSnapshot} fresh={fresh} />}
                         <span className="rounded bg-secondary px-1.5 py-0.5 font-mono text-[10px]">
                           {g.protocol}
                         </span>
@@ -1011,8 +890,14 @@ export function IoPatchbay({
                             drag.hover.channel === ch.name
                           const wireDir = wireDirByCh.get(key)
                           return (
-                            <div
+                            <button
+                              type="button"
                               key={key}
+                              aria-label={`Wire ${g.name}/${ch.name}`}
+                              aria-pressed={isArmed}
+                              onClick={(e) => {
+                                if (e.detail === 0) choosePort({ side: "ch", device: g.name, channel: ch.name, readOnly: ch.readOnly })
+                              }}
                               data-ch-row=""
                               data-ch-device={g.name}
                               data-ch-name={ch.name}
@@ -1025,7 +910,7 @@ export function IoPatchbay({
                                 setHoveredChKey((cur) => (cur === key ? null : cur))
                               }
                               className={cn(
-                                "group flex h-9 cursor-grab items-center gap-2 pl-2.5 pr-3 text-xs transition-colors active:cursor-grabbing",
+                                "group flex h-10 w-full cursor-grab text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring items-center gap-2 pl-2.5 pr-3 text-xs transition-colors active:cursor-grabbing",
                                 isDropHover
                                   ? "bg-highlight/15 ring-1 ring-inset ring-highlight"
                                   : isArmed
@@ -1037,7 +922,6 @@ export function IoPatchbay({
                             >
                               <span
                                 data-ch-port={key}
-                                aria-label={`Wire ${g.name}/${ch.name}`}
                                 className={cn(
                                   "mr-1 size-3.5 shrink-0 rounded-full border-2 transition-transform",
                                   isDropHover || isArmed
@@ -1062,10 +946,10 @@ export function IoPatchbay({
                               >
                                 {ch.name}
                               </span>
-                              <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+                              <span className="max-w-[50%] shrink-0 truncate font-mono text-[11px] text-muted-foreground" title={ch.tag}>
                                 {ch.tag}
                               </span>
-                            </div>
+                            </button>
                           )
                         })
                       ))}
@@ -1099,20 +983,21 @@ export function IoPatchbay({
               const p2 = chPorts[ck]
               if (!p1 || !p2 || (!p1.visible && !p2.visible)) return null
 
-              const d = bezierCable(p1.x, p1.y, p2.x, p2.y)
+              const d = bezierCable(p1.x + 7, p1.y, p2.x - 7, p2.y)
               const isSelected = selectedIdx === idx
               const isHovered =
                 hoveredIdx === idx || hoveredVarKey === vk || hoveredChKey === ck
               const emphasized = isSelected || isHovered
               const dimmed = anyHighlight && !emphasized
               const isInput = m.direction === "input"
-              const strokeCls = isInput ? "stroke-trend" : "stroke-highlight"
-              const fillCls = isInput ? "fill-trend" : "fill-highlight"
+              const invalid = problems?.get(idx)?.severity === "error"
+              const strokeCls = invalid ? "stroke-destructive" : isInput ? "stroke-trend" : "stroke-highlight"
+              const fillCls = invalid ? "fill-destructive" : isInput ? "fill-trend" : "fill-highlight"
 
               const midX = (p1.x + p2.x) / 2
               const midY = (p1.y + p2.y) / 2
               // Arrowhead near receiving end
-              const arrowX = isInput ? p1.x + 12 : p2.x - 12
+              const arrowX = isInput ? p1.x + 15 : p2.x - 15
               const arrowY = isInput ? p1.y : p2.y
               const arrowPts = isInput
                 ? `${arrowX - 5},${arrowY} ${arrowX + 3},${arrowY - 4} ${arrowX + 3},${arrowY + 4}`
@@ -1129,6 +1014,7 @@ export function IoPatchbay({
                   onMouseLeave={() => setHoveredIdx((cur) => (cur === idx ? null : cur))}
                   onClick={(e) => {
                     e.stopPropagation()
+                    setArmed(null)
                     setSelectedIdx(isSelected ? null : idx)
                   }}
                 >
@@ -1149,14 +1035,8 @@ export function IoPatchbay({
                     strokeWidth={emphasized ? 2.75 : 2}
                     strokeLinecap="round"
                   />
-                  {/* Live animated signal flow */}
-                  {isRunning && (
-                    <path
-                      d={d}
-                      fill="none"
-                      className="stroke-background/70 ia2-flow-dash"
-                      strokeWidth={1.5}
-                    />
+                  {isRunning && fresh && isInput && !invalid && (
+                    <InputSignal mapping={m} d={d} snapshot={lastSnapshot} />
                   )}
                   {/* Receiving-end directional chevron */}
                   <polygon points={arrowPts} className={fillCls} />
@@ -1172,7 +1052,7 @@ export function IoPatchbay({
                         rx={11}
                         className={cn(
                           "fill-card",
-                          isInput ? "stroke-trend" : "stroke-highlight",
+                          strokeCls,
                         )}
                         strokeWidth={1.25}
                       />
@@ -1243,11 +1123,13 @@ export function IoPatchbay({
         </svg>
       </div>
 
+      </div>
+
       {/* SELECTED WIRE INLINE INSPECTOR (appears only when a cable is selected) */}
       {selectedMapping && selectedIdx != null && (
-        <div className="flex shrink-0 flex-wrap items-center gap-3 border-t border-border bg-card px-4 py-2.5 text-xs md:px-6">
-          <div className="flex items-center gap-2 font-mono">
-            <span className="font-medium text-foreground">
+        <div className="flex max-h-[42%] shrink-0 flex-wrap items-center gap-3 overflow-auto border-t border-border bg-card px-4 py-2.5 text-xs md:px-6">
+          <div className="flex min-w-0 max-w-full items-center gap-2 font-mono">
+            <span className="truncate font-medium text-foreground">
               {selectedMapping.application}.{selectedMapping.variable}
             </span>
             <Button
@@ -1259,13 +1141,14 @@ export function IoPatchbay({
                   direction: selectedMapping.direction === "input" ? "output" : "input",
                 })
               }
-              title="Flip direction"
+              disabled={directionLocked}
+              title={directionLocked ? "Channel direction is fixed" : "Flip direction"}
               className="gap-1 font-mono"
             >
-              <ArrowLeftRight className="size-3" />
+              {directionLocked ? <Lock className="size-3" /> : <ArrowLeftRight className="size-3" />}
               {selectedMapping.direction === "input" ? "← input" : "→ output"}
             </Button>
-            <span className="font-medium text-foreground">
+            <span className="truncate font-medium text-foreground">
               {selectedMapping.device}/{selectedMapping.channel}
             </span>
           </div>
@@ -1274,6 +1157,7 @@ export function IoPatchbay({
 
           <div className="flex flex-wrap items-center gap-2">
             <Input
+              aria-label="HMI label"
               value={selectedMapping.description ?? ""}
               onChange={(e) =>
                 onUpdateMapping(selectedIdx, {
@@ -1284,6 +1168,7 @@ export function IoPatchbay({
               className="h-7 w-40 text-xs"
             />
             <Input
+              aria-label="Engineering unit"
               value={selectedMapping.unit ?? ""}
               onChange={(e) =>
                 onUpdateMapping(selectedIdx, { unit: e.target.value || undefined })
@@ -1292,6 +1177,7 @@ export function IoPatchbay({
               className="h-7 w-20 font-mono text-xs"
             />
             <NumberCell
+              aria-label="Minimum"
               value={selectedMapping.min ?? 0}
               onChange={(n) => onUpdateMapping(selectedIdx, { min: n })}
               placeholder="Min"
@@ -1299,6 +1185,7 @@ export function IoPatchbay({
             />
             <span className="text-muted-foreground">..</span>
             <NumberCell
+              aria-label="Maximum"
               value={selectedMapping.max ?? 100}
               onChange={(n) => onUpdateMapping(selectedIdx, { max: n })}
               placeholder="Max"
@@ -1331,17 +1218,4 @@ export function IoPatchbay({
       )}
     </div>
   )
-}
-
-function liveVarReading(
-  application: string,
-  variable: string,
-  snapshot: VarSnapshot | null,
-): { value: string; stale: boolean } | null {
-  if (!snapshot || !variable) return null
-  const found =
-    snapshotVariable(snapshot, `${application}.${variable}`) ??
-    snapshotVariable(snapshot, variable)
-  if (!found) return null
-  return { value: found.value, stale: found.input?.stale === true }
 }

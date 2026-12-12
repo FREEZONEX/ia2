@@ -37,6 +37,17 @@ the dock records a manual layout. Focus Monitor gives the existing live monitor
 the whole work area, retaining its filter, trends and the editor draft.
 The controller status and Stop action stay in reach in either view.
 
+The Monitor renders a moving window above 100 rows, retaining the focused
+input. Search includes device and channel. Timing compares scan counts and
+snapshot timestamps, with per-device Modbus diagnostics in the same popover.
+A stopped frame stays read-only. An attached edge has no local controls.
+When another project runs, name it in the Stop action.
+
+SFC diagrams reserve separate paths for branches and returns. Priority
+numbers follow execution order. Selection traces adjacent steps without
+suggesting a live transition. Fit follows viewport changes. FBD placement
+uses a fixed origin so dragging a block cannot move its neighbours.
+
 Use one pane header for the title, context and primary action. Configuration
 forms use aligned fields; channel and variable lists use tables. Empty states
 explain the next useful action and fit inside a small pane. Search narrows

@@ -1,7 +1,6 @@
-import "./monaco-local"
-import Editor, { type Monaco, type OnMount } from "@monaco-editor/react"
+import type { EditorProps, Monaco, OnMount } from "@monaco-editor/react"
 import type { editor } from "monaco-editor"
-import { useCallback, useEffect, useMemo, useRef } from "react"
+import { type ComponentType, lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react"
 
 import { fetchSymbols } from "@/lib/api"
 import { useDarkMode } from "@/lib/dark-mode"
@@ -19,15 +18,45 @@ import {
   typeKeywords,
 } from "./iec61131-language"
 
+// Both program source and folded library source share this local chunk.
+// Non-ST projects can open without fetching or parsing the Monaco bundle.
+type SourceEditorProps = Omit<EditorProps, "onChange"> & { onChange: (value: string | undefined) => void }
+const Editor = lazy<ComponentType<SourceEditorProps>>(() => import("./monaco-local").catch((error) => {
+  console.warn("Could not load the code editor", error)
+  return { default: BasicEditor }
+}))
+const loading = <div role="status" className="p-4 text-[13px] text-muted-foreground">Loading code editor…</div>
 let languageRegistered = false
-// Module-scoped active symbol table so the once-registered Monaco completion
-// and hover providers always read the currently mounted STEditor's symbols
-// (never closing over a stale ref from an earlier unmounted instance).
-let activeSymbols: VariableInfo[] = []
+// Completion providers live for the life of the page. Scope symbols to
+// their model, including during a rapid switch to another POU.
+const symbolsByModel = new WeakMap<editor.ITextModel, VariableInfo[]>()
 
 const KEYWORD_SET = new Set(keywords.map((k) => k.toUpperCase()))
 const TYPE_SET = new Set(typeKeywords.map((t) => t.toUpperCase()))
 const BUILTIN_SET = new Set(builtins.map((b) => b.toUpperCase()))
+
+// A stale asset URL after an upgrade should never trigger an automatic
+// reload or leave the user without access to the current source buffer.
+function BasicEditor({ value, onChange, options }: SourceEditorProps) {
+  return (
+    <div className="flex h-full flex-col">
+      <div role="alert" className="border-b border-border bg-muted px-4 py-2 text-[13px]">
+        Code editor failed to load. Showing plain text. Save any changes before reloading.
+      </div>
+      <textarea
+        aria-label="Structured Text source"
+        className="min-h-0 flex-1 resize-none bg-background p-4 font-mono text-sm"
+        readOnly={options?.readOnly}
+        spellCheck={false}
+        autoCorrect="off"
+        autoCapitalize="off"
+        wrap="off"
+        value={value}
+        onChange={(event) => onChange(event.currentTarget.value)}
+      />
+    </div>
+  )
+}
 
 type Props = {
   pouPath?: string
@@ -51,8 +80,8 @@ export function STEditor({
   readOnly = false,
   reveal = null,
 }: Props) {
-  const editorRef = useRef<editor.IStandaloneCodeEditor | null>(null)
-  const monacoRef = useRef<Monaco | null>(null)
+  const [view, setView] = useState<Parameters<OnMount> | null>(null)
+  const handleMount: OnMount = useCallback((ed, monaco) => setView([ed, monaco]), [])
   const dark = useDarkMode()
   const theme = dark === "dark" ? ACID_DARK : ACID_LIGHT
 
@@ -68,9 +97,8 @@ export function STEditor({
     [readOnly],
   )
 
-  const handleMount: OnMount = useCallback((editorInstance, monaco) => {
-    editorRef.current = editorInstance
-    monacoRef.current = monaco
+  const prepareEditor = useCallback((monaco: Monaco) => {
+    defineAcidThemes(monaco)
     if (languageRegistered) return
     monaco.languages.register({ id: LANGUAGE_ID })
     monaco.languages.setMonarchTokensProvider(LANGUAGE_ID, monarch)
@@ -97,7 +125,7 @@ export function STEditor({
           detail,
           range,
         })
-        const varSuggestions = activeSymbols.map((s) => {
+        const varSuggestions = (symbolsByModel.get(model) ?? []).map((s) => {
           const kind = s.direction === "fb_instance" ? Kind.Class : Kind.Variable
           return make(s.name, kind, `${s.direction} : ${s.type_name}`)
         })
@@ -130,7 +158,7 @@ export function STEditor({
         const word = model.getWordAtPosition(position)
         if (!word) return null
         const lower = word.word.toLowerCase()
-        const sym = activeSymbols.find((s) => s.name.toLowerCase() === lower)
+        const sym = symbolsByModel.get(model)?.find((s) => s.name.toLowerCase() === lower)
         if (sym) {
           return {
             range: {
@@ -168,32 +196,25 @@ export function STEditor({
 
   // Jump editor cursor + scroll smoothly when a diagnostic is clicked in the Problems drawer.
   useEffect(() => {
-    if (!reveal || !editorRef.current) return
-    const ed = editorRef.current
+    if (!reveal || !view) return
+    const [ed] = view
     const lineNumber = Math.max(1, reveal.line)
     const column = Math.max(1, reveal.column)
     ed.revealPositionInCenter({ lineNumber, column })
     ed.setPosition({ lineNumber, column })
     ed.focus()
-  }, [reveal])
-
-  // Clear module-scoped symbols on POU switch and unmount so hover/completion
-  // never leaks declarations from a previously open POU.
-  useEffect(() => {
-    activeSymbols = []
-    return () => {
-      activeSymbols = []
-    }
-  }, [pouPath])
+  }, [reveal, view])
 
   // Refetch symbols whenever the source settles (with cancellation so stale
   // responses from a previous buffer can never overwrite the current one).
   useEffect(() => {
+    const model = view?.[0].getModel()
+    if (!model) return
     let cancelled = false
     const handle = setTimeout(async () => {
       try {
         const next = await fetchSymbols(value, "st")
-        if (!cancelled) activeSymbols = next
+        if (!cancelled) symbolsByModel.set(model, next)
       } catch (e) {
         if (!cancelled) console.warn("ST symbols fetch failed:", e)
       }
@@ -202,13 +223,12 @@ export function STEditor({
       cancelled = true
       clearTimeout(handle)
     }
-  }, [value, pouPath])
+  }, [value, pouPath, view])
 
   // Push diagnostics into Monaco's marker pool whenever they change.
   useEffect(() => {
-    const editor = editorRef.current
-    const monaco = monacoRef.current
-    if (!editor || !monaco) return
+    if (!view) return
+    const [editor, monaco] = view
     const model = editor.getModel()
     if (!model) return
     const markers = diagnostics.map((d) => {
@@ -233,21 +253,23 @@ export function STEditor({
       }
     })
     monaco.editor.setModelMarkers(model, "iec61131", markers)
-  }, [diagnostics])
+  }, [diagnostics, view])
 
   return (
-    <Editor
-      height="100%"
-      width="100%"
-      language={LANGUAGE_ID}
-      value={value}
-      theme={theme}
-      beforeMount={defineAcidThemes}
-      onChange={(v) => onChange(v ?? "")}
-      onMount={handleMount}
-      loading={<div role="status" className="p-4 text-[13px] text-muted-foreground">Loading code editor…</div>}
-      options={options}
-    />
+    <Suspense fallback={loading}>
+      <Editor
+        height="100%"
+        width="100%"
+        language={LANGUAGE_ID}
+        value={value}
+        theme={theme}
+        beforeMount={prepareEditor}
+        onChange={(v) => onChange(v ?? "")}
+        onMount={handleMount}
+        loading={loading}
+        options={options}
+      />
+    </Suspense>
   )
 }
 

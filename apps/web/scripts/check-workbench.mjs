@@ -64,6 +64,9 @@ const project = join(home, 'Documents/IA2/sim_smoke')
 let server, closed, browser
 try {
   await cp(join(root, 'examples/sim_smoke'), project, { recursive: true })
+  const other = join(home, 'Documents/IA2/other_project')
+  await cp(project, other, { recursive: true })
+  await writeFile(join(other, 'project.toml'), 'name = "other_project"\nversion = "0.1"\n')
   const config = join(home, '.config')
   await mkdir(config)
   await writeFile(join(config, 'user-dirs.dirs'), 'XDG_DOCUMENTS_DIR="$HOME/Documents"\n')
@@ -141,7 +144,30 @@ try {
   await page.waitForFunction(() => [...document.querySelectorAll('button')].some(b => b.textContent.trim() === 'Save changes' && b.disabled))
   assert.match(await readFile(join(project, 'tasks.toml'), 'utf8'), /main_unit/)
   await screen(768)
+  const observer = await browser.newPage({ viewport: { width: 1024, height: 800 }, reducedMotion: 'reduce' })
+  observer.setDefaultTimeout(8000)
+  observer.on('pageerror', error => errors.push(error.message))
+  await observer.goto(origin)
+  await observer.getByRole('button', {name:'Switch project: sim_smoke'}).click()
+  await observer.getByRole('menuitem', {name:'other_project', exact:true}).click()
+  await observer.getByRole('button', {name:'Switch project: other_project'}).waitFor()
+  await observer.getByRole('button', {name:/^Run /}).waitFor()
   await button('Run project').click()
+  const otherStop = observer.getByRole('button', {name:'Stop sim_smoke', exact:true})
+  await otherStop.waitFor()
+  assert.match(await otherStop.getAttribute('title'), /across all projects/)
+  const headers = { 'X-IA2-Project': 'other_project', 'X-IA2-Origin': 'gui', 'Content-Type': 'application/json' }
+  for (const path of ['snapshot', 'history', 'forces', 'alarms', 'alarms-journal']) {
+    const read = await fetch(origin + '/api/runtime/' + path, { headers })
+    assert.equal(read.status, 409, path)
+  }
+  const write = await fetch(origin + '/api/runtime/variables/level', {
+    method: 'POST', headers, body: JSON.stringify({ value: 0 }),
+  })
+  assert.equal(write.status, 409)
+  await observer.getByRole('button', {name:/^Tasks\b/}).first().click()
+  await otherStop.waitFor()
+  assert.equal(await observer.getByRole('button', {name:'Run project'}).count(), 0)
   await button('Pause').click()
   await button('Resume').waitFor()
   await button('Focus monitor').click()
@@ -149,8 +175,13 @@ try {
   await button('Return to editor').click()
   await button('Stop controller').click()
   await page.getByText('Controller stopped', {exact:true}).waitFor()
+  await observer.getByText('Controller stopped', {exact:true}).waitFor()
+  await button('Run project').click()
+  await observer.getByRole('button', {name:'Stop sim_smoke controller', exact:true}).click()
+  await page.getByText('Controller stopped', {exact:true}).waitFor()
+  await page.getByText('Device outputs unverified', {exact:true}).waitFor()
   assert.deepEqual(errors, [])
-  console.log('Editor draft, mobile navigation, saved task instance and local Run/Pause/Stop verified.')
+  console.log('Editor draft, mobile navigation, saved task instance, local Run/Pause/Stop and cross-project Stop verified.')
 } finally {
   try { await browser?.close() } finally {
     server?.kill()

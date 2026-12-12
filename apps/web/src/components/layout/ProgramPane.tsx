@@ -1,4 +1,4 @@
-import { FileCode2, Network, Table2, Play, Plus, RotateCcw, Save, Square } from "@/components/ui/icons"
+import { FileCode2, Network, Table2, Play, Plus, RotateCcw, Save } from "@/components/ui/icons"
 import { useCallback, useEffect, useRef, useState } from "react"
 
 import { DiagnosticsBanner } from "@/components/editor/DiagnosticsBanner"
@@ -14,6 +14,7 @@ import { PaneHeader } from "@/components/ui/pane-header"
 import { cn } from "@/lib/utils"
 import { usePouSpawnTick, useRuntime } from "@/state/runtime"
 import { DatasheetView } from "./DatasheetView"
+import { LocalRunAction } from "./LocalRunAction"
 import { VariablesPanel } from "./VariablesPanel"
 
 export function ProgramPane({ active = true }: { active?: boolean }) {
@@ -25,7 +26,6 @@ export function ProgramPane({ active = true }: { active?: boolean }) {
     externalChange,
     loadExternalChange,
     saveCurrentPou,
-    isRunning,
     run,
     stop,
     diagnostics,
@@ -178,15 +178,10 @@ export function ProgramPane({ active = true }: { active?: boolean }) {
               <Save /> {pending === "save" ? "Saving…" : "Save"}
             </Button>
           </>}
-          {isRunning ? (
-            <Button
-              variant="outline" size="sm" disabled={pending !== null}
-              onClick={() => void perform("stop", stop)} className="text-destructive"
-              aria-busy={pending === "stop"}
-            >
-              <Square /> {pending === "stop" ? "Stopping…" : "Stop"}
-            </Button>
-          ) : (
+          <LocalRunAction
+            placement="program" disabled={pending !== null} stopping={pending === "stop"}
+            onStop={() => void perform("stop", stop)}
+          >
             <Button
               variant="default" size="sm" disabled={!target || pending !== null}
               onClick={() => target && void perform("run", () => run(target.name, currentPou.path))}
@@ -198,7 +193,7 @@ export function ProgramPane({ active = true }: { active?: boolean }) {
               <Play />
               <span className="max-w-48 truncate">{pending === "run" ? "Starting…" : target ? `Run ${target.name}` : "Run"}</span>
             </Button>
-          )}
+          </LocalRunAction>
         </>}
       />
       {actionError && <div role="alert" className="border-b border-border bg-destructive/5 px-4 py-2 text-[13px] text-destructive">{actionError}</div>}
@@ -242,6 +237,7 @@ export function ProgramPane({ active = true }: { active?: boolean }) {
                 <SFCEditor key={currentPou.path} value={source} onChange={setSource} path={currentPou.path} />
               ) : (
                 <STEditor
+                  key={currentPou.path}
                   pouPath={currentPou.path}
                   value={source}
                   onChange={setSource}

@@ -1,36 +1,5 @@
-/**
- * Sequential Function Chart (SFC) — editor.
- *
- * Renders an SFC POU as a Codesys / TIA-style vertical-flow chart:
- *
- *   - **Steps** are square-cornered boxes stacked vertically and
- *     horizontally centred. The initial step gets the classic IEC
- *     "double frame".
- *   - **Actions** for each step are NOT crammed into the step box;
- *     they sit as independent small two-column boxes to the RIGHT of
- *     the step, connected by a short horizontal line. This matches
- *     industrial SFC conventions and makes a busy step (3+ actions)
- *     readable at a glance.
- *   - **Transitions** render as a thick horizontal bar centred on the
- *     vertical flow line — the bar literally crosses the wire between
- *     two steps, exactly like IEC 61131-3 § 2.6.3 specifies. The
- *     condition + target step name sit to the right of the bar.
- *   - **Active step** (when running) inverts colours: highlight fill,
- *     background text — survives printing and dark mode.
- *
- * Editing:
- *   - Toolbar "+ Step" appends a new step.
- *   - Click a step → detail bar to rename / mark initial / delete /
- *     add action / reorder.
- *   - Click an action → detail bar to change qualifier and body.
- *   - Click a transition bar → detail bar to edit from / to / condition
- *     / reorder / delete.
- *
- * Authoring keeps the JSON file as the source of truth — every UI
- * change serialises through `onChange`, the editor re-parses on the
- * next tick. No internal mutable state to drift.
- */
-
+/** Step, action and transition edits round-trip through the SFC JSON.
+ * Selection traces adjacent routes. Live step state comes from the VM. */
 import { Plus, Trash2, X } from "@/components/ui/icons"
 import { useEffect, useMemo, useState } from "react"
 
