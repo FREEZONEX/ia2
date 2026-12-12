@@ -175,6 +175,11 @@ pub enum HmiNodeKind {
         series: Vec<HmiSeries>,
         #[serde(default = "default_window_s")]
         window_s: u32,
+        /// Default to one common Y axis for comparable signals. Operators
+        /// may still toggle scaling locally without editing the document.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        shared_scale: Option<bool>,
     },
     /// Renders the run's fault (`last_error`) + per-device health. One per
     /// screen is the convention; generate puts it at the top.
@@ -1244,6 +1249,7 @@ mod tests {
                         HmiNodeKind::Trend {
                             series: vec![],
                             window_s: 300,
+                            shared_scale: None,
                         },
                     ),
                     index: None,
@@ -1535,6 +1541,7 @@ mod tests {
                     label: None,
                 }],
                 window_s: 60,
+                shared_scale: None,
             },
         );
         apply_hmi_ops(

@@ -6,6 +6,7 @@ Real, runnable IA2 examples. The project rows open with
 
 | Project | What it teaches |
 |---|---|
+| [`modbus_loopback/`](modbus_loopback) | Track 72% and 28% through the built-in Modbus TCP demo slave. Includes an editable operator screen and a setpoint tracking scenario. |
 | [`loop_overview/`](loop_overview) | Generate a device-free HMI showing pump command and feedback, process values, trend and alarm history. |
 | `sim_smoke/` | The **`cs sim` reference**: a tiny tank integrator, an `alarms.toml` high-level alarm, and `scenarios/fill.toml` proving fill → alarm → no-overflow. Run it: `cs project open examples/sim_smoke && cs sim run examples/sim_smoke/scenarios/fill.toml`. Also exercised by the cargo e2e test (`crates/cli/tests/sim_e2e.rs`). |
 | `axis_capture_sim/` | Capture and replay of a simulated synchronized EtherCAT axis. The PLC consumes a request without enabling the axis. |

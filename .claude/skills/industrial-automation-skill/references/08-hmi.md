@@ -267,7 +267,9 @@ controls at their authored size. Both axes must fit without a stray scrollbar;
 100% may scroll. In a narrow operator pane choose **Controls** for touch-sized
 actions, inputs and a vertically scrolling layout. Switch back to **Fit** for
 equipment and pipe geometry. A draft input or trend scale survives a resize or
-view switch. On a trend, tap a point or focus the plot and use the arrow keys.
+view switch. Set `"shared_scale":true` on a trend to start its pens on a
+common Y axis, for example a setpoint and feedback in the same units.
+Omit it for independent per-series scales. On a trend, tap a point or focus the plot and use the arrow keys.
 **Operate** permits configured writes, while **Arrange** only
 edits layout. Switching modes invalidates pending confirmations and actions
 still checking runtime status. Request the action again after returning to

@@ -147,6 +147,13 @@ may be a literal or a `$token` reference into the design-token vocabulary
 exported from the IDE theme (`$highlight`, `$warn`, `$surface`…), which is
 how screens follow light/dark and stay on-palette without ever naming a hex.
 
+A trend with `"shared_scale":true` starts with a common Y axis, useful
+when a setpoint and feedback use the same unit. In Arrange, select the trend
+and enable **Use a shared Y axis by default**. Missing or false keeps
+independent auto-ranging. The operator can switch scales during a session
+without changing the document. The [Modbus loopback](../examples/modbus_loopback/)
+uses one percentage scale for setpoint, valve position and measured flow.
+
 The [device-free flow layout prototype](prototypes/hmi-flow/README.md) explores
 how one document can reflow controls and trends while preserving local process
 geometry. Its design contract covers editing, version conflicts and migration.

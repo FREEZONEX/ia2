@@ -130,8 +130,11 @@ cs agent run --label "build my_line" -- bash -c 'cs project create my_line; cs s
 ```
 
 Try the [simulated tank](examples/loop_overview/) to generate a live HMI
-and compare commands with feedback without hardware. For Modbus, save the
-device, probe the target and import selected points before mapping them.
+and compare commands with feedback without hardware. The
+[Modbus TCP loopback](examples/modbus_loopback/) sends a valve command and
+simulated flow through the built-in demo slave and tracks two setpoints.
+For commissioning, save the device, probe the target and import selected
+points before mapping them.
 Use **Monitor → Timing** to compare actual scan rate, missed deadlines and
 bus round trips. The last frame after Stop is historical. Verify device
 outputs separately.

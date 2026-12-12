@@ -1,0 +1,9 @@
+[[tasks]]
+name = "flow_loop"
+interval_ms = 25
+priority = 1
+
+[[programs]]
+instance = "main"
+program = "main"
+task = "flow_loop"

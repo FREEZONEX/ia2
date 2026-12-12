@@ -347,6 +347,20 @@ function TextField({
   )
 }
 
+function SharedTrendScale({ checked }: { checked: boolean }) {
+  const { base, node, edits } = useInspectorEdit()
+  return (
+    <label className="mt-2 flex items-center gap-1.5 text-xs text-muted-foreground">
+      <input type="checkbox" checked={checked} onChange={event => {
+        const shared = event.target.checked
+        const intent = nodeIntent(node, () => ({ shared_scale: shared }))
+        if (intent) edits.enqueue(base, intent)
+      }} />
+      Use a shared Y axis by default
+    </label>
+  )
+}
+
 /** Per-type editable fields (the common ones; exotic props stay CLI-side). */
 function TypeFields({
   node,
@@ -548,9 +562,10 @@ function TypeFields({
                   .split(",")
                   .map((s) => s.trim())
                   .filter(Boolean)
-                  .map((variable) => ({ variable, label: null })),
+                  .map((variable) => ({ variable, label: node.series.find(s => s.variable === variable)?.label ?? null })),
             })}
           />
+          <SharedTrendScale checked={node.shared_scale === true} />
         </Section>
       )
     case "alarmlist":

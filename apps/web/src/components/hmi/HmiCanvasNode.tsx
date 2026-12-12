@@ -315,6 +315,8 @@ function renderKind(
       return (
         <div className="h-full w-full rounded-[10px] border border-hmi-faint bg-hmi-surface p-2">
           <TrendChart
+            key={node.shared_scale ? "shared" : "separate"}
+            initiallyShared={node.shared_scale}
             series={series}
             fit
             windowS={node.window_s}

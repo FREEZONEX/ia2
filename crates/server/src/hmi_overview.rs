@@ -976,6 +976,7 @@ pub(super) fn build_generated(store: &ProjectStore, title: &str) -> Result<HmiDo
             Kind::Trend {
                 series: trend,
                 window_s: 300,
+                shared_scale: None,
             },
             [PAD, y, trend_w, 220],
         );

@@ -1,0 +1,69 @@
+# One writer and a separate readback for each wire address.
+[[mappings]]
+application = "main"
+variable = "enable_cmd"
+direction = "output"
+device = "demo"
+channel = "enable"
+
+[[mappings]]
+application = "main"
+variable = "enable_fb"
+direction = "input"
+device = "demo"
+channel = "enable"
+
+[[mappings]]
+application = "main"
+variable = "valve_cmd"
+direction = "output"
+device = "demo"
+channel = "valve"
+unit = "%"
+min = 0.0
+max = 100.0
+
+[[mappings]]
+application = "main"
+variable = "valve_fb"
+direction = "input"
+device = "demo"
+channel = "valve"
+unit = "%"
+min = 0.0
+max = 100.0
+
+[[mappings]]
+application = "main"
+variable = "sim_flow"
+direction = "output"
+device = "demo"
+channel = "flow"
+unit = "%"
+min = 0.0
+max = 100.0
+
+[[mappings]]
+application = "main"
+variable = "flow_fb"
+direction = "input"
+device = "demo"
+channel = "flow"
+unit = "%"
+min = 0.0
+max = 100.0
+
+[[mappings]]
+application = "main"
+variable = "bus_ok"
+direction = "input"
+device = "demo"
+channel = "_healthy"
+
+[[mappings]]
+application = "main"
+variable = "poll_age_ms"
+direction = "input"
+device = "demo"
+channel = "_poll_age_ms"
+unit = "ms"

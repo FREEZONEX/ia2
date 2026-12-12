@@ -1,0 +1,7 @@
+[[alarms]]
+id = "feedback_lost"
+variable = "fresh"
+condition = "is_false"
+delay_ms = 500
+severity = "high"
+message = "Modbus feedback expired. Check the loopback demo listener."

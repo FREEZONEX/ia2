@@ -1,0 +1,55 @@
+description = "Read both Modbus echoes, track 72% then 28%, disable and observe flow decay"
+
+[[steps]]
+expect = { var = "fresh", op = "is_true", within_ms = 3000 }
+
+[[steps]]
+expect = { var = "enable_fb", op = "is_false" }
+
+[[steps]]
+set = { var = "flow_sp", value = 72.0 }
+
+[[steps]]
+set = { var = "run_request", value = true }
+
+[[steps]]
+expect = { var = "enable_fb", op = "is_true", within_ms = 1500 }
+
+[[steps]]
+expect = { var = "valve_fb", op = "ge", value = 71.5, within_ms = 1500 }
+
+[[steps]]
+expect = { var = "flow_fb", op = "ge", value = 71.5, within_ms = 4000 }
+
+[[steps]]
+expect_never = { var = "tracking", op = "is_false", during_ms = 500 }
+
+[[steps]]
+set = { var = "flow_sp", value = 28.0 }
+
+[[steps]]
+expect = { var = "valve_fb", op = "le", value = 28.5, within_ms = 1500 }
+
+[[steps]]
+expect = { var = "flow_fb", op = "le", value = 28.5, within_ms = 4000 }
+
+[[steps]]
+expect_never = { var = "tracking", op = "is_false", during_ms = 500 }
+
+[[steps]]
+set = { var = "run_request", value = false }
+
+[[steps]]
+expect = { var = "enable_fb", op = "is_false", within_ms = 1500 }
+
+[[steps]]
+expect = { var = "valve_fb", op = "eq", value = 0.0, within_ms = 1500 }
+
+[[steps]]
+expect = { var = "flow_fb", op = "le", value = 0.1, within_ms = 4000 }
+
+[[steps]]
+expect_never = { var = "fresh", op = "is_false", during_ms = 500 }
+
+[[steps]]
+expect_watchdog = { tripped = false, during_ms = 500 }

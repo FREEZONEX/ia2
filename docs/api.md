@@ -368,7 +368,7 @@ read-only device-template catalog used to pre-fill devices from a bus scan.
 |---|---|---|
 | `GET` | `/api/hmi` | List the project's HMI screens: `HmiListEntry[] { path, title, level }`. |
 | `POST` | `/api/hmi` | Create an empty screen. Body `{ path, title? }`; returns the fresh `HmiDoc`. Emits SSE `hmi` mutation. |
-| `GET` | `/api/hmi/{path}` | Read one screen as `HmiDoc` (slug percent-encoded into one segment, like `/api/pous/{path}`). |
+| `GET` | `/api/hmi/{path}` | Read one screen as `HmiDoc` (slug percent-encoded into one segment, like `/api/pous/{path}`). Trend nodes accept an optional boolean `shared_scale` in PUT and `update_node`. True starts with a common Y axis. Omitted or false retains per-series scaling. |
 | `PUT` | `/api/hmi/{path}` | Replace the whole document (`cs set hmi/…`), with optional `If-Match` / `If-None-Match` preconditions described above. No header means a blind overwrite; the IDE canvas, drags included, uses incremental `/ops` instead. Rejects structural errors; returns remaining warnings as `HmiIssue[]`. Emits SSE `hmi` mutation with empty `touched`. |
 | `DELETE` | `/api/hmi/{path}` | Delete the screen. Emits SSE `hmi` mutation (`hmi_deleted`). |
 | `POST` | `/api/hmi/{path}/ops` | Apply a nonempty `{ ops: HmiOp[] }` batch (`add_node` / `update_node` / `remove_node` / `set_meta`). Requires the screen read's `If-Match` or explicit `*`. Returns `{ touched, issues }` and `X-IA2-Version`. One successful SSE mutation carries the project, screen path and the same `touched` ids. |

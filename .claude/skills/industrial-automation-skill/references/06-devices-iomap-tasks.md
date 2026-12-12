@@ -74,6 +74,11 @@ Transport is a **tagged union** on `kind`. Old flat-`host`/`port` projects still
 `address` is 0-based. An iomap `direction: output` against a read-only channel is a type error.
 
 ### Register data types, word orders & closed-loop tuning
+
+Start with [modbus_loopback](../../../../examples/modbus_loopback/) on a
+private server. Confirm its built-in demo listener bound the loopback port
+before running the scenario. It writes both a valve command and simulated
+flow to the slave. Never substitute a physical device address.
 Register channels accept optional fields (defaults: `u16`, `hi_lo`, `access: "write"`, `failsafe: { "mode": "zero" }`):
 ```json
 { "name": "flow",  "kind": "input_register",   "address": 2,  "data_type": "f32", "word_order": "hi_lo" },

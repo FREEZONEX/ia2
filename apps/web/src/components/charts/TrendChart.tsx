@@ -22,6 +22,7 @@ type Props = {
   /** X-axis span in seconds; the newest sample anywhere pins the right
    *  edge, `windowS` earlier pins the left. Only affects timed series. */
   windowS?: number
+  initiallyShared?: boolean
 }
 
 const W = 1000
@@ -42,8 +43,9 @@ export const TrendChart = memo(function TrendChart({
   height = 130,
   fit = false,
   windowS,
+  initiallyShared = false,
 }: Props) {
-  const [shared, setShared] = useState(false)
+  const [shared, setShared] = useState(initiallyShared)
   const [hoverFrac, setHoverFrac] = useState<number | null>(null)
   const containerRef = useRef<HTMLDivElement | null>(null)
   const legendRef = useRef<HTMLDivElement | null>(null)

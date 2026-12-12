@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "title": "流量控制 · 本机演示",
+  "level": 2,
+  "grid": { "w": 960, "h": 496, "snap": 8 },
+  "root": {
+    "type": "group", "id": "root", "layout": "absolute",
+    "children": [
+      { "id": "name", "type": "text", "text": "FIC-01    流量控制", "style": "title",
+        "props": { "size": 20 }, "x": 24, "y": 12, "w": 280, "h": 32 },
+      { "id": "loop", "type": "text", "text": "MODBUS TCP     /     本机回环     /     仅供模拟", "style": "section",
+        "x": 24, "y": 44, "w": 360, "h": 20 },
+      { "id": "runtime", "type": "alarmbar", "x": 560, "y": 20, "w": 384, "h": 36 },
+
+      { "id": "control_frame", "type": "shape", "shape": "rect", "props": { "rx": 10 },
+        "x": 16, "y": 80, "w": 256, "h": 400 },
+      { "id": "setpoint", "type": "input", "label": "设定流量", "unit": "%",
+        "x": 36, "y": 100, "w": 216, "h": 36, "bind": { "value": "flow_sp" },
+        "action": { "commit": { "kind": "set_value", "variable": "flow_sp", "min": 0, "max": 100, "confirm": true } } },
+      { "id": "low", "type": "button", "label": "设为 28%", "x": 36, "y": 148, "w": 104, "h": 36,
+        "action": { "tap": { "kind": "write", "variable": "flow_sp", "value": 28, "confirm": true } } },
+      { "id": "high", "type": "button", "label": "设为 72%", "x": 148, "y": 148, "w": 104, "h": 36,
+        "action": { "tap": { "kind": "write", "variable": "flow_sp", "value": 72, "confirm": true } } },
+      { "id": "start", "type": "button", "label": "启用", "x": 36, "y": 200, "w": 104, "h": 40,
+        "bind": { "on": "run_request", "enable": "fresh" },
+        "action": { "tap": { "kind": "write", "variable": "run_request", "value": 1, "confirm": true } } },
+      { "id": "stop", "type": "button", "label": "停用", "x": 148, "y": 200, "w": 104, "h": 40,
+        "action": { "tap": { "kind": "write", "variable": "run_request", "value": 0, "confirm": true } } },
+      { "id": "fresh", "type": "symbol", "symbol": "indicator", "props": { "label": "反馈有效", "state_text": true },
+        "bind": { "on": "fresh" }, "x": 36, "y": 264, "w": 216, "h": 28 },
+      { "id": "running", "type": "symbol", "symbol": "indicator", "props": { "label": "启用回读  ·  C0", "state_text": true },
+        "bind": { "on": "enable_fb" }, "x": 36, "y": 300, "w": 216, "h": 28 },
+      { "id": "tracking", "type": "symbol", "symbol": "indicator", "props": { "label": "跟踪误差 ≤ 0.5%", "state_text": true },
+        "bind": { "on": "tracking" }, "x": 36, "y": 336, "w": 216, "h": 28 },
+      { "id": "age", "type": "value", "label": "距上次轮询", "unit": "ms", "bind": { "value": "poll_age_ms" },
+        "x": 36, "y": 384, "w": 216, "h": 32 },
+      { "id": "error", "type": "value", "label": "设定值 − 流量", "unit": "%", "bind": { "value": { "variable": "flow_error", "format": "%.2f" } },
+        "x": 36, "y": 424, "w": 216, "h": 32 },
+
+      { "id": "plant_frame", "type": "shape", "shape": "rect", "props": { "rx": 10 },
+        "x": 288, "y": 80, "w": 656, "h": 160 },
+      { "id": "process", "type": "text", "text": "模拟对象    /    一阶响应", "style": "section",
+        "x": 312, "y": 96, "w": 240, "h": 20 },
+      { "id": "pipe", "type": "shape", "shape": "polyline", "x": 372, "y": 130, "w": 232, "h": 32,
+        "points": [[0, 4], [48, 4], [48, 24], [232, 24]], "props": { "radius": 10, "stroke_width": 5, "casing": true, "arrow": true },
+        "bind": { "flow": "flow_fb" } },
+      { "id": "pump", "type": "symbol", "symbol": "pump", "x": 312, "y": 120, "w": 64, "h": 64,
+        "bind": { "running": "enable_fb" } },
+      { "id": "valve", "type": "symbol", "symbol": "valve", "x": 468, "y": 126, "w": 56, "h": 56,
+        "bind": { "open": { "variable": "valve_fb", "expr": "x > 0" } } },
+      { "id": "command", "type": "value", "label": "阀位指令", "unit": "%",
+        "bind": { "value": { "variable": "valve_cmd", "format": "%.1f" } }, "x": 312, "y": 192, "w": 128, "h": 28 },
+      { "id": "echo", "type": "value", "label": "回读  ·  HR0", "unit": "%",
+        "bind": { "value": { "variable": "valve_fb", "format": "%.1f" } }, "x": 464, "y": 192, "w": 144, "h": 28 },
+      { "id": "measured", "type": "symbol", "symbol": "analog", "x": 632, "y": 112, "w": 288, "h": 96,
+        "props": { "orientation": "h", "min": 0, "max": 100, "unit": "%", "label": "流量回读  ·  HR1" },
+        "bind": { "value": "flow_fb", "sp": "flow_sp" } },
+
+      { "id": "trace", "type": "trend", "x": 288, "y": 256, "w": 656, "h": 224, "window_s": 10, "shared_scale": true,
+        "series": [
+          { "variable": "flow_sp", "label": "设定流量" },
+          { "variable": "valve_fb", "label": "阀位回读" },
+          { "variable": "flow_fb", "label": "流量回读" }
+        ] }
+    ]
+  }
+}

@@ -1,0 +1,30 @@
+# Only for the fresh IA2 demo slave on this machine.
+name = "demo"
+protocol = "modbus"
+slave_id = 1
+poll_interval_ms = 10
+timeout_ms = 150
+
+[transport]
+kind = "tcp"
+host = "127.0.0.1"
+port = 5502
+
+[[channels]]
+name = "enable"
+kind = "coil"
+address = 0
+
+[[channels]]
+name = "valve"
+kind = "holding_register"
+address = 0
+data_type = "u16"
+scale = { raw_min = 0, raw_max = 10000, eng_min = 0, eng_max = 100, clamp = true }
+
+[[channels]]
+name = "flow"
+kind = "holding_register"
+address = 1
+data_type = "u16"
+scale = { raw_min = 0, raw_max = 10000, eng_min = 0, eng_max = 100, clamp = true }
