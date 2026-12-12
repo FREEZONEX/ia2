@@ -64,8 +64,15 @@ function selectBlock(container: HTMLElement, index = 0) {
 }
 function geometry(container: HTMLElement, scale = 1) {
   const svg = container.querySelector("svg.select-none[viewBox]")!
-  const [, , width, height] = svg.getAttribute("viewBox")!.split(" ").map(Number)
-  vi.spyOn(svg, "getBoundingClientRect").mockReturnValue({ x: 0, y: 0, left: 0, top: 0, right: width * scale, bottom: height * scale, width: width * scale, height: height * scale, toJSON() {} })
+  // Pointer fixtures use diagram coordinates. Place the mocked rectangle
+  // relative to the diagram origin, including the live-value gutter.
+  const [minX, minY, width, height] = svg.getAttribute("viewBox")!.split(" ").map(Number)
+  const x = minX * scale
+  const y = minY * scale
+  vi.spyOn(svg, "getBoundingClientRect").mockReturnValue({
+    x, y, left: x, top: y, right: x + width * scale, bottom: y + height * scale,
+    width: width * scale, height: height * scale, toJSON() {},
+  })
   return svg
 }
 
