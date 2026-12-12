@@ -3863,8 +3863,13 @@ async fn run_loop_async(
                 }
                 clocks[i].next_due = after + clocks[i].interval;
             }
-            // The streak the watchdog actually watches is the longest one on
-            // any unit, so publish that rather than whichever unit ran last.
+        }
+        if scan_aborted {
+            break;
+        }
+        if ran_any {
+            // Publish the longest per-unit streak once per scheduler tick.
+            // The watchdog above still checks each unit as soon as it runs.
             consecutive_scan_overruns.store(
                 clocks
                     .iter()
@@ -3873,11 +3878,6 @@ async fn run_loop_async(
                     .unwrap_or(0),
                 Ordering::Relaxed,
             );
-        }
-        if scan_aborted {
-            break;
-        }
-        if ran_any {
             let elapsed_us = scan_clock.elapsed_since(tick_now).as_micros() as u64;
             last_scan_us.store(elapsed_us, Ordering::Relaxed);
             max_scan_us.fetch_max(elapsed_us, Ordering::Relaxed);
@@ -3953,7 +3953,16 @@ async fn run_loop_async(
             let target = earliest.min(now + SNAPSHOT_PERIOD);
             #[cfg(feature = "scan-trace")]
             let trace_request = scan_trace.point();
-            if use_native_sleep {
+            // This executor owns only the scan. Fieldbus, RETAIN, reconnect
+            // and snapshot workers run on a separate runtime. On macOS a
+            // timer-wheel tick can cost an entire short scan period. Sleep
+            // on the dedicated thread, using the remaining monotonic time.
+            // Keep virtual time, pause and synchronized handoff unchanged.
+            if cfg!(target_os = "macos") && scan_clock.is_system() {
+                if let Some(delay) = target.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(delay);
+                }
+            } else if use_native_sleep {
                 if let Err(error) = iocore::realtime::sleep_until(target) {
                     tracing::warn!(
                         %error,

@@ -557,6 +557,11 @@ grace_secs = 30         # 1..=3600; ignored for "report"
   dedicated NIC is demonstrated on real hardware (mean 500 scans/s over 89 s — see
   `docs/bench/ethercat-2ms-dc-sync.md`); sub-ms hard real-time control
   is not.
+- On macOS the dedicated scan thread sleeps for the remaining time to the
+  monotonic deadline for free-running tasks. Fieldbus workers continue on
+  their own executor. This is a development host with OS scheduling jitter.
+  Compare `scan_count` deltas against snapshot timestamps and inspect
+  `scan_overruns` and `watchdog_tripped` under the actual workload.
 - **DC distributed clocks**: supported via `dc_sync = "sync0"` (per device,
   with an optional per-SubDevice override for mixed servo + IO buses) —
   servo drives need it to reach OP. Startup CoE writes go through
