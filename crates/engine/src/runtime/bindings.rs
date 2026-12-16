@@ -147,7 +147,15 @@ pub(crate) fn validate_bindings(
     let mut bound = HashSet::new();
     for (i, m) in mappings.iter().enumerate() {
         let message = match index.bind(m, units) {
-            Ok((u, slot, _)) if bound.insert((u, slot, m.direction == Direction::Input)) => {
+            // Exactly one input source per slot. An output can fan out
+            // to distinct channels, as reported by validate_iomap.
+            Ok((u, slot, _))
+                if bound.insert((
+                    u,
+                    slot,
+                    (m.direction == Direction::Output).then_some((&m.device, &m.channel)),
+                )) =>
+            {
                 continue
             }
             Ok((u, _, _)) => format!(
@@ -220,6 +228,20 @@ pub(super) fn channel_bits(ty: Scalar, value: ChannelValue) -> u64 {
     match ty {
         Scalar::Lreal => value.to_f64().to_bits(),
         Scalar::Real => value.to_f32().to_bits().into(),
+        // Scaled readings are floating point. Avoid the legacy signed
+        // debug lane when a wide destination can hold the numeric value.
+        Scalar::Udint | Scalar::Dword | Scalar::Ulint | Scalar::Lword
+            if matches!(value, ChannelValue::Real(_) | ChannelValue::F64(_)) =>
+        {
+            if ty.width() == 32 {
+                u64::from(value.to_f64() as u32)
+            } else {
+                value.to_f64() as u64
+            }
+        }
+        _ if ty.width() == 64 && matches!(value, ChannelValue::Real(_) | ChannelValue::F64(_)) => {
+            value.to_f64() as i64 as u64
+        }
         _ => match value {
             ChannelValue::U32(n) => u64::from(n),
             _ => value.to_i32() as u64,

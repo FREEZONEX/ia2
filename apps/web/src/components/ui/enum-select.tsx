@@ -31,6 +31,7 @@ export function EnumSelect<T extends string>({
   disabled,
   placeholder,
   id,
+  "aria-label": label,
   "aria-labelledby": labelledBy,
 }: {
   value: T
@@ -40,11 +41,12 @@ export function EnumSelect<T extends string>({
   disabled?: boolean
   placeholder?: string
   id?: string
+  "aria-label"?: string
   "aria-labelledby"?: string
 }) {
   return (
     <Select value={value} onValueChange={(v) => onValueChange(v as T)}>
-      <SelectTrigger id={id} aria-labelledby={labelledBy} className={className} disabled={disabled}>
+      <SelectTrigger id={id} aria-label={label} aria-labelledby={labelledBy} className={className} disabled={disabled}>
         <SelectValue placeholder={placeholder} />
       </SelectTrigger>
       <SelectContent>

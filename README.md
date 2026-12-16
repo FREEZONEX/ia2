@@ -9,6 +9,11 @@ recovery. See the [engine design and limits](docs/adr/0003-native-engine.md),
 [local validation guide](docs/local-regression.md) and
 [measured results and regressions](docs/benchmarks/native.md).
 
+[Download v0.4.0 · 下载 · ダウンロード](https://github.com/FREEZONEX/ia2/releases/tag/v0.4.0)
+or read the [English, Chinese and Japanese release notes](docs/releases/v0.4.0.md).
+The binary packages include the Web IDE, CLI, runtime, language server,
+library, offline examples and a local launcher.
+
 https://github.com/user-attachments/assets/e363937c-cf95-4b37-971d-4bcc532c960f
 
 [Video credits](docs/assets/showreel-credits.md)
@@ -19,12 +24,12 @@ IA2 is built so a coding agent drives it (Claude Code, Cursor, Codex…). **Two 
 
 **A · Just tell your agent** — it runs everything below for you (installs the skill, builds the binaries, starts the server):
 
-> **"Install the industrial-automation-skill from https://github.com/supcon-international/ia2"**
+> **"Install the industrial-automation-skill from https://github.com/FREEZONEX/ia2"**
 
 **B · Run `npx skills` yourself:**
 
 ```bash
-npx skills add https://github.com/supcon-international/ia2/tree/main/.claude/skills/industrial-automation-skill
+npx skills add https://github.com/FREEZONEX/ia2/tree/main/.claude/skills/industrial-automation-skill
 ```
 
 That's the [vercel-labs/skills](https://github.com/vercel-labs/skills) installer — it drops the skill **and its `references/` + `checklists/`** where your agent looks: `.claude/skills/` for Claude Code, the [Agent Skills](https://agentskills.io) standard `.agents/skills/` for most others (add `-g` for every project; `-a claude-code`, `-a codex`, `-a kimi-code-cli`, `-a cursor`… to pin the agent).
@@ -36,7 +41,7 @@ The skill drives a small Rust CLI and a local server. Both routes need
 for you. For route **B**, build them once from the checkout.
 
 ```bash
-git clone https://github.com/supcon-international/ia2
+git clone https://github.com/FREEZONEX/ia2
 cd ia2 && ./scripts/install-skill.sh
 ```
 
@@ -206,9 +211,16 @@ cs agent run --label "build my_line" -- bash -c 'cs project create my_line; cs s
 Try the [simulated tank](examples/loop_overview/) to generate a live HMI
 and compare commands with feedback without hardware. The
 [Modbus TCP loopback](examples/modbus_loopback/) sends a valve command and
-simulated flow through the built-in demo slave and tracks two setpoints.
-For commissioning, save the device, probe the target and import selected
-points before mapping them.
+simulated flow through the built-in demo slave. Run `track.toml` to check
+two setpoints and `limits.toml` to check both limits and recovery. Use
+only the private demo listener for these scenarios.
+
+In **Devices**, save a Modbus connection, use **Read range** on the saved
+device and review the offsets before adding the results as read-only
+channels. Save the channels before linking them to scheduled instances.
+For multiple instances use **Tasks → Run project**. In `cs runtime status`,
+check `unconfirmed_outputs` and `output_error` separately from poll age.
+A successful read cannot confirm a rejected write.
 Use **Monitor → Timing** to compare actual scan rate, missed deadlines and
 bus round trips. The last frame after Stop is historical. Verify device
 outputs separately. `cs stop` returns on request. Match `run_id` in

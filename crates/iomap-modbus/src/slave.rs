@@ -1,7 +1,6 @@
 //! Tiny in-memory Modbus TCP slave for end-to-end demos. 1024 coils, 1024
 //! discrete inputs, 1024 holding registers, 1024 input registers, all zeroed.
-//! Out-of-range addresses return zeros rather than exceptions to keep the
-//! demo forgiving.
+//! A request outside the configured bank fails before any value changes.
 
 use std::future;
 use std::net::SocketAddr;
@@ -55,77 +54,89 @@ impl DemoSlave {
 
     fn handle(&self, req: Request<'_>) -> Result<Response, ExceptionCode> {
         match req {
-            Request::ReadCoils(addr, count) => Ok(Response::ReadCoils(read_bits(
-                &self.coils.lock().unwrap(),
-                addr,
-                count,
-            ))),
-            Request::ReadDiscreteInputs(addr, count) => Ok(Response::ReadDiscreteInputs(
-                read_bits(&self.discrete_inputs.lock().unwrap(), addr, count),
-            )),
-            Request::ReadHoldingRegisters(addr, count) => Ok(Response::ReadHoldingRegisters(
-                read_words(&self.holding_registers.lock().unwrap(), addr, count),
-            )),
-            Request::ReadInputRegisters(addr, count) => Ok(Response::ReadInputRegisters(
-                read_words(&self.input_registers.lock().unwrap(), addr, count),
-            )),
-            Request::WriteSingleCoil(addr, value) => {
-                if let Some(c) = self.coils.lock().unwrap().get_mut(addr as usize) {
-                    *c = value;
-                }
-                Ok(Response::WriteSingleCoil(addr, value))
+            Request::ReadCoils(a, n) => Ok(Response::ReadCoils(read(&self.coils, a, n, 2000)?)),
+            Request::ReadDiscreteInputs(a, n) => Ok(Response::ReadDiscreteInputs(read(
+                &self.discrete_inputs,
+                a,
+                n,
+                2000,
+            )?)),
+            Request::ReadHoldingRegisters(a, n) => Ok(Response::ReadHoldingRegisters(read(
+                &self.holding_registers,
+                a,
+                n,
+                125,
+            )?)),
+            Request::ReadInputRegisters(a, n) => Ok(Response::ReadInputRegisters(read(
+                &self.input_registers,
+                a,
+                n,
+                125,
+            )?)),
+            Request::WriteSingleCoil(a, value) => {
+                write(&self.coils, a, &[value], 1)?;
+                Ok(Response::WriteSingleCoil(a, value))
             }
-            Request::WriteSingleRegister(addr, value) => {
-                if let Some(r) = self
-                    .holding_registers
-                    .lock()
-                    .unwrap()
-                    .get_mut(addr as usize)
-                {
-                    *r = value;
-                }
-                Ok(Response::WriteSingleRegister(addr, value))
+            Request::WriteSingleRegister(a, value) => {
+                write(&self.holding_registers, a, &[value], 1)?;
+                Ok(Response::WriteSingleRegister(a, value))
             }
-            Request::MaskWriteRegister(addr, and_mask, or_mask) => {
+            Request::MaskWriteRegister(a, and_mask, or_mask) => {
                 let mut regs = self.holding_registers.lock().unwrap();
-                if let Some(word) = regs.get_mut(usize::from(addr)) {
-                    *word = (*word & and_mask) | (or_mask & !and_mask);
-                }
-                Ok(Response::MaskWriteRegister(addr, and_mask, or_mask))
+                let word = regs
+                    .get_mut(usize::from(a))
+                    .ok_or(ExceptionCode::IllegalDataAddress)?;
+                *word = (*word & and_mask) | (or_mask & !and_mask);
+                Ok(Response::MaskWriteRegister(a, and_mask, or_mask))
             }
-            Request::WriteMultipleCoils(addr, values) => {
-                let mut coils = self.coils.lock().unwrap();
-                for (i, v) in values.iter().enumerate() {
-                    if let Some(c) = coils.get_mut(addr as usize + i) {
-                        *c = *v;
-                    }
-                }
-                Ok(Response::WriteMultipleCoils(addr, values.len() as u16))
+            Request::WriteMultipleCoils(a, values) => {
+                write(&self.coils, a, &values, 1968)?;
+                Ok(Response::WriteMultipleCoils(a, values.len() as u16))
             }
-            Request::WriteMultipleRegisters(addr, values) => {
-                let mut regs = self.holding_registers.lock().unwrap();
-                for (i, v) in values.iter().enumerate() {
-                    if let Some(r) = regs.get_mut(addr as usize + i) {
-                        *r = *v;
-                    }
-                }
-                Ok(Response::WriteMultipleRegisters(addr, values.len() as u16))
+            Request::WriteMultipleRegisters(a, values) => {
+                write(&self.holding_registers, a, &values, 123)?;
+                Ok(Response::WriteMultipleRegisters(a, values.len() as u16))
             }
             _ => Err(ExceptionCode::IllegalFunction),
         }
     }
 }
 
-fn read_bits(store: &[bool], addr: u16, count: u16) -> Vec<bool> {
-    (0..count as usize)
-        .map(|i| store.get(addr as usize + i).copied().unwrap_or(false))
-        .collect()
+fn range(address: u16, len: usize, max: usize) -> Result<std::ops::Range<usize>, ExceptionCode> {
+    if !(1..=max).contains(&len) {
+        return Err(ExceptionCode::IllegalDataValue);
+    }
+    let start = usize::from(address);
+    Ok(start..start + len)
 }
 
-fn read_words(store: &[u16], addr: u16, count: u16) -> Vec<u16> {
-    (0..count as usize)
-        .map(|i| store.get(addr as usize + i).copied().unwrap_or(0))
-        .collect()
+fn read<T: Copy>(
+    bank: &Mutex<Vec<T>>,
+    address: u16,
+    len: u16,
+    max: usize,
+) -> Result<Vec<T>, ExceptionCode> {
+    let range = range(address, len.into(), max)?;
+    bank.lock()
+        .unwrap()
+        .get(range)
+        .map(<[T]>::to_vec)
+        .ok_or(ExceptionCode::IllegalDataAddress)
+}
+
+fn write<T: Copy>(
+    bank: &Mutex<Vec<T>>,
+    address: u16,
+    values: &[T],
+    max: usize,
+) -> Result<(), ExceptionCode> {
+    let range = range(address, values.len(), max)?;
+    bank.lock()
+        .unwrap()
+        .get_mut(range)
+        .ok_or(ExceptionCode::IllegalDataAddress)?
+        .copy_from_slice(values);
+    Ok(())
 }
 
 impl Service for DemoSlave {

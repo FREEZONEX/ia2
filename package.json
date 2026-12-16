@@ -1,7 +1,7 @@
 {
   "name": "ia2",
   "private": true,
-  "version": "0.0.1",
+  "version": "0.4.0",
   "packageManager": "pnpm@11.0.9",
   "engines": {
     "node": ">=22.13"

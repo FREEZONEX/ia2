@@ -12,7 +12,7 @@
 #
 # Just the SKILL (not the binaries)? The recommended route is the
 # vercel-labs/skills installer — it copies the skill + its references:
-#     npx skills add https://github.com/supcon-international/ia2/tree/main/.claude/skills/industrial-automation-skill
+#     npx skills add https://github.com/FREEZONEX/ia2/tree/main/.claude/skills/industrial-automation-skill
 # This script is the one-shot "skill + cs + ia2-server, from a clone" path.
 #
 # This is the DEV-MACHINE installer. (For provisioning a Linux edge box, see
@@ -23,7 +23,7 @@
 # Web developers also generate TypeScript bindings from the entire
 # workspace as described in the README under "Run the IDE".
 # Usage from a clone of the IA2 repo
-#     git clone https://github.com/supcon-international/ia2
+#     git clone https://github.com/FREEZONEX/ia2
 #     cd ia2 && ./scripts/install-skill.sh
 # Or install only the skill (no build, network, or hardware required):
 #     ./scripts/install-skill.sh --skill-only

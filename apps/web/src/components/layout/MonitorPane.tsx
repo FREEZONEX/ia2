@@ -1,3 +1,4 @@
+import { deviceProblems } from "@/lib/device-health"
 import {
   ChevronDown,
   ChevronUp,
@@ -171,14 +172,12 @@ export function MonitorPane({
           : null,
       )
       setForces(new Set(data.forces.map((force) => force.name)))
-      const failedDevices = data.device_health
-        .filter((device) => !device.healthy)
-        .map((device) => device.name)
+      const failedDevices = deviceProblems(data.device_health)
       const latch = outputLatchMessage(data)
       setFailure(!data.running && data.fault_trace ? data : null)
       setRuntimeFault(
         [projectRuntimeError(data), latch].filter(Boolean).join(". ") ||
-          (failedDevices.length ? `Device connection lost: ${failedDevices.join(", ")}` : null),
+          (failedDevices.length ? `Check I/O · ${failedDevices.join(", ")}` : null),
       )
       const lastUs = data.last_scan_us != null ? Number(data.last_scan_us) : null
       const maxUs = data.max_scan_us != null ? Number(data.max_scan_us) : null
@@ -430,7 +429,7 @@ export function MonitorPane({
             <>
               {otherProject
                 ? <span className="truncate text-warn">Running in {otherProject}</span>
-                : <RunningPill running={running} isRunning={isRunning} />}
+                : <RunningPill running={running} isRunning={isRunning} instances={differentRun ? undefined : live?.instances} />}
               {mode && mode !== "running" && (
                 <span className="text-xs text-warn">
                   {mode === "step" ? "Stepping" : "Paused"}
@@ -717,11 +716,13 @@ export function MonitorPane({
 const EMPTY_HISTORY: (number | null)[] = []
 
 function RunningPill({
+  instances,
   running,
   isRunning,
 }: {
   running: RunningInfo
   isRunning: boolean
+  instances?: { instance: string }[]
 }) {
   if (!running) {
     if (isRunning) {
@@ -737,7 +738,7 @@ function RunningPill({
     )
   }
   if (running.kind === "scheduled") {
-    const names = running.programs
+    const names = instances?.length ? instances.map((row) => row.instance) : running.programs
     const label =
       names.length === 0
         ? "Empty schedule"
@@ -749,7 +750,7 @@ function RunningPill({
         color={names.length === 0 ? "muted" : "highlight"}
         title={
           names.length > 0
-            ? `Running ${names.length} scheduled program${names.length > 1 ? "s" : ""}: ${names.join(", ")}`
+            ? `Running ${names.length} scheduled ${instances?.length ? "instance" : "program"}${names.length > 1 ? "s" : ""} · ${names.join(", ")}`
             : "tasks.toml has no PROGRAM bindings"
         }
       >

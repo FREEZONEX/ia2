@@ -76,6 +76,14 @@ pub(super) fn parse_args() -> Result<Args> {
                      Update your systemd unit to drop this flag."
                 );
             }
+            "--version" | "-V" => {
+                println!(
+                    "ia2-runtime {} ({})",
+                    env!("CARGO_PKG_VERSION"),
+                    env!("IA2_BUILD_COMMIT")
+                );
+                std::process::exit(0);
+            }
             "--help" | "-h" => {
                 print_help();
                 std::process::exit(0);
@@ -118,6 +126,7 @@ fn print_help() {
          ia2-runtime --project-dir <path> [--bind <addr>] [--state-dir <path>] [--static-dir <path>]\n  \
          [--allow-origin <origin>]...\n\n\
          FLAGS:\n  \
+         --version, -V          Show the version and source commit, then exit.\n  \
          --project-dir <path>   Path to the project directory (containing project.toml).\n  \
          --bind <addr>          Local socket for the monitor server (default {DEFAULT_BIND}).\n  \
          --state-dir <path>     Where to persist RETAIN variables (default: sibling 'state/' of\n                         \

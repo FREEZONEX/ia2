@@ -20,7 +20,7 @@ describe("device binding removal", () => {
       varsByApp: {},
     }
     render(<LinkedToCell channelName="setpoint" link={link} />)
-    fireEvent.click(screen.getByRole("button", { name: "Unlink" }))
+    fireEvent.click(screen.getByRole("button", { name: "Unlink pump.speed from setpoint" }))
     await waitFor(() => expect(saveIomap).toHaveBeenCalledWith({ mappings: [otherDevice, otherChannel] }))
   })
 })

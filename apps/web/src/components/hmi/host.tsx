@@ -29,8 +29,7 @@ export type HmiRuntimeState = {
   /** Scan-loop mode when the host's status carries it — paused/step
    *  must not present as a healthy green run. */
   mode?: RuntimeMode["kind"]
-  /** Devices whose transport is down (their input variables are frozen
-   *  at last-known values). Empty/absent = fieldbus healthy. */
+  /** Device names with any available fault details for the alarm bar. */
   unhealthyDevices?: string[]
   /** Why the runtime is NOT evaluating alarms right now (its snapshot task
    *  stopped, is stuck, or faulted a moment ago); null/absent when it is.

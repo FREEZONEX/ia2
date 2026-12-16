@@ -51,6 +51,7 @@ const DEFAULT_BIND: &str = "127.0.0.1:3001";
 #[derive(Parser, Debug)]
 #[command(
     name = "ia2-server",
+    version,
     about = "HTTP backend for the IA2 IDE (axum + ia2-engine + iomap)."
 )]
 struct Cli {
@@ -481,10 +482,11 @@ async fn main() -> anyhow::Result<()> {
             tracing::error!(%e, addr = %demo_addr, "demo modbus slave unavailable");
         }
     }
-    // Opt-in machine-readable bind result for subprocess callers. Publish
-    // only after this process owns the listener.
-    if std::env::var("IA2_PRINT_LISTEN_ADDR").as_deref() == Ok("1") {
-        println!("IA2_LISTEN_ADDR={local}");
+    // Announce the bound port only after this process owns the listener.
+    match std::env::var("IA2_PRINT_LISTEN_ADDR").as_deref() {
+        Ok("1") => println!("IA2_LISTEN_ADDR={local}"),
+        Ok("url") => println!("http://{local}/"),
+        _ => {}
     }
     tracing::info!(addr = %local, "server listening");
     // Agent-activity watchdog: every 500 ms, check whether the last

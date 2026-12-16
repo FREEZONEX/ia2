@@ -175,6 +175,10 @@ if __name__ == "__main__":
     subprocess.run([sys.executable, "-B", "scripts/acceptance_watchdog.py",
                     binaries / "server", binaries / "ia2-runtime"],
                    check=True, cwd=root, timeout=40)
+    subprocess.run([sys.executable, "-B", "scripts/acceptance_modbus.py",
+                    binaries / "server", binaries / "ia2-runtime",
+                    *([root / "apps/web/dist"] if args.web else [])],
+                   check=True, cwd=root, timeout=90)
     subprocess.run([sys.executable, "-B", "scripts/acceptance_shutdown.py",
                     binaries / "server", binaries / "ia2-runtime"],
                    check=True, cwd=root, timeout=40)

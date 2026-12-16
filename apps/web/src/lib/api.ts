@@ -127,10 +127,14 @@ export async function apiFetch(input: string, init?: RequestInit, project = curr
 
 // ---------- Project lifecycle ----------
 
-/** Returns null when no project is open (server replies 409). */
+/** Missing selection, including a close missed while the event stream was offline. */
 export async function fetchProject(project = currentProject()): Promise<ProjectTree | null> {
   const res = await apiFetch(`/api/project`, undefined, project)
   if (res.status === 409) return null
+  if (project && res.status === 400) {
+    const { projects } = await fetchOpenProjects()
+    if (!projects.some(p => p.name === project)) return null
+  }
   return jsonOrThrow<ProjectTree>(res, "GET /api/project")
 }
 
@@ -970,11 +974,13 @@ export async function fetchServerHealth(): Promise<import("@/types/generated/Hea
 export async function probeModbusDevice(
   device: Device,
   req: import("@/types/generated/ModbusProbeApiRequest").ModbusProbeApiRequest = {},
+  signal?: AbortSignal,
 ): Promise<import("@/types/generated/ModbusProbeApiResponse").ModbusProbeApiResponse> {
   return jsonOrThrow(
     await apiFetch(`/api/devices/${encodeURIComponent(device.name)}/modbus-probe`, {
       method: "POST",
       headers: matchVersion(device),
+      signal,
       body: JSON.stringify(req),
     }),
     "POST /api/devices/{name}/modbus-probe",

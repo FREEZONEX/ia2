@@ -176,10 +176,10 @@ confirmed variable actions read fresh runtime status with a 2-second deadline,
 then recheck connection/run generation, screen identity, Operate mode, current
 `bind.enable` and the target variable's type before dispatch. A watchdog lock,
 fault, pause, stopped runtime, stale data or missing enable binding value
-refuses the action with a visible reason. An unhealthy device does NOT: that is
-scoped per variable by the runtime, which applies the write and returns
-`undelivered_device` when that variable's own device link is down, so one dead
-island never costs the operator the rest of the screen. Reconnect does not send
+refuses the action with a visible reason. Check the `CHECK I/O` badge and alarm bar for device issues. A rejected
+Modbus output may coexist with current inputs. Other controls remain
+available. A VM write receipt with `undelivered_device` names a device
+with a known delivery issue. Never infer field action from the VM receipt. Reconnect does not send
 an old confirmation or queue a retry. Navigation remains usable offline.
 
 An IDE canvas attached to an edge is read-only. Navigation works. Pending

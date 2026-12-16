@@ -14,14 +14,14 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
-import { fetchIomap, fetchProjectVariables } from "@/lib/api"
+import { fetchIomap } from "@/lib/api"
 import { DocumentReloadButton, useDocumentDraft } from "@/lib/use-document-draft"
 import { cn } from "@/lib/utils"
 import { useSnapshotFresh } from "@/state/live-feed"
 import { useRuntime } from "@/state/runtime"
 import type { Direction } from "@/types/generated/Direction"
 import type { Mapping } from "@/types/generated/Mapping"
-import type { VariableInfo } from "@/types/generated/VariableInfo"
+import { useWiringVariables } from "./useWiringVariables"
 import { IoPatchbay } from "./IoPatchbay"
 import { PlcReading } from "./IoFeedback"
 import { chPortKey, inspectWiring, type ChannelDescriptor, type WiringProblem } from "./ioWiring"
@@ -30,18 +30,17 @@ export function IoMapPane() {
   const { project, iomap, isRunning, runningProject, saveIomap, selectDevice } = useRuntime()
   const localRun = isRunning && !!runningProject && runningProject === project?.name
   const fresh = useSnapshotFresh()
-  const { draft, setDraft, dirty, conflict, reload } = useDocumentDraft(iomap, project?.name ?? "")
+  const { draft, setDraft, dirty, conflict, reload, save: saveDraft } = useDocumentDraft(iomap, project?.name ?? "", "IO Mapping")
   const [saving, setSaving] = useState(false)
-  const [vars, setVars] = useState<Record<string, VariableInfo[]>>({})
+  const { applications, vars, variableError } = useWiringVariables()
   const [expandedRow, setExpandedRow] = useState<number | null>(null)
   const [mode, setMode] = useState<"wire" | "table">("wire")
-  const [variableError, setVariableError] = useState<string | null>(null)
   const [jumpRow, setJumpRow] = useState<number | null>(null)
   const tableRef = useRef<HTMLDivElement>(null)
   const listId = useId()
   const { byDevice, channels, problems } = useMemo(
-    () => inspectWiring(project?.devices ?? [], draft.mappings),
-    [project?.devices, draft.mappings],
+    () => inspectWiring(project?.devices ?? [], draft.mappings, applications),
+    [project?.devices, draft.mappings, applications],
   )
   const errors = Array.from(problems).filter(([, issue]) => issue.severity === "error")
   const [firstIndex, firstProblem] = errors[0] ?? Array.from(problems)[0] ?? []
@@ -53,48 +52,17 @@ export function IoMapPane() {
     setJumpRow(null)
   }, [mode, jumpRow])
 
-  // Single HTTP call fetches every variable across the project's own POUs.
-  useEffect(() => {
-    if (!project) return
-    let cancelled = false
-    setVariableError(null)
-    fetchProjectVariables(project.name)
-      .then((res) => {
-        if (cancelled) return
-        const grouped: Record<string, VariableInfo[]> = {}
-        for (const v of res.variables) {
-          if (v.file_path.startsWith("lib/")) continue
-          const arr = grouped[v.file_path] ?? (grouped[v.file_path] = [])
-          arr.push({ name: v.name, type_name: v.type_name, direction: v.direction })
-        }
-        setVars(grouped)
-      })
-      .catch((error) => {
-        if (cancelled) return
-        setVars({})
-        setVariableError(String(error))
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [project])
-
-  const applications = useMemo(
-    () => project?.pous.filter((p) => !p.path.startsWith("lib/")).map((p) => p.path) ?? [],
-    [project],
-  )
-
   const handleSave = useCallback(async () => {
     if (saving || !dirty || errors.length) return
     setSaving(true)
     try {
-      await saveIomap(draft)
+      await saveDraft(saveIomap)
     } catch {
       /* provider displays the error */
     } finally {
       setSaving(false)
     }
-  }, [saving, dirty, errors.length, saveIomap, draft])
+  }, [saving, dirty, errors.length, saveIomap, saveDraft])
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -187,7 +155,7 @@ export function IoMapPane() {
                 Table
               </button>
             </div>
-            <DocumentReloadButton reload={() => reload(fetchIomap)} conflict={conflict} />
+            <DocumentReloadButton saving={saving} reload={() => reload(fetchIomap)} conflict={conflict} />
             <Button size="sm" variant="outline" onClick={add}>
               <Plus className="size-4" /> Add mapping
             </Button>
@@ -228,7 +196,7 @@ export function IoMapPane() {
           onUpdateMapping={set}
           onRemoveMapping={remove}
           onSelectDevice={(name) => {
-            if (!dirty || window.confirm("Discard unsaved IO mappings and open the device?")) void selectDevice(name)
+            void selectDevice(name)
           }}
         />
       ) : (
@@ -347,7 +315,7 @@ function MappingRow({
             value={mapping.application}
             onValueChange={(v) => onChange({ application: v })}
           >
-            <SelectTrigger className="h-8 w-40">
+            <SelectTrigger aria-label={`Instance ${index + 1}`} className="h-8 w-40">
               <SelectValue placeholder="(none)" />
             </SelectTrigger>
             <SelectContent>

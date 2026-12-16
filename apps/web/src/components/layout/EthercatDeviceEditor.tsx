@@ -61,7 +61,7 @@ export function EthercatDeviceEditor({
   onSave,
   link,
 }: DeviceEditorProps) {
-  const { draft, setDraft, dirty, reload, conflict } = useDeviceDraft(device)
+  const { draft, setDraft, dirty, reload, conflict, save } = useDeviceDraft(device)
   if (draft.protocol !== "ethercat") return null
 
   const update = (patch: Partial<typeof draft>) =>
@@ -136,7 +136,7 @@ export function EthercatDeviceEditor({
         name={device.name}
         protocol="EtherCAT"
         dirty={dirty}
-        onSave={() => onSave(draft)}
+        onSave={() => save(onSave)}
         reload={reload}
         conflict={conflict}
       />

@@ -14,6 +14,7 @@ import type { IoMap } from "@/types/generated/IoMap"
 import type { Mapping } from "@/types/generated/Mapping"
 import type { VariableInfo } from "@/types/generated/VariableInfo"
 import { PlcReading } from "./IoFeedback"
+import { mappedSlot } from "./ioWiring"
 
 // ============================================================
 //  Shared plumbing for the per-protocol device editors
@@ -47,7 +48,7 @@ export type DeviceEditorProps = {
  * protocol.
  */
 export function useDeviceDraft(device: Device) {
-  const state = useDocumentDraft(device, device.name)
+  const state = useDocumentDraft(device, device.name, "device " + device.name)
   return { ...state, reload: () => state.reload(() => fetchDevice(device.name)) }
 }
 
@@ -80,7 +81,7 @@ export function DeviceSaveBar({
     try {
       await onSave()
     } catch (e) {
-      setError(String(e))
+      setError(e instanceof Error ? e.message : String(e))
     } finally {
       setSaving(false)
     }
@@ -105,7 +106,7 @@ export function DeviceSaveBar({
         meta={dirty ? <span className="text-warn">Unsaved changes</span> : undefined}
         actions={
           <>
-            <DocumentReloadButton reload={reload} conflict={conflict} />
+            <DocumentReloadButton saving={saving} reload={reload} conflict={conflict} />
             <Button size="sm" onClick={() => void save()} disabled={!dirty || saving || !!validation} aria-busy={saving}>
               <Save className="size-4" />
               {saving ? "Saving…" : "Save changes"}
@@ -216,8 +217,15 @@ export function LinkedToCell({
     const variable = draft.variable.trim()
     if (!variable || !draft.application || !channelName) return
     const direction = readOnly ? "input" : draft.direction
-    const writer = bindings.find((m) => m.direction === "output" &&
-      (m.application !== draft.application || m.variable !== variable))
+    const slot = mappedSlot(link.apps, draft.application, variable)
+    const sameVariable = (m: Mapping) => mappedSlot(link.apps, m.application, m.variable) === slot
+    const source = link.iomap.mappings.find((m) => m.direction === "input" && sameVariable(m) &&
+      (m.device !== link.deviceName || m.channel !== channelName))
+    if (direction === "input" && source) {
+      setError(`Already reading from ${source.device}/${source.channel}. Unlink that input before changing its source.`)
+      return
+    }
+    const writer = bindings.find((m) => m.direction === "output" && !sameVariable(m))
     if (direction === "output" && writer) {
       setError(`Already driven by ${writer.application}.${writer.variable}. Unlink it before assigning a different output.`)
       return
@@ -232,8 +240,7 @@ export function LinkedToCell({
     // De-duplicate: if an identical mapping already exists, skip the write.
     const exists = link.iomap.mappings.some(
       (m) =>
-        m.application === newMapping.application &&
-        m.variable === newMapping.variable &&
+        sameVariable(m) &&
         m.direction === newMapping.direction &&
         m.device === newMapping.device &&
         m.channel === newMapping.channel,
@@ -288,6 +295,7 @@ export function LinkedToCell({
             className="inline-flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent/40 hover:text-destructive"
             disabled={pending || unsaved}
             title="Unlink"
+            aria-label={`Unlink ${m.application}.${m.variable} from ${channelName}`}
           >
             <X className="size-3" />
           </button>
@@ -299,15 +307,17 @@ export function LinkedToCell({
       ) : adding ? (
         <div className="flex flex-wrap items-center gap-2 bg-muted/40 p-2">
           <EnumSelect
+            aria-label={`Instance for ${channelName}`}
             value={draft.application}
             disabled={pending}
             onValueChange={(v) => setDraft({ ...draft, application: v })}
             options={link.apps.map((a) => ({ value: a, label: a }))}
-            placeholder="app"
+            placeholder="Instance"
             className="h-7 w-32 text-xs"
           />
           <Input
             disabled={pending}
+            aria-label={`Variable for ${channelName}`}
             list={varListId}
             value={draft.variable}
             onChange={(e) => setDraft({ ...draft, variable: e.target.value })}
@@ -327,6 +337,7 @@ export function LinkedToCell({
             ))}
           </datalist>
           <EnumSelect<Direction>
+            aria-label={`Direction for ${channelName}`}
             value={readOnly ? "input" : draft.direction}
             disabled={readOnly || pending}
             onValueChange={(v) => setDraft({ ...draft, direction: v })}

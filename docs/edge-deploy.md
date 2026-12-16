@@ -3,6 +3,9 @@
 How to ship an IA2 project to a Linux edge box and use the IDE
 for online debugging against it.
 
+Run `ia2-runtime --version` to inspect the version and embedded source
+commit offline. It exits without opening a project or contacting a device.
+
 ## What this is
 
 The IDE has three top-level concepts:
@@ -322,12 +325,10 @@ prompts — the IDE runs `ssh -o BatchMode=yes`).
 
 2. **Wait for the probe**. The edge pane auto-probes every 10 s and on
    open. Green `running` badge = the runtime's `/health` came back ok
-   **and** every configured fieldbus device is connected. An ochre
-   `degraded` badge means the runtime is up and scanning but at least one
-   bus is down — hover it for the device names. That state is easy to
-   misread from the outside: the scan count keeps climbing and values keep
-   updating, but the down device's inputs are frozen at last-known values
-   and its outputs are dropped. A red `faulted` badge means the runtime
+   **and** every configured fieldbus device reports healthy. Hover over
+   `degraded` to see affected names. A rejected Modbus output can coexist
+   with fresh reads on that device. Inspect the channel diagnostics on
+   `/status` and the input quality flags. A red `faulted` badge means the runtime
    answers but its program stopped (a VM trap, say) — hover it, or read
    the status grid, for the reason. A red `output phase inhibited` badge means the
    outputs are latched off, by the scan watchdog or by the project's
@@ -651,10 +652,26 @@ the `failsafe_failed` and `shutdown_failed` counts in the scan log.
 Check the preceding device errors and final RETAIN result separately.
 Physical state requires independent feedback.
 
+On a running edge, inspect `/status` → `device_health[].modbus`.
+A failed read keeps the previous complete input image and marks its
+inputs stale. An invalid or rejected write sets `unconfirmed_outputs`
+and `output_error` until a valid replacement succeeds for that channel.
+Check `connected` and `last_good_age_ms` separately. A healthy read does
+not confirm an output, and the last recorded error can outlive recovery.
+
+Use RTU station IDs 1–247. Direct Modbus TCP additionally accepts 0 and
+255. Configure a positive TCP port, timeout and poll period. Use explicit
+read access for readbacks that share an address with an output. Overlapping
+writers, even on an unused channel or the second word of a 32-bit value,
+fail preflight. The driver honors the RTU inter-frame minimum even with no
+configured delay. Reconnection and periodic output refresh have independent
+deadlines, subject to the current I/O operation.
+
 The Modbus connection owner rejects ordinary writes at admission after the
 fence, including buffered writes. A write admitted before the fence can
 start or finish on the wire afterwards. The same connection owner then
-processes the safe-value sweep.
+processes the safe-value sweep. A read-only or hold-only device needs
+no stop write, even when disconnected. Hold leaves the physical state unknown.
 
 For Modbus, `protocol: modbus exception: …` means the slave replied but
 rejected that write; the failsafe sweep continues to the remaining

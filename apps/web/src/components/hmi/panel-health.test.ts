@@ -128,7 +128,7 @@ describe("derivePanelHealth", () => {
     expect(h.kind).toBe("degraded")
     expect(h.tone).toBe("warn")
     expect(h.text).toContain("plc1, drive2")
-    expect(h.text).toContain("inputs frozen")
+    expect(h.badge).toBe("CHECK I/O")
   })
 
   it("keeps the last state through a single failed poll", () => {

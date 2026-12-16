@@ -459,18 +459,29 @@ pub async fn opcua_browse_device(
     ))
 }
 
+// An omitted field has a default. Null must not turn a mistyped
+// ad-hoc range into a scan of every channel on the saved station.
+fn probe_field<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
+}
+
 #[derive(Debug, Default, Deserialize, TS)]
 #[ts(export)]
+#[serde(deny_unknown_fields)]
 pub struct ModbusProbeApiRequest {
     /// Optional ad-hoc register/coil probe. When omitted, probes all channels
     /// declared on the device (or a benign 1-register read at 0 if empty).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "probe_field")]
     #[ts(optional)]
     pub kind: Option<project::ModbusChannelKind>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "probe_field")]
     #[ts(optional)]
     pub address: Option<u16>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "probe_field")]
     #[ts(optional)]
     pub count: Option<u16>,
 }
@@ -536,9 +547,22 @@ pub async fn modbus_probe_device(
     project: ProjectName,
     AxumPath(name): AxumPath<String>,
     headers: HeaderMap,
-    body: Option<Json<ModbusProbeApiRequest>>,
+    body: axum::body::Bytes,
 ) -> Result<Json<ModbusProbeApiResponse>, ApiError> {
-    let config = access::inspect(state, project, move |store| {
+    let req = if body.is_empty() {
+        ModbusProbeApiRequest::default()
+    } else {
+        Json::<ModbusProbeApiRequest>::from_bytes(&body)
+            .map_err(|e| ApiError::Unprocessable(e.body_text()))?
+            .0
+    };
+    let req = iomap_modbus::ModbusProbeRequest {
+        kind: req.kind,
+        address: req.address,
+        count: req.count,
+    };
+    req.checked_range().map_err(ApiError::BadRequest)?;
+    let config = access::inspect(state.clone(), project, move |store| {
         let file = conditional::file(store, "devices", &name)?;
         // A concurrent IDE save must not redirect a test to a different
         // endpoint. Pin the configuration before opening the connection.
@@ -552,16 +576,23 @@ pub async fn modbus_probe_device(
         }
     })
     .await?;
-    let req = body.map(|Json(b)| b).unwrap_or_default();
-    let res = iomap_modbus::probe_modbus(
-        &config,
-        &iomap_modbus::ModbusProbeRequest {
-            kind: req.kind,
-            address: req.address,
-            count: req.count,
-        },
-    )
-    .await;
+    // Serial ports have a single master. Keep a run from claiming the
+    // port between checking the slot and dropping the probe connection.
+    // Stop does not need this gate. TCP probes never contend for it.
+    let _serial = if matches!(config.transport, project::ModbusTransport::Rtu(_)) {
+        let gate = state.run_gate.try_lock().map_err(|_| {
+            ApiError::Conflict("RTU probe busy during another probe or run handover".into())
+        })?;
+        if state.program.lock().is_some() || !state.draining.lock().is_empty() {
+            return Err(ApiError::Conflict(
+                "Stop the local program and wait for device shutdown before probing RTU".into(),
+            ));
+        }
+        Some(gate)
+    } else {
+        None
+    };
+    let res = iomap_modbus::probe_modbus(&config, &req).await;
     Ok(Json(ModbusProbeApiResponse {
         ok: res.ok,
         rtt_ms: res.rtt_ms,

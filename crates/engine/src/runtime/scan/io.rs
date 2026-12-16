@@ -2,6 +2,8 @@
 //! The live adapter vector grows only when a background retry succeeds.
 mod virtual_bus;
 use super::*;
+use indexmap::IndexMap;
+use iocore::ChannelTransfer;
 pub(super) use virtual_bus::VirtualIo;
 
 /// A bus channel ↔ VM variable pair, resolved to indices and routed to
@@ -10,6 +12,8 @@ struct ResolvedMapping {
     device_index: usize,
     channel: String,
     var_index: u16,
+    // Input indices never change, including when a parked device attaches.
+    quality_index: usize,
     type_tag: Scalar,
     warned: bool,
 }
@@ -28,6 +32,7 @@ impl ResolvedMapping {
                 device_index,
                 channel: m.channel.clone(),
                 var_index,
+                quality_index: usize::MAX,
                 type_tag,
                 warned: false,
             },
@@ -44,11 +49,51 @@ impl ResolvedMapping {
     }
 }
 
+/// Bind once in device order. Unbuffered adapters retain the original
+/// channel order, including interleaved channels on different devices.
+#[derive(Default)]
+struct Routes {
+    singles: Vec<ResolvedMapping>,
+    images: std::collections::BTreeMap<usize, Batch>,
+}
+
+#[derive(Default)]
+struct Batch {
+    routes: Vec<ResolvedMapping>,
+    points: Vec<ChannelTransfer>,
+}
+
+impl Routes {
+    fn push(&mut self, mapping: ResolvedMapping, device: &dyn IoDevice) {
+        let Some(image) = device.process_image() else {
+            self.singles.push(mapping);
+            return;
+        };
+        let batch = self.images.entry(mapping.device_index).or_default();
+        batch.points.push(ChannelTransfer {
+            index: image.resolve(&mapping.channel),
+            name: mapping.channel.clone(),
+            value: Ok(ChannelValue::Bool(false)),
+        });
+        batch.routes.push(mapping);
+    }
+
+    fn len(&self) -> usize {
+        self.singles.len() + self.images.values().map(|b| b.points.len()).sum::<usize>()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &ResolvedMapping> {
+        self.singles
+            .iter()
+            .chain(self.images.values().flat_map(|b| &b.routes))
+    }
+}
+
 pub(super) struct IoPlan {
-    inputs: Vec<Vec<ResolvedMapping>>,
-    outputs: Vec<Vec<ResolvedMapping>>,
-    pub(super) quality: Vec<HashMap<u16, InputQuality>>,
-    pub(super) parked_outputs: Vec<HashMap<u16, String>>,
+    inputs: Vec<Routes>,
+    outputs: Vec<Routes>,
+    pub(super) quality: Vec<IndexMap<u16, InputQuality>>,
+    pub(super) parked_outputs: Vec<HashMap<u16, Vec<String>>>,
     pending: HashMap<String, Vec<(usize, Direction, ResolvedMapping)>>,
     pub(super) health: Arc<Vec<DeviceHealth>>,
     rows: Vec<Option<usize>>,
@@ -72,19 +117,18 @@ impl IoPlan {
             .map(|(i, d)| (d.name().to_string(), i))
             .collect();
 
-        let mut unit_inputs: Vec<Vec<ResolvedMapping>> = (0..n_units).map(|_| Vec::new()).collect();
-        let mut unit_outputs: Vec<Vec<ResolvedMapping>> =
-            (0..n_units).map(|_| Vec::new()).collect();
+        let mut unit_inputs: Vec<Routes> = (0..n_units).map(|_| Routes::default()).collect();
+        let mut unit_outputs: Vec<Routes> = (0..n_units).map(|_| Routes::default()).collect();
         // Resolve the PROGRAM slot once. Reconnection only supplies a device index.
         let mut pending_mappings: HashMap<String, Vec<(usize, Direction, ResolvedMapping)>> =
             HashMap::new();
-        let mut input_quality: Vec<HashMap<u16, InputQuality>> =
-            (0..n_units).map(|_| HashMap::new()).collect();
-        let mut parked_output_device: Vec<HashMap<u16, String>> =
+        let mut input_quality: Vec<IndexMap<u16, InputQuality>> =
+            (0..n_units).map(|_| IndexMap::new()).collect();
+        let mut parked_output_device: Vec<HashMap<u16, Vec<String>>> =
             (0..n_units).map(|_| HashMap::new()).collect();
         for m in mappings {
             let device_index = device_index_by_name.get(&m.device).copied();
-            let (unit, rm) = match ResolvedMapping::bind(
+            let (unit, mut rm) = match ResolvedMapping::bind(
                 &m,
                 bindings,
                 units,
@@ -99,7 +143,7 @@ impl IoPlan {
                 }
             };
             if m.direction == Direction::Input {
-                input_quality[unit].insert(
+                (rm.quality_index, _) = input_quality[unit].insert_full(
                     rm.var_index,
                     InputQuality {
                         device: m.device.clone(),
@@ -108,19 +152,23 @@ impl IoPlan {
                     },
                 );
             }
-            if device_index.is_none() {
+            if let Some(index) = device_index {
+                let device = devices[index].as_ref();
+                match m.direction {
+                    Direction::Input => unit_inputs[unit].push(rm, device),
+                    Direction::Output => unit_outputs[unit].push(rm, device),
+                }
+            } else {
                 if m.direction == Direction::Output {
-                    parked_output_device[unit].insert(rm.var_index, m.device.clone());
+                    parked_output_device[unit]
+                        .entry(rm.var_index)
+                        .or_default()
+                        .push(m.device.clone());
                 }
                 pending_mappings
                     .entry(m.device)
                     .or_default()
                     .push((unit, m.direction, rm));
-            } else {
-                match m.direction {
-                    Direction::Input => unit_inputs[unit].push(rm),
-                    Direction::Output => unit_outputs[unit].push(rm),
-                }
             }
         }
 
@@ -155,7 +203,8 @@ impl IoPlan {
         }
     }
 
-    pub(super) fn attach(&mut self, name: &str, index: usize) {
+    pub(super) fn attach(&mut self, device: &dyn IoDevice, index: usize) {
+        let name = device.name();
         if let Some(row) = self.health.iter().position(|d| d.name == name) {
             self.rows[row] = Some(index);
         }
@@ -164,10 +213,15 @@ impl IoPlan {
         for (unit, direction, mut mapping) in parked {
             mapping.device_index = index;
             match direction {
-                Direction::Input => self.inputs[unit].push(mapping),
+                Direction::Input => self.inputs[unit].push(mapping, device),
                 Direction::Output => {
-                    self.parked_outputs[unit].remove(&mapping.var_index);
-                    self.outputs[unit].push(mapping);
+                    if let Some(owners) = self.parked_outputs[unit].get_mut(&mapping.var_index) {
+                        owners.retain(|owner| owner != name);
+                        if owners.is_empty() {
+                            self.parked_outputs[unit].remove(&mapping.var_index);
+                        }
+                    }
+                    self.outputs[unit].push(mapping, device);
                 }
             }
         }
@@ -182,6 +236,7 @@ impl IoPlan {
             let Some(i) = index else { continue };
             let dev = &devices[*i];
             let live = dev.is_healthy();
+            let diagnose = diagnose || self.health[row].healthy != live;
             let cycle = diagnose.then(|| dev.cycle_status()).flatten();
             let modbus = diagnose.then(|| dev.modbus_diagnostics()).flatten();
             if self.health[row].healthy == live && cycle.is_none() && modbus.is_none() {
@@ -215,14 +270,16 @@ impl IoPlan {
         slot: u16,
         devices: &[Box<dyn IoDevice>],
     ) -> Option<String> {
-        let device = self.outputs[unit].iter().find(|rm| rm.var_index == slot);
-        match device {
-            None => self.parked_outputs[unit].get(&slot).cloned(),
-            Some(rm) => devices
-                .get(rm.device_index)
-                .filter(|dev| !dev.is_healthy())
-                .map(|dev| dev.name().to_owned()),
+        if let Some(device) = self.parked_outputs[unit].get(&slot).and_then(|v| v.first()) {
+            return Some(device.clone());
         }
+        self.outputs[unit]
+            .iter()
+            .filter(|rm| rm.var_index == slot)
+            .find_map(|rm| {
+                let dev = devices.get(rm.device_index)?;
+                (!dev.output_available(&rm.channel)).then(|| dev.name().to_owned())
+            })
     }
 
     pub(super) async fn read(
@@ -232,33 +289,50 @@ impl IoPlan {
         devices: &mut [Box<dyn IoDevice>],
         sync: bool,
     ) -> Result<(), String> {
-        for rm in &self.inputs[unit] {
-            let dev = &mut devices[rm.device_index];
-            let quality = self.quality[unit]
-                .get_mut(&rm.var_index)
-                .expect("resolved input");
-            match dev.read_channel(&rm.channel).await {
-                Ok(value) => match rm.set_input(vm, value) {
-                    Ok(()) => quality.stale = !dev.is_healthy(),
+        let routes = &mut self.inputs[unit];
+        let mut accept = |rm: &ResolvedMapping,
+                          value: Result<&ChannelValue, &iocore::IoError>,
+                          fresh: bool| {
+            let quality = &mut self.quality[unit][rm.quality_index];
+            quality.stale = true;
+            match value {
+                Ok(value) => match rm.set_input(vm, *value) {
+                    Ok(()) => quality.stale = !fresh,
+                    Err(error) if sync => {
+                        return Err(format!("cycle input rejected on {}: {error:?}", rm.channel))
+                    }
                     Err(error) => {
-                        quality.stale = true;
-                        if sync {
-                            return Err(format!(
-                                "cycle input rejected on {}: {error:?}",
-                                rm.channel
-                            ));
-                        }
-                        tracing::debug!(channel=%rm.channel, ?error, "input rejected by VM");
+                        tracing::debug!(channel=%rm.channel, ?error, "input rejected by VM")
                     }
                 },
-                Err(e) => {
-                    quality.stale = true;
-                    if sync {
-                        return Err(format!("cycle input failed: {e}"));
-                    }
-                    tracing::debug!(channel=%rm.channel,%e,"input read failed");
-                }
+                Err(e) if sync => return Err(format!("cycle input failed: {e}")),
+                Err(e) => tracing::debug!(channel=%rm.channel, %e, "input read failed"),
             }
+            Ok(())
+        };
+        for (&index, batch) in &mut routes.images {
+            let Some(image) = devices[index].process_image() else {
+                // A temporary slot owns no adapter during a safe-value job.
+                for rm in &batch.routes {
+                    accept(
+                        rm,
+                        Err(&iocore::IoError::Transport(
+                            "input image unavailable".into(),
+                        )),
+                        false,
+                    )?;
+                }
+                continue;
+            };
+            let fresh = image.sample(&mut batch.points);
+            for (rm, point) in batch.routes.iter().zip(&batch.points) {
+                accept(rm, point.value.as_ref(), fresh)?;
+            }
+        }
+        for rm in &routes.singles {
+            let dev = &mut devices[rm.device_index];
+            let value = dev.read_channel(&rm.channel).await;
+            accept(rm, value.as_ref(), dev.is_healthy())?;
         }
         Ok(())
     }
@@ -271,7 +345,38 @@ impl IoPlan {
         sync: bool,
         may_publish: impl Fn() -> bool,
     ) -> Result<(), String> {
-        for rm in &mut self.outputs[unit] {
+        let routes = &mut self.outputs[unit];
+        let rejected = |rm: &mut ResolvedMapping, dev: &dyn IoDevice, e: &iocore::IoError| {
+            if sync {
+                return Err(format!("cycle output failed: {e}"));
+            }
+            if !rm.warned {
+                rm.warned = true;
+                tracing::warn!(device=%dev.name(), channel=%rm.channel,%e,"output write failed (repeats at debug)");
+            } else {
+                tracing::debug!(device=%dev.name(), channel=%rm.channel,%e,"output write failed");
+            }
+            Ok(())
+        };
+        for (&index, batch) in &mut routes.images {
+            if !may_publish() {
+                return Ok(());
+            }
+            let dev = devices[index].as_ref();
+            let Some(image) = dev.process_image() else {
+                return Err(format!("output image unavailable on {}", dev.name()));
+            };
+            for (rm, point) in batch.routes.iter().zip(&mut batch.points) {
+                point.value = Ok(rm.output(vm)?);
+            }
+            image.queue(&mut batch.points, &may_publish);
+            for (rm, point) in batch.routes.iter_mut().zip(&batch.points) {
+                if let Err(e) = &point.value {
+                    rejected(rm, dev, e)?;
+                }
+            }
+        }
+        for rm in &mut routes.singles {
             let value = rm.output(vm)?;
             // A previous adapter may have yielded past the deadline.
             if !may_publish() {
@@ -279,15 +384,7 @@ impl IoPlan {
             }
             let dev = &mut devices[rm.device_index];
             if let Err(e) = dev.write_channel(&rm.channel, value).await {
-                if sync {
-                    return Err(format!("cycle output failed: {e}"));
-                }
-                if !rm.warned {
-                    rm.warned = true;
-                    tracing::warn!(device=%dev.name(), channel=%rm.channel,%e,"output write failed (repeats at debug)");
-                } else {
-                    tracing::debug!(device=%dev.name(), channel=%rm.channel,%e,"output write failed");
-                }
+                rejected(rm, dev.as_ref(), &e)?;
             }
         }
         Ok(())
@@ -304,6 +401,11 @@ fn value_for_type(raw: u64, type_tag: Scalar) -> ChannelValue {
         Scalar::Udint | Scalar::Dword => ChannelValue::U32(raw as u32),
         // LREAL: the slot is the double's full bit pattern.
         Scalar::Lreal => ChannelValue::F64(f64::from_bits(raw)),
-        _ => ChannelValue::I32(raw as i32),
+        Scalar::Sint | Scalar::Int | Scalar::Dint => ChannelValue::I32(raw as i32),
+        // The adapters scale, round and saturate numeric outputs in f64.
+        // Widen from the actual VM type before doing so. Passing through
+        // i32 would wrap even a perfectly representable U32 wire value.
+        _ if type_tag.is_signed() => ChannelValue::F64(raw as i64 as f64),
+        _ => ChannelValue::F64(raw as f64),
     }
 }

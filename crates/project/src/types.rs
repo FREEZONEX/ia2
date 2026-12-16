@@ -349,7 +349,7 @@ pub struct ModbusConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconnect_backoff_ms: Option<u32>,
     /// Turnaround settle delay in milliseconds inserted between consecutive
-    /// Modbus requests (primarily for slower half-duplex RS-485 RTU slaves).
+    /// Modbus requests. RTU always observes at least its t3.5 silence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub inter_frame_delay_ms: Option<u32>,
@@ -359,7 +359,8 @@ pub struct ModbusConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub max_span_gap: Option<u16>,
-    /// Consecutive failed polls before the device flips unhealthy. `None` = 3;
+    /// Consecutive failed polls before the device flips unhealthy. Disconnects
+    /// and rejected outputs are reported immediately. `None` = 3;
     /// set `1` for fastest closed-loop fault detection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -374,111 +375,56 @@ pub struct ModbusConfig {
     pub channels: Vec<ModbusChannel>,
 }
 
-// Custom deserialize so projects authored against the old flat
-// `{host, port, …}` shape keep loading. `untagged` tries variants in
-// order — the new shape wins because it has a `transport` field;
-// the old shape matches when `transport` is missing.
+// Accept the legacy flat TCP form only in the absence of a transport.
+// Trying two untagged variants can silently open the legacy destination
+// after a malformed RTU edit.
 impl<'de> Deserialize<'de> for ModbusConfig {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Compat {
-            New {
-                transport: ModbusTransport,
-                slave_id: u8,
-                #[serde(default = "default_poll_interval_ms")]
-                poll_interval_ms: u32,
-                #[serde(default)]
-                timeout_ms: Option<u32>,
-                #[serde(default)]
-                reconnect_backoff_ms: Option<u32>,
-                #[serde(default)]
-                inter_frame_delay_ms: Option<u32>,
-                #[serde(default)]
-                max_span_gap: Option<u16>,
-                #[serde(default)]
-                unhealthy_after_failures: Option<u32>,
-                #[serde(default)]
-                output_refresh_ms: Option<u32>,
-                #[serde(default)]
-                channels: Vec<ModbusChannel>,
-            },
-            // Legacy: TCP fields at the top level, no `transport`.
-            // Auto-upgrades to ModbusTransport::Tcp on read.
-            Old {
-                host: String,
-                port: u16,
-                slave_id: u8,
-                #[serde(default = "default_poll_interval_ms")]
-                poll_interval_ms: u32,
-                #[serde(default)]
-                timeout_ms: Option<u32>,
-                #[serde(default)]
-                reconnect_backoff_ms: Option<u32>,
-                #[serde(default)]
-                inter_frame_delay_ms: Option<u32>,
-                #[serde(default)]
-                max_span_gap: Option<u16>,
-                #[serde(default)]
-                unhealthy_after_failures: Option<u32>,
-                #[serde(default)]
-                output_refresh_ms: Option<u32>,
-                #[serde(default)]
-                channels: Vec<ModbusChannel>,
-            },
+        struct Config {
+            #[serde(default, deserialize_with = "transport")]
+            transport: Option<ModbusTransport>,
+            host: Option<String>,
+            port: Option<u16>,
+            slave_id: u8,
+            #[serde(default = "default_poll_interval_ms")]
+            poll_interval_ms: u32,
+            timeout_ms: Option<u32>,
+            reconnect_backoff_ms: Option<u32>,
+            inter_frame_delay_ms: Option<u32>,
+            max_span_gap: Option<u16>,
+            unhealthy_after_failures: Option<u32>,
+            output_refresh_ms: Option<u32>,
+            #[serde(default)]
+            channels: Vec<ModbusChannel>,
         }
-        let v = Compat::deserialize(deserializer)?;
-        Ok(match v {
-            Compat::New {
-                transport,
-                slave_id,
-                poll_interval_ms,
-                timeout_ms,
-                reconnect_backoff_ms,
-                inter_frame_delay_ms,
-                max_span_gap,
-                unhealthy_after_failures,
-                output_refresh_ms,
-                channels,
-            } => Self {
-                transport,
-                slave_id,
-                poll_interval_ms,
-                timeout_ms,
-                reconnect_backoff_ms,
-                inter_frame_delay_ms,
-                max_span_gap,
-                unhealthy_after_failures,
-                output_refresh_ms,
-                channels,
-            },
-            Compat::Old {
-                host,
-                port,
-                slave_id,
-                poll_interval_ms,
-                timeout_ms,
-                reconnect_backoff_ms,
-                inter_frame_delay_ms,
-                max_span_gap,
-                unhealthy_after_failures,
-                output_refresh_ms,
-                channels,
-            } => Self {
-                transport: ModbusTransport::Tcp(ModbusTcpParams { host, port }),
-                slave_id,
-                poll_interval_ms,
-                timeout_ms,
-                reconnect_backoff_ms,
-                inter_frame_delay_ms,
-                max_span_gap,
-                unhealthy_after_failures,
-                output_refresh_ms,
-                channels,
-            },
+        fn transport<'de, D: serde::Deserializer<'de>>(
+            d: D,
+        ) -> Result<Option<ModbusTransport>, D::Error> {
+            ModbusTransport::deserialize(d).map(Some)
+        }
+        let cfg = Config::deserialize(deserializer)?;
+        let transport = match (cfg.transport, cfg.host, cfg.port) {
+            (Some(transport), None, None) => transport,
+            (None, Some(host), Some(port)) => ModbusTransport::Tcp(ModbusTcpParams { host, port }),
+            (None, _, _) => return Err(serde::de::Error::missing_field("transport")),
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "use transport or legacy host/port, never both",
+                ))
+            }
+        };
+        Ok(Self {
+            transport,
+            slave_id: cfg.slave_id,
+            poll_interval_ms: cfg.poll_interval_ms,
+            timeout_ms: cfg.timeout_ms,
+            reconnect_backoff_ms: cfg.reconnect_backoff_ms,
+            inter_frame_delay_ms: cfg.inter_frame_delay_ms,
+            max_span_gap: cfg.max_span_gap,
+            unhealthy_after_failures: cfg.unhealthy_after_failures,
+            output_refresh_ms: cfg.output_refresh_ms,
+            channels: cfg.channels,
         })
     }
 }
@@ -700,6 +646,18 @@ pub enum ModbusDataType {
     U32,
     I32,
     F32,
+}
+
+impl ModbusChannel {
+    /// Width in protocol offsets. Coil and discrete addresses count bits.
+    pub fn width(&self) -> u16 {
+        match self.kind {
+            ModbusChannelKind::Coil | ModbusChannelKind::DiscreteInput => 1,
+            ModbusChannelKind::HoldingRegister | ModbusChannelKind::InputRegister => {
+                self.data_type.register_len()
+            }
+        }
+    }
 }
 
 impl ModbusDataType {

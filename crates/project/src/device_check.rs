@@ -51,26 +51,31 @@ pub struct DeviceIssue {
 /// Channel names that appear more than once, each reported once, in order of
 /// first appearance so the report is stable across runs.
 ///
-/// Shared with the adapters, which apply it to their own config at connect:
-/// the edge runtime runs no project validation at all, so the adapter is the
-/// only place that always sees the document.
+/// Shared with adapters, including direct callers without a project store.
 pub fn duplicate_channel_names<'a, I>(names: I) -> Vec<String>
 where
     I: IntoIterator<Item = &'a str>,
 {
-    let mut counts: HashMap<&str, usize> = HashMap::new();
-    let mut order: Vec<&str> = Vec::new();
+    repeated_names(names)
+        .map(|(name, _)| name.to_owned())
+        .collect()
+}
+
+fn repeated_names<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+) -> impl Iterator<Item = (&'a str, usize)> {
+    let mut counts = HashMap::new();
+    let mut order = Vec::new();
     for name in names {
-        if *counts.entry(name).or_insert(0) == 0 {
+        let count = counts.entry(name).or_insert(0usize);
+        if *count == 0 {
             order.push(name);
         }
-        *counts.get_mut(name).expect("just inserted") += 1;
+        *count += 1;
     }
     order
         .into_iter()
-        .filter(|n| counts[n] > 1)
-        .map(str::to_string)
-        .collect()
+        .filter_map(move |name| (counts[name] > 1).then_some((name, counts[name])))
 }
 
 /// Largest valid `EthercatChannel::pdi_bit_offset`: a bit position inside one
@@ -104,28 +109,13 @@ pub fn validate_devices(devices: &[Device]) -> Vec<DeviceIssue> {
                 });
             }
         }
+        if let ProtocolConfig::Modbus(cfg) = &device.config {
+            issues.extend(modbus_connection_issues(&device.name, cfg));
+            issues.extend(modbus_channel_issues(&device.name, &cfg.channels));
+            continue;
+        }
         let names = device.config.channel_names();
-        for (idx, name) in names.iter().enumerate() {
-            if name.trim().is_empty() {
-                issues.push(DeviceIssue {
-                    device: device.name.clone(),
-                    channel: String::new(),
-                    message: format!("channel #{idx} has an empty name"),
-                });
-            }
-        }
-        for dup in duplicate_channel_names(names.iter().map(String::as_str)) {
-            let count = names.iter().filter(|n| **n == dup).count();
-            issues.push(DeviceIssue {
-                device: device.name.clone(),
-                channel: dup.clone(),
-                message: format!(
-                    "channel name '{dup}' is declared {count} times — the adapter keeps only \
-                     the last one, so the others silently do not exist; give each channel \
-                     its own name"
-                ),
-            });
-        }
+        check_names(&device.name, names.iter().map(String::as_str), &mut issues);
         for (channel, access) in unwritable_failsafes(&device.config) {
             issues.push(DeviceIssue {
                 device: device.name.clone(),
@@ -136,9 +126,6 @@ pub fn validate_devices(devices: &[Device]) -> Vec<DeviceIssue> {
                      never be applied"
                 ),
             });
-        }
-        if let ProtocolConfig::Modbus(cfg) = &device.config {
-            validate_modbus_device(&device.name, cfg, &mut issues);
         }
         if let ProtocolConfig::Ethercat(cfg) = &device.config {
             validate_ethercat_device(&device.name, cfg, &mut issues);
@@ -184,155 +171,154 @@ pub fn validate_devices(devices: &[Device]) -> Vec<DeviceIssue> {
     issues
 }
 
-fn validate_modbus_device(
-    device_name: &str,
-    cfg: &crate::types::ModbusConfig,
+fn check_names<'a>(
+    device: &str,
+    names: impl Iterator<Item = &'a str> + Clone,
     issues: &mut Vec<DeviceIssue>,
 ) {
-    use crate::types::{ModbusChannelKind, ModbusTransport};
-    if cfg.slave_id == 0 || cfg.slave_id > 247 {
+    for (index, name) in names.clone().enumerate() {
+        if name.trim().is_empty() {
+            issues.push(DeviceIssue {
+                device: device.into(),
+                channel: String::new(),
+                message: format!("channel #{index} has an empty name"),
+            });
+        }
+    }
+    for (name, count) in repeated_names(names) {
         issues.push(DeviceIssue {
-            device: device_name.into(),
-            channel: String::new(),
+            device: device.into(),
+            channel: name.into(),
             message: format!(
-                "slave_id={} is outside unicast Modbus range 1..=247",
-                cfg.slave_id
+                "channel name declared more than once: '{name}' is declared {count} times"
             ),
         });
     }
-    if cfg.poll_interval_ms == 0 {
+}
+
+/// Shared by project validation, runtime admission and read-only probes.
+pub fn modbus_connection_issues(device: &str, cfg: &crate::ModbusConfig) -> Vec<DeviceIssue> {
+    use crate::ModbusTransport;
+    let mut issues = Vec::new();
+    let mut issue = |message: &str| {
         issues.push(DeviceIssue {
-            device: device_name.into(),
+            device: device.into(),
             channel: String::new(),
-            message: "poll_interval_ms must be at least 1 ms".into(),
-        });
+            message: message.into(),
+        })
+    };
+    if cfg.poll_interval_ms == 0 {
+        issue("poll_interval_ms must be at least 1 ms");
+    }
+    if cfg.unhealthy_after_failures == Some(0) {
+        issue("unhealthy_after_failures must be at least 1");
     }
     if cfg.timeout_ms == Some(0) {
-        issues.push(DeviceIssue {
-            device: device_name.into(),
-            channel: String::new(),
-            message: "timeout_ms must be at least 1 ms".into(),
-        });
+        issue("timeout_ms must be at least 1 ms");
     }
     match &cfg.transport {
         ModbusTransport::Tcp(tcp) => {
+            // Messaging Implementation Guide 4.4.1.2: 0xff or 0 for direct
+            // TCP endpoints. A serial gateway needs a unicast station ID.
+            if (248..=254).contains(&cfg.slave_id) {
+                issue("TCP slave_id must be 1..=247, or 0 or 255 for direct TCP");
+            }
             if tcp.host.trim().is_empty() {
-                issues.push(DeviceIssue {
-                    device: device_name.into(),
-                    channel: String::new(),
-                    message: "TCP host must not be empty".into(),
-                });
+                issue("TCP host must not be empty");
+            }
+            if tcp.port == 0 {
+                issue("TCP port must be in 1..=65535");
             }
         }
         ModbusTransport::Rtu(rtu) => {
+            if !(1..=247).contains(&cfg.slave_id) {
+                issue("RTU slave_id must be in 1..=247. Broadcast is not a readable station");
+            }
             if rtu.serial_device.trim().is_empty() {
-                issues.push(DeviceIssue {
-                    device: device_name.into(),
-                    channel: String::new(),
-                    message: "RTU serial_device must not be empty".into(),
-                });
+                issue("RTU serial_device must not be empty");
             }
             if rtu.baud_rate == 0 {
-                issues.push(DeviceIssue {
-                    device: device_name.into(),
-                    channel: String::new(),
-                    message: "RTU baud_rate must be > 0".into(),
-                });
+                issue("RTU baud_rate must be > 0");
             }
         }
     }
-    for ch in &cfg.channels {
-        if ch.name == "_healthy" || ch.name == "_poll_age_ms" {
+    issues
+}
+
+/// Check physical ownership as well as names. The stop sweep can write a
+/// channel even when no PROGRAM maps it, so a conflict is a device error.
+pub fn modbus_channel_issues(device: &str, channels: &[crate::ModbusChannel]) -> Vec<DeviceIssue> {
+    use crate::{ModbusAccess, ModbusChannelKind::*, ModbusFailsafe};
+    let mut issues = Vec::new();
+    check_names(
+        device,
+        channels.iter().map(|c| c.name.as_str()),
+        &mut issues,
+    );
+    let mut owners = HashMap::<(bool, u16), Vec<(u16, &str)>>::new();
+    for ch in channels {
+        let mut issue = |reason: &str| {
             issues.push(DeviceIssue {
-                device: device_name.into(),
+                device: device.into(),
                 channel: ch.name.clone(),
-                message: format!(
-                    "channel name '{}' is reserved for virtual Modbus diagnostics",
-                    ch.name
-                ),
-            });
-        }
-        let reg_len = match ch.kind {
-            ModbusChannelKind::Coil | ModbusChannelKind::DiscreteInput => 1,
-            ModbusChannelKind::HoldingRegister | ModbusChannelKind::InputRegister => {
-                ch.data_type.register_len()
-            }
+                message: format!("channel '{}': {reason}", ch.name),
+            })
         };
-        if reg_len > 1 && ch.address.checked_add(reg_len - 1).is_none() {
-            issues.push(DeviceIssue {
-                device: device_name.into(),
-                channel: ch.name.clone(),
-                message: format!(
-                    "channel '{}' is {reg_len} registers wide at address {} and overflows 65535",
-                    ch.name, ch.address
-                ),
-            });
+        if matches!(ch.name.as_str(), "_healthy" | "_poll_age_ms") {
+            issue("name reserved for virtual Modbus diagnostics");
         }
-        if let Some(bit) = ch.bit {
-            if bit > 15 {
-                issues.push(DeviceIssue {
-                    device: device_name.into(),
-                    channel: ch.name.clone(),
-                    message: format!("channel '{}' bit={bit} is outside 0..=15", ch.name),
-                });
-            }
-            if matches!(
-                ch.kind,
-                ModbusChannelKind::Coil | ModbusChannelKind::DiscreteInput
-            ) || reg_len > 1
-            {
-                issues.push(DeviceIssue {
-                    device: device_name.into(),
-                    channel: ch.name.clone(),
-                    message: format!(
-                        "channel '{}' sets bit={bit}, which is only valid on 16-bit HoldingRegister/InputRegister channels",
-                        ch.name
-                    ),
-                });
-            }
+        let register = matches!(ch.kind, HoldingRegister | InputRegister);
+        let width = ch.width();
+        if ch.address.checked_add(width - 1).is_none() {
+            issue(&format!(
+                "address {} with width {width} overflows 65535",
+                ch.address
+            ));
+            continue;
         }
-        if let Some(scale) = ch.scale {
-            if !scale.raw_min.is_finite()
-                || !scale.raw_max.is_finite()
-                || !scale.eng_min.is_finite()
-                || !scale.eng_max.is_finite()
-                || (scale.raw_max - scale.raw_min).abs() < f64::EPSILON
-            {
-                issues.push(DeviceIssue {
-                    device: device_name.into(),
-                    channel: ch.name.clone(),
-                    message: format!(
-                        "channel '{}' has invalid scaling (values must be finite and raw_min != raw_max)",
-                        ch.name
-                    ),
-                });
+        let mask = match ch.bit {
+            Some(bit) if !register || width != 1 || bit > 15 => {
+                issue("bit must be 0..=15 on a 16-bit register");
+                continue;
+            }
+            Some(bit) => 1u16 << bit,
+            None => u16::MAX,
+        };
+        let analog = register && ch.bit.is_none();
+        if let Some(s) = ch.scale {
+            let valid_span = |span: f64| span.is_finite() && span.abs() >= f64::EPSILON;
+            if !analog {
+                issue("scaling requires a numeric register");
+            } else if !valid_span(s.raw_max - s.raw_min) || !valid_span(s.eng_max - s.eng_min) {
+                issue("scaling needs finite, non-zero raw and engineering spans");
             }
         }
         if let Some(db) = ch.deadband {
-            if !db.is_finite() || db < 0.0 {
-                issues.push(DeviceIssue {
-                    device: device_name.into(),
-                    channel: ch.name.clone(),
-                    message: format!(
-                        "channel '{}' has invalid deadband ({db}); must be finite and >= 0",
-                        ch.name
-                    ),
-                });
+            if !db.is_finite() || db < 0.0 || (!analog && db > 0.0) {
+                issue("deadband must be finite, non-negative and zero for bit channels");
             }
         }
-        if let Some(crate::types::ModbusFailsafe::Value { value }) = ch.failsafe {
-            if !value.is_finite() {
-                issues.push(DeviceIssue {
-                    device: device_name.into(),
-                    channel: ch.name.clone(),
-                    message: format!(
-                        "channel '{}' has non-finite failsafe value ({value})",
-                        ch.name
-                    ),
-                });
+        if ch.access != ModbusAccess::Write || !matches!(ch.kind, Coil | HoldingRegister) {
+            if ch.failsafe.is_some() {
+                issue("failsafe cannot be applied to a read-only channel");
             }
+            continue;
+        }
+        if let Some(ModbusFailsafe::Value { value }) = ch.failsafe {
+            if !value.is_finite() {
+                issue("failsafe value must be finite");
+            }
+        }
+        for address in ch.address..=ch.address + (width - 1) {
+            let owned = owners.entry((register, address)).or_default();
+            if let Some((_, other)) = owned.iter().find(|(bits, _)| bits & mask != 0) {
+                issue(&format!("writable {:?} at offset {address} overlaps '{other}'. Use distinct output bits or set the readback channel to access=read", ch.kind));
+                break;
+            }
+            owned.push((mask, &ch.name));
         }
     }
+    issues
 }
 
 fn validate_ethercat_device(
@@ -498,20 +484,7 @@ fn validate_canopen_device(
 /// EtherCAT's failsafe is the whole-image zero, so it cannot produce this.
 fn unwritable_failsafes(config: &ProtocolConfig) -> Vec<(String, &'static str)> {
     match config {
-        ProtocolConfig::Modbus(c) => c
-            .channels
-            .iter()
-            .filter(|ch| {
-                ch.failsafe.is_some()
-                    && (ch.access != crate::types::ModbusAccess::Write
-                        || matches!(
-                            ch.kind,
-                            crate::types::ModbusChannelKind::DiscreteInput
-                                | crate::types::ModbusChannelKind::InputRegister
-                        ))
-            })
-            .map(|ch| (ch.name.clone(), "read"))
-            .collect(),
+        ProtocolConfig::Modbus(_) => Vec::new(), // checked with the register layout
         ProtocolConfig::Opcua(c) => c
             .channels
             .iter()

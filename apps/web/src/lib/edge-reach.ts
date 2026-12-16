@@ -36,7 +36,7 @@ export function edgeReach(probe: EdgeProbe): EdgeReach {
   if (down.length > 0) {
     return {
       kind: "degraded",
-      detail: `Runtime is up, but ${down.length === 1 ? "this device is" : "these devices are"} down (inputs frozen, outputs dropped): ${down.join(", ")}`,
+      detail: `Runtime reachable. Check I/O · ${down.join(", ")}`,
     }
   }
   // The program runs and every bus is up, but the task that feeds history and

@@ -3,6 +3,7 @@
 use super::{Bindings, DeviceHealth, InputQuality, VarAccess, VarSnapshot, VarValue};
 use crate::capture::Capture;
 use ia2_st::{DebugInfo, Vm};
+use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -50,7 +51,7 @@ struct Text {
 
 struct Input {
     unit: usize,
-    slot: u16,
+    quality_index: usize,
     device: Option<usize>,
 }
 
@@ -119,7 +120,7 @@ pub(super) struct SnapshotPublisher {
 impl SnapshotPublisher {
     pub(super) fn new(
         state: &super::RunState,
-        quality: &[HashMap<u16, InputQuality>],
+        quality: &[IndexMap<u16, InputQuality>],
         debug: Arc<Vec<Arc<DebugInfo>>>,
         instances: &[String],
         bindings: &Bindings,
@@ -149,14 +150,16 @@ impl SnapshotPublisher {
         let mut text = Vec::new();
         for (unit, meta) in debug.iter().enumerate() {
             for (index, v) in meta.variables.iter().enumerate() {
-                let input = quality[unit].get(&v.slot).map(|q| {
-                    inputs.push(Input {
-                        unit,
-                        slot: v.slot,
-                        device: rows.get(&q.device).copied(),
+                let input = quality[unit]
+                    .get_full(&v.slot)
+                    .map(|(quality_index, _, q)| {
+                        inputs.push(Input {
+                            unit,
+                            quality_index,
+                            device: rows.get(&q.device).copied(),
+                        });
+                        (inputs.len() - 1, q.clone())
                     });
-                    (inputs.len() - 1, q.clone())
-                });
                 // Never copy a private field or a text handle into a raw
                 // snapshot, even if it is adjacent to a public scalar.
                 let string = if let Some(capacity) = v.text_capacity() {
@@ -263,16 +266,22 @@ impl SnapshotPublisher {
         &mut self,
         dropped: &std::sync::atomic::AtomicU64,
         runnings: &[Vm],
-        quality: &mut [HashMap<u16, InputQuality>],
+        quality: &mut [IndexMap<u16, InputQuality>],
         health: &Arc<Vec<DeviceHealth>>,
         timestamp_us: u64,
         scan_count: u64,
     ) {
         // Link loss latches stale until an actual read, including while paused.
         for source in &self.inputs {
-            if let Some(input) = quality[source.unit].get_mut(&source.slot) {
-                input.stale |= !source.device.is_some_and(|i| health[i].healthy);
-            }
+            let input = &mut quality[source.unit][source.quality_index];
+            input.stale |= !source.device.is_some_and(|i| {
+                let dev = &health[i];
+                // Modbus output rejections do not invalidate a successful
+                // read. Conversely, even one bad poll leaves an old image.
+                dev.modbus.as_ref().map_or(dev.healthy, |diag| {
+                    diag.connected && diag.poll_count != 0 && diag.consecutive_failures == 0
+                })
+            });
         }
         // A busy publisher loses an observation. Count that attempt too
         // so a later frame cannot falsely close a gap-free interval.
@@ -301,9 +310,7 @@ impl SnapshotPublisher {
             );
         }
         for (source, stale) in self.inputs.iter().zip(&mut frame.stale) {
-            *stale = quality[source.unit]
-                .get(&source.slot)
-                .is_none_or(|q| q.stale);
+            *stale = quality[source.unit][source.quality_index].stale;
         }
         permit.send(frame);
     }

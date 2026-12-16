@@ -132,7 +132,12 @@ function Workspace() {
       try { localStorage.setItem(dockLayoutKey, JSON.stringify(layout)) } catch { /* optional preference */ }
     }
   }
-  const toggleMonitor = () => { manualDock.current = true; const p = monitorPanel.current; if (p?.isCollapsed()) p.expand(); else p?.collapse() }
+  const toggleMonitor = () => {
+    manualDock.current = true
+    // Honor the visible button while the panel reports an automatic resize.
+    if (monitorCollapsed) monitorPanel.current?.expand()
+    else monitorPanel.current?.collapse()
+  }
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && ["p", "k"].includes(e.key.toLowerCase())) {

@@ -1,9 +1,10 @@
+import { deviceProblems } from "@/lib/device-health"
 /**
  * Run-health derivation for the operator surface — one pure function so
  * the alarmbar and the standalone shell header agree on what the
  * runtime's state means, and so the mapping is testable offline.
  *
- * Priority: comms lost > fault > alarms not evaluated > device link down >
+ * Priority: comms lost > fault > alarms not evaluated > device problem >
  * paused > running.
  * An unreachable or paused runtime must never present as a green
  * "Running" — the canvas values are frozen at that point, so the calm
@@ -118,8 +119,8 @@ export function derivePanelHealth(
     return {
       kind: "degraded",
       tone: "warn",
-      badge: "DEVICE DOWN",
-      text: `${down.join(", ")} link down — inputs frozen`,
+      badge: "CHECK I/O",
+      text: `Check I/O · ${down.join(", ")}`,
     }
   }
   if (state?.mode === "paused" || state?.mode === "step") {
@@ -201,9 +202,7 @@ export function edgeRuntimeState(s: EdgeStatus): HmiRuntimeState {
     retainProblem: s.retain?.attention ?? null,
     mode: s.mode?.kind,
     scanPeriodMs: s.scan_period_ms ?? null,
-    unhealthyDevices: (s.device_health ?? [])
-      .filter((d) => !d.healthy)
-      .map((d) => d.name),
+    unhealthyDevices: deviceProblems(s.device_health),
     // The runtime's own supervisor is the authority on "lost": if it says so
     // while this panel's reading of `snapshot_tap` does not (the 10 s window or
     // a field this build does not know), the banner and the countdown still

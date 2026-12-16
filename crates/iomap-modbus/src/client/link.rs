@@ -1,8 +1,9 @@
 //! Single owner for Modbus request timing and acknowledgement checks.
 //! The same link serves the seed, periodic reads, output batches and stop.
 
-use super::{establish, request_timeout, ModbusConfig, XferError};
+use super::{establish, request_timeout, ModbusConfig, ModbusTransport, XferError};
 use iocore::IoError;
+use project::{ModbusParity, ModbusStopBits};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -21,15 +22,33 @@ pub(super) struct Link {
     mask_write: bool,
 }
 
+// Modbus over Serial Line v1.02 §2.5.1.1. Use at least the standard
+// 11-bit character even for common 8N1 adapters. Round UP to avoid
+// shortening t3.5. An explicitly slower slave can require more time.
+fn minimum_silence(transport: &ModbusTransport) -> Duration {
+    let ModbusTransport::Rtu(port) = transport else {
+        return Duration::ZERO;
+    };
+    if port.baud_rate > 19_200 {
+        return Duration::from_micros(1_750);
+    }
+    let long_char = port.stop_bits == ModbusStopBits::Two && port.parity != ModbusParity::None;
+    let bits = if long_char { 12_u64 } else { 11 };
+    Duration::from_nanos((bits * 3_500_000_000).div_ceil(u64::from(port.baud_rate)))
+}
+
 impl Link {
     pub(super) async fn connect(config: &ModbusConfig) -> Result<Self, IoError> {
         let timeout = request_timeout(config);
         let context = establish(&config.transport, config.slave_id, timeout).await?;
+        let silence = minimum_silence(&config.transport);
         Ok(Self {
             context,
             timeout,
-            settle: Duration::from_millis(config.inter_frame_delay_ms.unwrap_or(0).into()),
-            next_request: Instant::now(),
+            settle: silence.max(Duration::from_millis(
+                config.inter_frame_delay_ms.unwrap_or(0).into(),
+            )),
+            next_request: Instant::now() + silence,
             batch_coils: true,
             batch_registers: true,
             mask_write: true,
@@ -64,7 +83,20 @@ impl Link {
                     self.timeout.as_millis()
                 )))
             }
-            Ok(Err(e)) => return Err(XferError::Transport(e.to_string())),
+            // tokio-modbus 0.17 can translate EOF to last_os_error()
+            // even though a clean peer close sets no errno.
+            Ok(Err(tokio_modbus::Error::Transport(e))) if e.raw_os_error() == Some(0) => {
+                return Err(XferError::Transport(format!(
+                    "FC{:02} link closed before the reply",
+                    req.function_code().value()
+                )))
+            }
+            Ok(Err(e)) => {
+                return Err(XferError::Transport(format!(
+                    "FC{:02} transfer failed: {e}",
+                    req.function_code().value()
+                )))
+            }
             Ok(Ok(Err(code))) => {
                 return Err(XferError::Exception(
                     code,

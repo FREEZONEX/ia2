@@ -1,0 +1,46 @@
+# IA2 0.4.0
+
+[中文](#中文) · [English](#english) · [日本語](#日本語)
+
+## 中文
+
+解压到可写目录，进入解压后的文件夹，执行 `./start-local.sh`。打开终端显示的本机网址。macOS 也可双击 `open-local.command`。终端按 Ctrl+C 停止服务。macOS 包未经 Apple 公证。
+
+首次启动会在 `state/` 下建立两份可编辑的离线示例。点 **native_writes → Tasks → Run project**，在 **Monitor** 搜索 `Tick`。同一个程序的两个实例分别每 10 毫秒和 200 毫秒运行一次。点 **Stop project** 结束。
+
+启动器只监听本机随机端口，关闭演示 Modbus 从站。设置和默认新建工程保存在 `state/` 中，删除或替换安装目录前请备份。通过 **Open project** 打开的外部工程会直接修改原文件。升级时请保留旧版、工程和 RETAIN 检查点的副本。
+
+## English
+
+Extract to a writable folder, open it in a terminal and run `./start-local.sh`. Open the local URL printed in the terminal. On macOS you can also double-click `open-local.command`. Press Ctrl+C to stop the server. The macOS package is not notarized by Apple.
+
+On first launch, IA2 copies two offline projects into `state/`. Select **native_writes → Tasks → Run project**, then search for `Tick` in **Monitor**. Two instances of the same program run at 10 ms and 200 ms. Select **Stop project** to end the run.
+
+The launcher binds to a random loopback port and disables the demo Modbus slave. Back up `state/` before replacing this directory. It holds settings and projects created at the default location. **Open project** edits external projects in place. Keep a copy of the previous binaries, projects and RETAIN checkpoints when upgrading.
+
+## 日本語
+
+書き込み可能な場所に展開し、展開したフォルダーで `./start-local.sh` を実行してください。端末に表示された URL をブラウザーで開きます。macOS では `open-local.command` をダブルクリックしても起動できます。Ctrl+C でサーバーを停止します。macOS 版は Apple の公証を受けていません。
+
+初回起動時に、機器を使わずに試せるサンプルが 2 件、`state/` にコピーされます。**native_writes → Tasks → Run project** の順に選び、**Monitor** で `Tick` を検索してください。同じプログラムの 2 つのインスタンスが、10 ミリ秒と 200 ミリ秒の周期で動作します。**Stop project** で実行を終了します。
+
+起動スクリプトはループバックの空きポートを使用し、デモ用の Modbus スレーブを起動しません。設定と既定の場所に作成したプロジェクトは `state/` に保存されます。フォルダーを入れ替える前にバックアップしてください。**Open project** で外部のプロジェクトを開くと元のファイルが編集されます。更新時には旧版、プロジェクト、RETAIN のチェックポイントのコピーを保管してください。
+
+## 离线仿真 · Offline simulation · オフラインシミュレーション
+
+```sh
+./bin/cs sim run examples/native_writes/scenarios/pulse.toml --virtual \
+  --project-dir examples/native_writes --watch left.Running,right.Tick
+```
+
+## 文件校验 · File checks · ファイルの検証
+
+```sh
+# macOS
+shasum -a 256 -c SHA256SUMS
+# Linux
+sha256sum -c SHA256SUMS
+```
+
+[Release notes · 发布说明 · リリースノート](https://github.com/FREEZONEX/ia2/releases/tag/v0.4.0)
+· [Source · 源码 · ソースコード](https://github.com/FREEZONEX/ia2/tree/v0.4.0)

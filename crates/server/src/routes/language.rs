@@ -270,6 +270,11 @@ pub async fn project_pous(
 pub struct ProjectVariable {
     /// POU file the variable was declared in (`pous/<file_path>.st`).
     pub file_path: String,
+    /// Declaring PROGRAM type, absent for private block state.
+    /// Join to tasks.programs[].program to find the actual instances.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub program: Option<String>,
     pub name: String,
     pub type_name: String,
     pub direction: String,
@@ -297,13 +302,14 @@ pub async fn project_variables(
             language,
         } in store.read_pous()?
         {
-            for v in ia2_engine::extract_symbols(&source, language) {
-                out.push(ProjectVariable {
+            for group in ia2_engine::extract_symbol_groups(&source, language) {
+                out.extend(group.variables.into_iter().map(|v| ProjectVariable {
                     file_path: path.clone(),
+                    program: group.program.clone(),
                     name: v.name,
                     type_name: v.type_name,
                     direction: v.direction,
-                });
+                }));
             }
         }
         Ok(ProjectVariables { variables: out })

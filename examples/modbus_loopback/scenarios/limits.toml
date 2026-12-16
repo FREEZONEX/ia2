@@ -1,0 +1,52 @@
+description = "Reject both out-of-range setpoints, track the exact upper limit and restart at zero"
+
+[[steps]]
+expect = { var = "fresh", op = "is_true", within_ms = 3000 }
+
+[[steps]]
+set = { var = "flow_sp", value = 101.0 }
+
+[[steps]]
+set = { var = "run_request", value = true }
+
+[[steps]]
+expect_never = { var = "enable_fb", op = "is_true", during_ms = 400 }
+
+[[steps]]
+expect = { var = "valve_fb", op = "eq", value = 0.0, within_ms = 1000 }
+
+[[steps]]
+set = { var = "flow_sp", value = 100.0 }
+
+[[steps]]
+expect = { var = "enable_fb", op = "is_true", within_ms = 1500 }
+
+[[steps]]
+expect = { var = "valve_fb", op = "eq", value = 100.0, within_ms = 1500 }
+
+[[steps]]
+set = { var = "flow_sp", value = -1.0 }
+
+[[steps]]
+expect = { var = "enable_fb", op = "is_false", within_ms = 1500 }
+
+[[steps]]
+expect = { var = "valve_fb", op = "eq", value = 0.0, within_ms = 1500 }
+
+[[steps]]
+set = { var = "flow_sp", value = 0.0 }
+
+[[steps]]
+expect = { var = "enable_fb", op = "is_true", within_ms = 1500 }
+
+[[steps]]
+expect = { var = "fresh", op = "is_true" }
+
+[[steps]]
+set = { var = "run_request", value = false }
+
+[[steps]]
+expect = { var = "enable_fb", op = "is_false", within_ms = 1500 }
+
+[[steps]]
+expect_watchdog = { tripped = false, during_ms = 500 }

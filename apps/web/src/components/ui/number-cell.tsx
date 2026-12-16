@@ -6,13 +6,15 @@ import { Input } from "@/components/ui/input"
  * Numeric `<Input>` with a focused string draft so users can freely clear
  * digits (e.g. backspace `"100"` -> `""` -> `"50"`) without the field
  * fighting back and snapping to `0`/`min` on every intermediate keystroke.
- * Valid numbers commit live; empty or out-of-range drafts clamp cleanly on blur.
+ * Most inputs clamp on blur. With strict validation the owner receives every
+ * change (NaN for empty) and blocks submission until the user corrects it.
  */
 export function NumberCell({
   value,
   onChange,
   min,
   max,
+  strict = false,
   fallback = 0,
   className,
   onBlur,
@@ -23,6 +25,7 @@ export function NumberCell({
   onChange: (value: number) => void
   min?: number
   max?: number
+  strict?: boolean
   fallback?: number
   className?: string
 } & Omit<
@@ -30,11 +33,12 @@ export function NumberCell({
   "value" | "onChange" | "min" | "max" | "type"
 >) {
   const [focused, setFocused] = React.useState(false)
-  const [draft, setDraft] = React.useState(() => String(value))
+  const displayed = Number.isFinite(value) ? String(value) : ""
+  const [draft, setDraft] = React.useState(displayed)
 
   React.useEffect(() => {
-    if (!focused) setDraft(String(value))
-  }, [value, focused])
+    if (!focused) setDraft(displayed)
+  }, [displayed, focused])
 
   const clamp = (raw: number): number => {
     let n = Number.isFinite(raw) ? raw : fallback
@@ -48,15 +52,21 @@ export function NumberCell({
       type="number"
       min={min}
       max={max}
-      value={focused ? draft : String(value)}
+      value={focused ? draft : displayed}
+      aria-invalid={strict && (!Number.isFinite(value) || (min != null && value < min) ||
+        (max != null && value > max) || (props.step !== "any" && !Number.isInteger(value))) || undefined}
       onFocus={(e) => {
         setFocused(true)
-        setDraft(String(value))
+        setDraft(displayed)
         onFocus?.(e)
       }}
       onChange={(e) => {
         const text = e.target.value
         setDraft(text)
+        if (strict) {
+          onChange(e.currentTarget.valueAsNumber)
+          return
+        }
         if (text.trim() === "" || text === "-" || text === "." || text === "-.") {
           return
         }
@@ -70,6 +80,10 @@ export function NumberCell({
       }}
       onBlur={(e) => {
         setFocused(false)
+        if (strict) {
+          onBlur?.(e)
+          return
+        }
         const parsed = draft.trim() === "" ? fallback : Number(draft)
         const clamped = clamp(parsed)
         setDraft(String(clamped))

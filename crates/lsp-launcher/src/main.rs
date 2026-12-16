@@ -157,6 +157,13 @@ fn serve(input: &mut impl BufRead, out: &mut impl Write) -> io::Result<ExitCode>
 }
 
 fn main() -> ExitCode {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--version" || arg == "-V")
+    {
+        println!("lsp-launcher {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     serve(&mut io::stdin().lock(), &mut io::stdout().lock()).unwrap_or_else(|e| {
         eprintln!("IA2 language service: {e}");
         ExitCode::FAILURE

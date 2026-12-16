@@ -161,7 +161,7 @@ fn reachable_report(name: &str, value: &serde_json::Value) -> Vec<String> {
     }
     if !down.is_empty() {
         lines.push(format!(
-            "  fieldbus DEGRADED — {} down (inputs frozen, outputs dropped): {}",
+            "  fieldbus DEGRADED — {} affected · {}",
             down.len(),
             down.join(", ")
         ));
@@ -487,7 +487,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|l| l.contains("fieldbus DEGRADED — 1 down")),
+                .any(|l| l.contains("fieldbus DEGRADED — 1 affected")),
             "{lines:?}"
         );
     }

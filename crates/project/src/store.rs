@@ -249,11 +249,6 @@ impl ProjectStore {
         let manifest = self
             .current_manifest()
             .map_err(context("reading project.toml"))?;
-        let tasks = if !matches!(scope, InputScope::Single(_)) {
-            self.read_tasks().map_err(context("reading tasks.toml"))?
-        } else {
-            None
-        };
         let (primary, pous) = if let InputScope::Single(Some(primary)) = scope {
             self.read_pou_context_unlocked(Some(primary))
                 .map_err(context("reading POU context"))?
@@ -276,6 +271,16 @@ impl ProjectStore {
                 self.list_devices().map_err(context("listing devices"))?,
                 self.read_alarms().map_err(context("reading alarms.toml"))?,
             )
+        };
+        // An isolated source-only check need not parse an unrelated
+        // schedule. With devices, the schedule establishes I/O ownership.
+        let tasks = if matches!(scope, InputScope::Single(_))
+            && devices.is_empty()
+            && iomap.mappings.is_empty()
+        {
+            None
+        } else {
+            self.read_tasks().map_err(context("reading tasks.toml"))?
         };
         Ok(RuntimeInputs {
             manifest,

@@ -25,6 +25,10 @@ The release gate builds the debug LSP launcher beside the debug server for the
 engineering editor. Use `--suite browser` to build these debug binaries,
 the runtime and Web assets and run the browser checks and diff check.
 
+The workbench opens two project pickers and delays the response to the first
+window's Open request. It checks the selected project's URL and language
+service and verifies that the second window stays in the picker.
+
 Use `--suite native` to build all four release binaries, run real HTTP and CLI
 scenarios and exercise the instrumented scan host. The acceptance script
 uses a temporary HOME, an empty project list and loopback ports assigned by
@@ -54,6 +58,20 @@ final checkpoint from the temporary project and confirm clean exit.
 Both hosts pause, apply a plain write and a pulse, then register a force
 without stepping. The final file must preserve the plain write and save
 the pulse as zero even though the force has yet to reach the VM.
+[Modbus acceptance](../scripts/acceptance_modbus.py) uses an independent
+loopback peer. It checks both hosts for mixed-generation inputs, split
+output batches, saturation, read quality on rejected writes, invalid
+floating-point input, reconnection and refresh. Other checks use the real
+IDE for multi-instance mapping, range limits and the built-in slave for a
+write across the bank boundary. On Linux it also drives the serial adapter
+over a private PTY at 9600 and 115200 baud. A PTY cannot verify electrical
+timing or transceiver direction. The `release` suite also uses WebKit to
+change a range while its response is delayed, navigate with unsaved
+changes, and keep typing while a device reload or save is pending.
+Run just the wire checks after building the binaries with
+`python3 -B scripts/acceptance_modbus.py target/release/server target/release/ia2-runtime`.
+Append `apps/web/dist` to include WebKit against a built IDE.
+
 A separate startup check connects one loopback Modbus adapter, holds the
 next one's seed read open (30 s timeout) and watches a third listener.
 On `POST /stop` and SIGTERM it requires the first simulated coil to
@@ -159,6 +177,27 @@ observed write and excludes detection.
 For large runs, check the process file descriptor limit and leave time
 for the OS to recycle TCP ports between pairs. A missing seed or any
 missing, repeated or unrecognized write invalidates the sample.
+
+## Binary archives
+
+Use a clean checkout of the release commit. Build the Web IDE once after
+generating its bindings. Set `IA2_BUILD_COMMIT` to the full commit ID when
+building the four Rust executables on each target. Use `cargo build --release
+--locked -p server -p ia2-runtime -p ia2-cli -p lsp-launcher`. Stage the tested
+executables in `target/bundles/<target>/bin/` for `darwin-arm64`, `linux-arm64`
+and `linux-x86_64`.
+
+```sh
+python3 scripts/release/package.py target/bundles target/release-assets
+```
+
+The packager uses Python 3.11 or newer. It checks executable architectures
+and the embedded runtime commit, adds the Web build, library, skill and
+device-free examples, and normalizes archive order, permissions and timestamps.
+Use a new output directory. Verify the external and internal SHA-256 lists,
+check all four `--version` results and repeat acceptance on the extracted binaries.
+Run `./start-local.sh` in a fresh writable copy and check that the two example
+projects open, the demo listener stays off and edits survive a restart.
 
 ## Evidence
 

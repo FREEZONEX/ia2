@@ -1,0 +1,402 @@
+"""Exercise IA2 hosts against an independent, loopback-only Modbus peer."""
+from contextlib import closing, contextmanager
+from http.client import HTTPConnection
+from pathlib import Path
+import socket
+from socketserver import StreamRequestHandler, ThreadingTCPServer
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+from ia2_local import isolated, private_home, requests, serving
+
+PROBE = "/api/devices/loop/modbus-probe"
+ROOT = Path(__file__).resolve().parent.parent
+
+
+class Wire(StreamRequestHandler):
+    def handle(self):
+        peer = self.server
+        peer.connections += 1
+        self.request.settimeout(10)
+        try:
+            while header := self.rfile.read(7):
+                tx, proto, size, unit = struct.unpack(">HHHB", header)
+                assert proto == 0 and 2 <= size <= 254
+                pdu = self.rfile.read(size - 1)
+                peer.frames.append((unit, pdu))
+                response = peer.reply(pdu)
+                if response is None:
+                    return  # lose the acknowledgement
+                self.wfile.write(struct.pack(">HHHB", tx, 0, len(response) + 1, unit) + response)
+        except (ConnectionError, TimeoutError):
+            pass
+        except Exception as error:
+            peer.errors.append(error)
+
+
+class Station(ThreadingTCPServer):
+    daemon_threads = True
+
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), Wire)
+        self.transport = f'kind="tcp"\nhost="127.0.0.1"\nport={self.server_address[1]}'
+        self.words, self.frames, self.errors = {}, [], []
+        self.connections = self.generation = 0
+        self.fault = None
+        self.delay = {}
+
+    def __enter__(self):
+        threading.Thread(target=self.serve_forever, args=(0.02,), daemon=True).start()
+        return self
+
+    def __exit__(self, *args):
+        self.shutdown()
+        self.server_close()
+        if self.errors:
+            raise self.errors[0]
+
+    def reply(self, pdu):
+        fc, addr, n = struct.unpack(">BHH", pdu[:5])
+        if fc in self.delay:
+            time.sleep(self.delay[fc])
+        if fc == 1:
+            size = (n + 7) // 8
+            return bytes([fc, size]) + bytes(size)
+        if fc == 3:
+            self.generation += 1
+            values = [self.words.get(addr + i, self.generation) for i in range(n)]
+            return struct.pack(f">BB{n}H", fc, 2 * n, *values)
+        if fc == 6:
+            if addr == 7 and self.fault == "reject":
+                return bytes([0x86, 2])
+            self.words[addr] = n
+            if addr == 7 and self.fault == "disconnect":
+                self.fault = None
+                return None
+            return pdu
+        assert fc == 16 and pdu[5] == n * 2
+        values = struct.unpack(f">{n}H", pdu[6:])
+        self.words.update(enumerate(values, addr))
+        return pdu[:5]
+
+
+def channel(name, address, access="read", extra=""):
+    stop = 'failsafe={mode="hold"}\n' if access == "write" else ""
+    return (f'[[channels]]\nname="{name}"\naddress={address}\nkind="holding_register"\n'
+            f'access="{access}"\n{stop}{extra}\n')
+
+
+def mapping(var, point=None, direction="input", instance="main"):
+    return (f'[[mappings]]\napplication="{instance}"\nvariable="{var}"\n'
+            f'device="loop"\nchannel="{point or var}"\ndirection="{direction}"\n')
+
+
+def project(home, transport, channels, body, io="", *, programs=(("main", "Main"),),
+            poll=10, unit=1, extra=""):
+    path = home / "Documents/IA2/observer"
+    (path / "pous").mkdir(parents=True)
+    (path / "devices").mkdir()
+    (path / "project.toml").write_text('name="observer"\nversion="0.1"\n')
+    tasks = '[[tasks]]\nname="cycle"\ninterval_ms=10\npriority=1\n'
+    for instance, program in programs:
+        tasks += f'[[programs]]\ninstance="{instance}"\nprogram="{program}"\ntask="cycle"\n'
+    (path / "tasks.toml").write_text(tasks)
+    (path / "pous/main.st").write_text(body)
+    (path / "iomap.toml").write_text(io or "mappings=[]\n")
+    (path / "devices/loop.toml").write_text(
+        f'name="loop"\nprotocol="modbus"\nslave_id={unit}\npoll_interval_ms={poll}\n'
+        f'timeout_ms=500\nreconnect_backoff_ms=40\n{extra}\n[transport]\n{transport}\n{channels}')
+    return path
+
+
+@contextmanager
+def running(host, *args, **kwargs):
+    with private_home() as (home, env):
+        path = project(home, *args, **kwargs)
+        edge = host.name == "ia2-runtime"
+        cmd = [host, "--project-dir", path, "--state-dir", home / "state"] if edge else [host]
+        with serving(cmd, env) as (addr, _), closing(HTTPConnection(addr, timeout=10)) as client:
+            call = requests(client)
+            if not edge:
+                call("/api/projects/open", {"path": str(path)})
+                call("/api/run", {})
+            yield call, "/status" if edge else "/api/runtime/status"
+            if not edge:
+                call("/api/stop", {})
+
+
+def until(check, description, limit=5):
+    deadline = time.monotonic() + limit
+    while not check():
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Modbus timeout waiting for {description}")
+        time.sleep(0.02)
+
+
+def verify_images(host):
+    """A changing input must agree across aliases, a write span across all words."""
+    inputs = [f"in{i}" for i in range(512)]
+    outputs = [f"out{i}" for i in range(40)]
+    declarations = "\n".join(f"{name} : UINT;" for name in inputs + outputs)
+    writes = "\n".join(f"{name} := scans;" for name in outputs)
+    body = f"""PROGRAM Main
+VAR
+{declarations}
+    scans : UINT;
+    torn : UINT;
+    wide : ULINT := ULINT#4294967297;
+END_VAR
+scans := scans + 1;
+IF {inputs[0]} <> {inputs[-1]} THEN torn := torn + 1; END_IF;
+{writes}
+END_PROGRAM
+"""
+    channels = channel("generation", 0) + channel("wide", 80, "write", 'data_type="u32"')
+    channels += "".join(channel(name, i, "write") for i, name in enumerate(outputs, 10))
+    io = "".join(mapping(name, "generation") for name in inputs)
+    io += "".join(mapping(name, direction="output") for name in outputs + ["wide"])
+    with Station() as peer, running(host, peer.transport, channels, body, io, poll=5) as (call, status):
+        until(lambda: peer.generation >= 20 and peer.words.get(10, 0) >= 25, "input and output cycles")
+        snap = call(status)["last_snapshot"] if status == "/status" else call("/api/runtime/snapshot")
+        values = {v["name"]: v["bits"] for v in snap["vars"]}
+        assert values["torn"] == 0 and values["in0"] > 0 and values["scans"] > 1
+        assert peer.words[80] == peer.words[81] == 65535
+        spans = [p for _, p in peer.frames if p[0] != 3 and int.from_bytes(p[1:3], "big") < 80]
+        assert len(spans) >= 2
+        for p in spans:
+            assert p[:6] == struct.pack(">BHHB", 16, 10, 40, 80) and p[6:] == p[6:8] * 40
+
+
+def verify_recovery(host):
+    body = """PROGRAM Main
+VAR A : UINT; B : UINT; sensor : REAL; z : REAL; END_VAR
+A := 104; B := B + 1; z := sensor + 1.0;
+END_PROGRAM
+"""
+    channels = channel("A", 7, "write") + channel("B", 15, "write")
+    channels += channel("sensor", 2, extra='data_type="f32"')
+    io = mapping("sensor") + mapping("A", direction="output") + mapping("B", direction="output")
+    with Station() as peer:
+        peer.words.update({2: 0x4040, 3: 0})
+        peer.fault = "reject"
+        with running(host, peer.transport, channels, body, io) as (call, status):
+            def health():
+                return call(status)["device_health"][0]
+
+            def sample():
+                snap = call(status)["last_snapshot"] if status == "/status" else call("/api/runtime/snapshot")
+                return {v["name"]: v for v in snap["vars"]}
+
+            until(lambda: peer.words.get(15, 0) >= 8 and health()["modbus"]["write_count"] > 0,
+                  "B to succeed while A is rejected")
+            state = health()
+            assert not state["healthy"] and state["modbus"]["unconfirmed_outputs"] == 1
+            assert "A:" in state["modbus"]["output_error"]
+            assert not sample()["sensor"]["input"]["stale"]
+            for name, problem in [("A", "loop"), ("B", None)]:
+                if status == "/status":
+                    receipt = call("/write", {"name": name, "value": 104})
+                else:
+                    receipt = call("/api/runtime/variables/" + name, {"value": 104})
+                assert receipt["undelivered_device"] == problem, (name, receipt)
+            alarms = "/alarms" if status == "/status" else "/api/runtime/alarms"
+            until(lambda: any(a["active"] and a["id"] == "__device/loop"
+                              and "output unconfirmed" in a["message"] for a in call(alarms)),
+                  "output failure alarm")
+            peer.fault = None
+            until(lambda: peer.words.get(7) == 104 and health()["healthy"], "A acknowledgement")
+            assert not health()["modbus"].get("output_error")
+            until(lambda: any(not a["active"] and not a["acked"] and "output unconfirmed" in a["message"]
+                              for a in call(alarms)), "alarm return with original cause")
+            peer.words[2] = 0x7fc0  # NaN must not become a process value
+            until(lambda: not health()["healthy"] and sample()["sensor"]["input"]["stale"], "bad reading")
+            assert sample()["z"]["bits"] == 0x40800000  # last good sensor 3 + 1
+            peer.words[2] = 0xc080
+            until(lambda: health()["healthy"] and sample()["z"]["bits"] == 0xc0400000, "fresh input")
+
+    with Station() as peer:
+        peer.fault = "disconnect"
+        peer.words.update({2: 0x4040, 3: 0})
+        with running(host, peer.transport, channels, body, io, poll=5000,
+                     extra="output_refresh_ms=70") as (call, status):
+            until(lambda: peer.connections >= 2 and sum(p[:3] == b"\x06\x00\x07" for _, p in peer.frames) >= 4,
+                  "refresh without waiting for the next 5 s poll", limit=3)
+            assert call(status)["device_health"][0]["healthy"]
+
+
+def verify_fairness(host):
+    targets = [f"cmd{i}" for i in range(1, 13)]
+    declarations = ", ".join(targets) + " : UINT;"
+    assignments = "\n".join(f"{name} := scans;" for name in targets)
+    body = f"PROGRAM Main\nVAR scans : UINT; {declarations} END_VAR\nscans := scans + 1;\n{assignments}\nEND_PROGRAM\n"
+    channels = "".join(channel(name, 2 * i, "write") for i, name in enumerate(targets, 1))
+    io = "".join(mapping(name, direction="output") for name in targets)
+    for delay, gap in [({6: 0.035}, 8), ({3: 0.008}, 0)]:
+        with Station() as peer:
+            peer.delay = delay
+            with running(host, peer.transport, channels, body, io, poll=15,
+                         extra=f"max_span_gap={gap}") as (call, status):
+                until(lambda: len(peer.words) == len(targets), "highest output address")
+                # Slow writes must yield between frames. A read plan that
+                # overruns every cycle must also leave time for writes.
+                if 6 in delay:
+                    wire = [p[0] for _, p in peer.frames]
+                    assert 3 in wire[wire.index(6):len(wire) - wire[::-1].index(6)]
+                else:
+                    until(lambda: peer.generation >= 3 * len(targets), "overloaded read cycles")
+                assert call(status)["device_health"][0]["modbus"]["poll_overruns"] > 0
+
+
+def verify_schedule(server):
+    source = """PROGRAM Feed
+VAR sensor : UINT; doubled : UINT; END_VAR
+doubled := sensor * 2;
+END_PROGRAM
+"""
+    channels = channel("L", 0) + channel("R", 1)
+    channels += "".join(channel(f"cmd{i}", i, "write") for i in (10, 11, 12))
+    io = mapping("sensor", "L", "input", "Left") + mapping("sensor", "R", "input", "Right")
+    io += "".join(mapping("doubled", f"cmd{i}", "output", owner)
+                  for i, owner in [(10, "Left"), (11, "Right"), (12, "Right")])
+    with Station() as peer, isolated(server) as (addr, env), closing(HTTPConnection(addr, timeout=10)) as c:
+        peer.words = {0: 41, 1: 73}
+        path = project(Path(env["HOME"]), peer.transport, channels, source, io,
+                       programs=(("Left", "Feed"), ("Right", "Feed")))
+        call = requests(c)
+        call("/api/projects/open", {"path": str(path)})
+        call("/api/run", {"program": "Feed", "file_path": "main"}, expect=400)
+        assert peer.connections == 0
+        call("/api/run", {})
+        until(lambda: [peer.words.get(i) for i in (10, 11, 12)] == [82, 146, 146], "instance routing")
+        call("/api/stop", {})
+
+
+def verify_probe(server, web):
+    with Station() as peer, isolated(server, web) as (addr, env), closing(HTTPConnection(addr, timeout=10)) as c:
+        source = "PROGRAM Main\nVAR total : DINT; END_VAR\ntotal := total + 1;\nEND_PROGRAM\n"
+        path = project(Path(env["HOME"]), peer.transport, channel("feed", 8), source, unit=0)
+        call = requests(c)
+        call("/api/projects/open", {"path": str(path)})
+        raw = {"kind": "holding_register", "address": 0}
+        for bad in ({"address": 0}, {"count": 2}, dict(raw, count=0), dict(raw, count=126),
+                    dict(raw, address=65535, count=2)):
+            call(PROBE, bad, expect=400)
+        call(PROBE, {"adress": 4}, expect=422)
+        assert not peer.connections
+        for kind, count in (("holding_register", 125), ("coil", 2000)):
+            reply = call(PROBE, dict(raw, kind=kind, count=count))
+            assert reply["ok"] and len(reply["channels"]) == count
+        assert peer.frames == [(0, bytes.fromhex("030000007d")), (0, bytes.fromhex("01000007d0"))]
+        if web:
+            env["SRV"] = "http://" + addr
+            subprocess.run(["node", "apps/web/scripts/check-modbus.mjs"], env=env, cwd=ROOT,
+                           check=True, timeout=60)
+            assert (255, bytes.fromhex("03001e0002")) in peer.frames
+            assert all(p[0] in (1, 3) for _, p in peer.frames)
+
+
+def verify_demo(server):
+    with isolated(server, demo=True) as (_, env):
+        with socket.create_connection(("127.0.0.1", int(env["IA2_DEMO_PORT"])), timeout=5) as client, \
+                client.makefile("rb") as stream:
+            # A two-word request at the last register must not modify its first word.
+            for tx, (request, expected) in enumerate([
+                ("0603ff5555", "0603ff5555"), ("1003ff00020411223344", "9002"),
+                ("0303ff0001", "03025555"), ("030006007e", "8303"),
+                ("0f03ff00020103", "8f02"), ("0103ff0001", "010100")
+            ]):
+                pdu = bytes.fromhex(request)
+                response = bytes.fromhex(expected)
+                client.sendall(struct.pack(">HHHB", tx, 0, len(pdu) + 1, 1) + pdu)
+                assert stream.read(7) == struct.pack(">HHHB", tx, 0, len(response) + 1, 1)
+                assert stream.read(len(response)) == response
+
+
+def verify_serial(server, baud):
+    """Linux PTYs exercise the real serial driver, framing and idle interval."""
+    import os
+    import pty
+    import select
+    import tty
+
+    def crc(frame):
+        value = 0xffff
+        for byte in frame:
+            value ^= byte
+            for _ in range(8):
+                value = (value >> 1) ^ (0xa001 if value & 1 else 0)
+        return value.to_bytes(2, "little")
+
+    master, slave = pty.openpty()
+    frames, errors = [], []
+    stop = threading.Event()
+
+    def respond():
+        last = None
+        try:
+            while not stop.is_set():
+                if not select.select([master], [], [], 0.05)[0]:
+                    continue
+                packet = os.read(master, 8)
+                now = time.monotonic()
+                while len(packet) < 8:
+                    packet += os.read(master, 8 - len(packet))
+                assert crc(packet[:6]) == packet[6:], packet.hex()
+                unit, fc, offset, n = struct.unpack(">BBHH", packet[:6])
+                assert unit == 13 and (fc, offset) in ((3, 0), (6, 7))
+                frames.append((fc, now - last if last is not None else None))
+                if fc == 3:
+                    # The default gap bridges offsets 0 and 7, including output readback.
+                    assert n == 8, (fc, offset, n)
+                    data = bytes([13, 3, n * 2]) + bytes([0, 11]) * n
+                else:
+                    data = packet[:6]
+                last = time.monotonic()
+                os.write(master, data + crc(data))
+        except Exception as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=respond, daemon=True)
+    try:
+        tty.setraw(slave)
+        thread.start()
+        transport = f'kind="rtu"\nserial_device="{os.ttyname(slave)}"\nbaud_rate={baud}'
+        channels = channel("x", 0) + channel("y", 7, "write")
+        body = "PROGRAM Main\nVAR x : UINT; y : UINT; END_VAR\ny := y + x;\nEND_PROGRAM\n"
+        io = mapping("x") + mapping("y", direction="output")
+        with running(server, transport, channels, body, io, unit=13, poll=20) as (call, status):
+            call(PROBE, {}, expect=409)
+            until(lambda: errors or len(frames) >= 24, "RTU requests")
+            if errors:
+                raise errors[0]
+            assert call(status)["device_health"][0]["healthy"]
+    finally:
+        stop.set()
+        if thread.ident is not None:
+            thread.join(1)
+        os.close(master)
+        os.close(slave)
+    assert not errors and {fc for fc, _ in frames} == {3, 6}
+    gap = min(delay for _, delay in frames if delay is not None)
+    assert gap >= (3.5 * 11 / baud if baud <= 19200 else 0.00175), (baud, gap)
+    print(f"Modbus RTU passed (Linux PTY, {baud} baud, minimum gap {gap * 1000:.3f} ms)")
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        raise RuntimeError("run without Python -O")
+    server, edge, *web = [Path(arg).resolve(strict=True) for arg in sys.argv[1:]]
+    verify_demo(server)
+    verify_probe(server, web[0] if web else None)
+    verify_schedule(server)
+    if sys.platform == "linux":
+        for rate in (9600, 115200):
+            verify_serial(server, rate)
+    for binary in (server, edge):
+        verify_images(binary)
+        verify_recovery(binary)
+        verify_fairness(binary)
+        print(f"Modbus {binary.name} passed (loopback TCP, process images, recovery)")

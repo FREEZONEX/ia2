@@ -1,11 +1,8 @@
-import { useEffect, useState } from "react"
-
 import { EmptyState } from "@/components/ui/empty-state"
 import { PaneHeader } from "@/components/ui/pane-header"
 
-import { fetchProjectVariables } from "@/lib/api"
+import { useWiringVariables } from "./useWiringVariables"
 import { useRuntime } from "@/state/runtime"
-import type { VariableInfo } from "@/types/generated/VariableInfo"
 
 import { CanopenDeviceEditor } from "./CanopenDeviceEditor"
 import { EthercatDeviceEditor } from "./EthercatDeviceEditor"
@@ -14,7 +11,7 @@ import { OpcuaDeviceEditor } from "./OpcuaDeviceEditor"
 import type { LinkProps } from "./deviceEditorShared"
 
 /**
- * Thin dispatcher: prefetch the per-POU variable lists (so the inline
+ * Thin dispatcher: fetch the project variable index once (so the inline
  * add-binding form has autocomplete without per-row latency), then hand
  * off to the protocol-specific editor. The per-protocol column sets differ
  * enough (Modbus registers vs EtherCAT PDO offsets vs OPC UA NodeIds vs
@@ -24,31 +21,7 @@ import type { LinkProps } from "./deviceEditorShared"
  */
 export function DevicePane() {
   const { currentDevice, project, iomap, saveDevice, saveIomap } = useRuntime()
-  const [varsByApp, setVarsByApp] = useState<Record<string, VariableInfo[]>>({})
-
-  // Pre-fetch project variables in one HTTP call (excluding read-only library blocks).
-  useEffect(() => {
-    if (!project) {
-      setVarsByApp({})
-      return
-    }
-    let cancelled = false
-    fetchProjectVariables(project.name)
-      .then((res) => {
-        if (cancelled) return
-        const grouped: Record<string, VariableInfo[]> = {}
-        for (const v of res.variables) {
-          if (v.file_path.startsWith("lib/")) continue
-          const arr = grouped[v.file_path] ?? (grouped[v.file_path] = [])
-          arr.push({ name: v.name, type_name: v.type_name, direction: v.direction })
-        }
-        setVarsByApp(grouped)
-      })
-      .catch(() => {})
-    return () => {
-      cancelled = true
-    }
-  }, [project])
+  const { applications, vars, variableError } = useWiringVariables()
 
   if (!currentDevice) {
     return (
@@ -62,40 +35,42 @@ export function DevicePane() {
   // Editing through the Linked-to column commits straight to iomap.toml.
   // The Mapping wire-format identifies the device by name, so we just
   // splice the entries for this device.
+  const editorKey = JSON.stringify([project?.path, currentDevice.name])
   const linkProps: LinkProps = {
     deviceName: currentDevice.name,
     iomap,
     saveIomap,
-    apps: project?.pous.filter((p) => !p.path.startsWith("lib/")).map((p) => p.path) ?? [],
-    varsByApp,
+    apps: applications,
+    varsByApp: vars,
   }
 
   return (
     <main className="ia2-pane">
+      {variableError && <div role="alert" className="px-4 py-2 text-xs text-destructive">Variable list unavailable · {variableError}</div>}
       {currentDevice.protocol === "modbus" ? (
         <ModbusDeviceEditor
-          key={currentDevice.name}
+          key={editorKey}
           device={currentDevice}
           onSave={saveDevice}
           link={linkProps}
         />
       ) : currentDevice.protocol === "opcua" ? (
         <OpcuaDeviceEditor
-          key={currentDevice.name}
+          key={editorKey}
           device={currentDevice}
           onSave={saveDevice}
           link={linkProps}
         />
       ) : currentDevice.protocol === "canopen" ? (
         <CanopenDeviceEditor
-          key={currentDevice.name}
+          key={editorKey}
           device={currentDevice}
           onSave={saveDevice}
           link={linkProps}
         />
       ) : (
         <EthercatDeviceEditor
-          key={currentDevice.name}
+          key={editorKey}
           device={currentDevice}
           onSave={saveDevice}
           link={linkProps}

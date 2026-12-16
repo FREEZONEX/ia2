@@ -18,7 +18,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use ts_rs::TS;
 
-use crate::runtime::VarSnapshot;
+use crate::runtime::{DeviceHealth, VarSnapshot};
 use project::NumericValue;
 use project::{AlarmCondition, AlarmDef, AlarmSeverity};
 
@@ -105,6 +105,7 @@ impl Alarm {
     fn sample(
         &mut self,
         value: Option<NumericValue>,
+        device: Option<&DeviceHealth>,
         scan_us: u64,
         wall_us: u64,
         journal: &mut VecDeque<AlarmJournalEntry>,
@@ -127,6 +128,13 @@ impl Alarm {
             }
         }
         st.pending_since_us = None;
+        if raw && !st.active {
+            if let Some(row) = device {
+                // Freeze the cause when the alarm actually raises. Keep it
+                // through return and acknowledgement, including in the journal.
+                self.def.message = device_message(row);
+            }
+        }
         self.transition(raw, value, wall_us, journal)
     }
 
@@ -169,7 +177,24 @@ impl Alarm {
 #[derive(Debug)]
 struct DeviceAlarm {
     index: usize,
-    healthy: Option<bool>,
+    row: Option<usize>,
+}
+
+fn device_message(row: &DeviceHealth) -> String {
+    let name = &row.name;
+    if let Some(bus) = &row.modbus {
+        if let Some(error) = &bus.output_error {
+            let link = if bus.connected { "" } else { "disconnected, " };
+            return format!("Device '{name}' — {link}output unconfirmed ({error})");
+        }
+        if !bus.connected {
+            return format!("Device '{name}' — Modbus disconnected");
+        }
+        if bus.consecutive_failures != 0 {
+            return format!("Device '{name}' — Modbus input refresh failed");
+        }
+    }
+    format!("Device '{name}' — check I/O diagnostics")
 }
 
 #[derive(Debug)]
@@ -243,7 +268,7 @@ impl AlarmEngine {
     }
 
     pub(crate) fn sample_local(&mut self, index: usize, value: Option<NumericValue>, time_us: u64) {
-        self.alarms[index].sample(value, time_us, time_us, &mut self.journal);
+        self.alarms[index].sample(value, None, time_us, time_us, &mut self.journal);
     }
 
     pub(crate) fn active(&self, index: usize) -> bool {
@@ -330,9 +355,9 @@ impl AlarmEngine {
         self.alarms[index].transition(active, NumericValue::ZERO, wall_now_us, &mut self.journal)
     }
 
-    fn note_device(&mut self, name: &str, healthy: bool) {
+    fn note_device(&mut self, name: &str, row: usize) {
         if let Some(alarm) = self.devices.get_mut(name) {
-            alarm.healthy = Some(healthy);
+            alarm.row = Some(row);
             return;
         }
         let index = self.register(AlarmDef {
@@ -343,13 +368,13 @@ impl AlarmEngine {
             deadband: NumericValue::ZERO,
             delay_ms: DEVICE_LOSS_DELAY_MS,
             severity: AlarmSeverity::High,
-            message: format!("Device '{name}' is unavailable — check its power and fieldbus connection; input values are stale"),
+            message: format!("Device '{name}' — check I/O diagnostics"),
         });
         self.devices.insert(
             name.to_owned(),
             DeviceAlarm {
                 index,
-                healthy: Some(healthy),
+                row: Some(row),
             },
         );
     }
@@ -380,18 +405,21 @@ impl AlarmEngine {
         } else {
             self.sample_process::<true>(snap, wall_now_us)
         };
-        for health in snap.device_health.as_deref().unwrap_or_default() {
-            self.note_device(&health.name, health.healthy);
+        let rows = snap.device_health.as_deref().unwrap_or_default();
+        for (row, health) in rows.iter().enumerate() {
+            self.note_device(&health.name, row);
         }
         for device in self.devices.values_mut() {
-            // Consume the reading. An absent row on the next snapshot
-            // breaks the debounce instead of reusing stale health.
-            let value = device
-                .healthy
-                .take()
-                .map(|b| NumericValue::from(u64::from(b)));
-            changed |=
-                self.alarms[device.index].sample(value, now_us, wall_now_us, &mut self.journal);
+            // An absent row breaks debounce. Never cache indices across snapshots.
+            let row = device.row.take().map(|i| &rows[i]);
+            let value = row.map(|d| NumericValue::from(u64::from(d.healthy)));
+            changed |= self.alarms[device.index].sample(
+                value,
+                row,
+                now_us,
+                wall_now_us,
+                &mut self.journal,
+            );
         }
         changed
     }
@@ -428,7 +456,7 @@ impl AlarmEngine {
             let value = item
                 .filter(|v| !v.input.as_ref().is_some_and(|q| q.stale))
                 .and_then(|v| reading(v));
-            let transition = alarm.sample(value, now_us, wall_now_us, &mut self.journal);
+            let transition = alarm.sample(value, None, now_us, wall_now_us, &mut self.journal);
             changed |= transition;
             if !TRACK {
                 sample.settled = None;

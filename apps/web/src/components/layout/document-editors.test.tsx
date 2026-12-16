@@ -11,6 +11,7 @@ vi.mock("@/lib/api", async (original) => ({
   ...await original<typeof import("@/lib/api")>(),
   fetchProjectPous: vi.fn().mockResolvedValue({ pous: [] }),
   fetchPouVariables: vi.fn().mockResolvedValue([]),
+  fetchProjectVariables: vi.fn().mockResolvedValue({ variables: [] }),
 }))
 const runtime = vi.hoisted(() => ({
   project: { name: "plant", pous: [], devices: [] },

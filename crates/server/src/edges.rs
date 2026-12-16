@@ -49,14 +49,10 @@ pub struct EdgeProbe {
     /// Runtime version (from `/status`), if reachable. Empty if probe
     /// stopped at the cheaper `/health` step.
     pub runtime_version: Option<String>,
-    /// Whether every configured fieldbus device on the edge is connected.
-    /// `Some(false)` means the runtime is up and scanning but at least one
-    /// bus is down — inputs frozen, outputs dropped — which is emphatically
-    /// NOT the same as "reachable". `None` when unreachable, or when the
-    /// edge runs a build predating per-device health in `/health`.
+    /// Aggregate health including output faults. None when unreachable or
+    /// when the edge predates per-device diagnostics.
     pub fieldbus_healthy: Option<bool>,
-    /// Names of the devices behind a `fieldbus_healthy: Some(false)`, so a
-    /// caller can say *which* bus died without a second round trip.
+    /// Device names reporting faults. Inspect /status for details.
     pub unhealthy_devices: Vec<String>,
     /// `Some(true)` when the edge's scan watchdog has latched its outputs
     /// off. Such a runtime can remain reachable AND `fieldbus_healthy`

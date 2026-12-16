@@ -121,59 +121,73 @@ fn list_or_empty_on_compiler_panic<T>(what: &'static str, list: impl FnOnce() ->
 /// callers shouldn't fall over when the user is mid-edit and the JSON
 /// is briefly invalid. An ST source the compiler panics on is `[]` too.
 pub fn extract_symbols(source: &str, language: project::PouLanguage) -> Vec<VariableInfo> {
-    use project::PouLanguage;
-    match language {
-        PouLanguage::St => extract_variables(source),
-        PouLanguage::Ld => match serde_json::from_str::<project::LdProgram>(source) {
-            Ok(prog) => prog
-                .variables
-                .into_iter()
-                .map(|v| VariableInfo {
-                    name: v.name,
-                    type_name: v.type_name,
-                    direction: ld_section_str(v.section).into(),
-                })
-                .collect(),
-            Err(_) => vec![],
-        },
-        PouLanguage::Fbd => match serde_json::from_str::<project::FbdProgram>(source) {
-            Ok(prog) => {
-                let mut out: Vec<VariableInfo> = prog
-                    .variables
-                    .iter()
-                    .map(|v| VariableInfo {
-                        name: v.name.clone(),
-                        type_name: v.type_name.clone(),
-                        direction: ld_section_str(v.section).into(),
-                    })
-                    .collect();
-                // FB instances are first-class symbols too — Monaco's
-                // hover on `myT1` should reveal `TON`, not pretend it
-                // doesn't exist.
-                for b in &prog.blocks {
-                    out.push(VariableInfo {
-                        name: b.instance.clone(),
-                        type_name: b.fb_type.clone(),
-                        direction: "fb_instance".into(),
-                    });
-                }
-                out
-            }
-            Err(_) => vec![],
-        },
-        PouLanguage::Sfc => match serde_json::from_str::<project::SfcProgram>(source) {
-            Ok(prog) => prog
-                .variables
-                .into_iter()
-                .map(|v| VariableInfo {
-                    name: v.name,
-                    type_name: v.type_name,
-                    direction: ld_section_str(v.section).into(),
-                })
-                .collect(),
-            Err(_) => vec![],
-        },
+    extract_symbol_groups(source, language)
+        .into_iter()
+        .flat_map(|group| group.variables)
+        .collect()
+}
+
+/// A file may contain several PROGRAMs and private FB declarations.
+/// Keep ownership through indexing so a wiring client need not infer
+/// it from the file name or offer the state of an unrelated block.
+pub struct SymbolGroup {
+    pub program: Option<String>,
+    pub variables: Vec<VariableInfo>,
+}
+
+fn diagram_group(
+    name: String,
+    kind: project::LdPouType,
+    variables: Vec<project::LdVariable>,
+) -> SymbolGroup {
+    SymbolGroup {
+        program: (kind == project::LdPouType::Program).then_some(name),
+        variables: variables
+            .into_iter()
+            .map(|v| VariableInfo {
+                name: v.name,
+                type_name: v.type_name,
+                direction: ld_section_str(v.section).into(),
+            })
+            .collect(),
     }
+}
+
+pub fn extract_symbol_groups(source: &str, language: project::PouLanguage) -> Vec<SymbolGroup> {
+    use project::PouLanguage;
+    let group = match language {
+        PouLanguage::St => {
+            return list_or_empty_on_compiler_panic("variables", || {
+                let Ok(file) = ia2_st::parse(0, "", source) else {
+                    return vec![];
+                };
+                file.pous
+                    .iter()
+                    .filter(|p| p.kind != PouKind::Function)
+                    .map(|p| SymbolGroup {
+                        program: (p.kind == PouKind::Program).then(|| p.name.text.to_owned()),
+                        variables: p.variables.iter().map(variable).collect(),
+                    })
+                    .collect()
+            })
+        }
+        PouLanguage::Ld => serde_json::from_str::<project::LdProgram>(source)
+            .map(|p| diagram_group(p.name, p.pou_type, p.variables)),
+        PouLanguage::Sfc => serde_json::from_str::<project::SfcProgram>(source)
+            .map(|p| diagram_group(p.name, p.pou_type, p.variables)),
+        PouLanguage::Fbd => serde_json::from_str::<project::FbdProgram>(source).map(|p| {
+            let mut group = diagram_group(p.name, p.pou_type, p.variables);
+            group
+                .variables
+                .extend(p.blocks.into_iter().map(|block| VariableInfo {
+                    name: block.instance,
+                    type_name: block.fb_type,
+                    direction: "fb_instance".into(),
+                }));
+            group
+        }),
+    };
+    group.into_iter().collect()
 }
 
 fn ld_section_str(s: project::LdVarSection) -> &'static str {
@@ -192,34 +206,16 @@ fn variable(v: &ia2_st::Variable<'_>) -> VariableInfo {
     }
 }
 pub fn extract_variables(source: &str) -> Vec<VariableInfo> {
-    list_or_empty_on_compiler_panic("variables", || {
-        let Ok(file) = ia2_st::parse(0, "", source) else {
-            return vec![];
-        };
-        file.pous
-            .iter()
-            .filter(|p| p.kind != PouKind::Function)
-            .flat_map(|p| p.variables.iter().map(variable))
-            .collect()
-    })
+    extract_symbols(source, project::PouLanguage::St)
 }
+
 pub fn extract_program_variables(source: &str) -> Vec<(String, Vec<VariableInfo>)> {
-    list_or_empty_on_compiler_panic("PROGRAM variables", || {
-        let Ok(file) = ia2_st::parse(0, "", source) else {
-            return vec![];
-        };
-        file.pous
-            .iter()
-            .filter(|p| p.kind == PouKind::Program)
-            .map(|p| {
-                (
-                    p.name.text.to_owned(),
-                    p.variables.iter().map(variable).collect(),
-                )
-            })
-            .collect()
-    })
+    extract_symbol_groups(source, project::PouLanguage::St)
+        .into_iter()
+        .filter_map(|group| Some((group.program?, group.variables)))
+        .collect()
 }
+
 #[cfg(test)]
 mod listing_panic_tests {
     use super::{

@@ -37,33 +37,17 @@ import {
   useDeviceDraft,
   type DeviceEditorProps,
 } from "./deviceEditorShared"
+import { modbusProblem } from "./modbusValidation"
 import { ModbusProbe, ModbusTelemetry } from "./ModbusReadout"
 import { isRegister, modbusReadOnly, registerWidth } from "./ioWiring"
 
 const PAGE_SIZE = 24
 
-function channelProblem(channels: ModbusChannel[]) {
-  const names = new Set<string>()
-  for (const [i, ch] of channels.entries()) {
-    if (!ch.name.trim()) return `Channel ${i + 1} needs a name.`
-    if (ch.name === "_healthy" || ch.name === "_poll_age_ms") return `${ch.name} is reserved for diagnostics.`
-    if (names.has(ch.name)) return `Duplicate channel name · ${ch.name}`
-    names.add(ch.name)
-    if (!Number.isInteger(ch.address) || ch.address < 0 || ch.address + registerWidth(ch) > 65536) {
-      return `${ch.name} · Choose a whole-number offset from 0 to ${65536 - registerWidth(ch)}.`
-    }
-    if (ch.scale && (Math.abs(ch.scale.eng_max - ch.scale.eng_min) < Number.EPSILON ||
-      Math.abs(ch.scale.raw_max - ch.scale.raw_min) < Number.EPSILON)) {
-      return `${ch.name} · Both the raw and engineering ranges need different endpoints.`
-    }
-  }
-}
-
 export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) {
   const { isRunning, runningProject, project } = useRuntime()
   const fresh = useSnapshotFresh()
   const localRun = isRunning && !!runningProject && runningProject === project?.name
-  const { draft, setDraft, dirty, reload, conflict } = useDeviceDraft(device)
+  const { draft, setDraft, dirty, reload, conflict, save } = useDeviceDraft(device)
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [expandedRow, setExpandedRow] = useState<number | null>(null)
   const [demoAddr, setDemoAddr] = useState("")
@@ -98,7 +82,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
       delete merged.failsafe
       delete merged.deadband
     }
-    if (!isRegister(merged.kind)) {
+    if (!isRegister(merged.kind) || merged.bit != null) {
       delete merged.scale
       delete merged.deadband
     }
@@ -170,6 +154,14 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
     const ch = declared.get(m.channel)
     return !ch || (m.direction === "output" && modbusReadOnly(ch))
   })
+  const validation = modbusProblem(draft)
+  const saveChanges = async () => {
+    if (brokenBinding) {
+      const { application, variable, channel } = brokenBinding
+      if (!window.confirm(`This change will leave ${application}.${variable} without a usable link to ${channel}. Save anyway?`)) return
+    }
+    await save(onSave)
+  }
   const minPoll = draft.transport.kind === "rtu" ? 10 : 5
   const modiconSuspect = draft.channels.some(
     (c) => c.address >= 30001 && c.address <= 49999,
@@ -181,10 +173,10 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
         name={device.name}
         protocol="Modbus"
         dirty={dirty}
-        onSave={() => onSave(draft)}
+        onSave={saveChanges}
         reload={reload}
         conflict={conflict}
-        validation={channelProblem(draft.channels)}
+        validation={validation}
       />
 
       <div className="min-h-0 flex-1 space-y-6 overflow-auto p-4">
@@ -194,7 +186,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
             key={documentVersion(draft)}
             device={draft}
             dirty={dirty}
-            serialBusy={localRun && draft.transport.kind === "rtu"}
+            serialBusy={isRunning && draft.transport.kind === "rtu"}
             onAdd={appendChannels}
             preset={demoAddr && (
               <Button size="sm" variant="ghost" onClick={applyDemoPreset}>
@@ -203,33 +195,30 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
             )}
           />
           <ModbusTransportEditor
+            key={documentVersion(device)}
             transport={draft.transport}
             onTransport={(t) => update({ transport: t })}
           />
           <div className="mt-3 ia2-field-grid">
-            <Field label="Slave ID (1–247)">
-              <NumberCell
-                min={1}
-                max={247}
-                fallback={1}
+            <Field label={draft.transport.kind === "rtu" ? "Slave ID (1–247)" : "Unit ID (0–247, 255)"}
+              hint={draft.transport.kind === "tcp" ? "Use 0 or 255 only for direct TCP." : undefined}>
+              <NumberCell strict
+                min={draft.transport.kind === "rtu" ? 1 : 0}
+                max={draft.transport.kind === "rtu" ? 247 : 255}
                 value={draft.slave_id}
                 onChange={(n) => update({ slave_id: n })}
               />
             </Field>
             <Field label="Poll interval (ms)">
-              <NumberCell
-                min={minPoll}
-                max={60000}
-                fallback={100}
+              <NumberCell strict
+                min={1}
                 value={draft.poll_interval_ms}
                 onChange={(n) => update({ poll_interval_ms: n })}
               />
             </Field>
             <Field label="Request timeout (ms)">
-              <NumberCell
+              <NumberCell strict
                 min={1}
-                max={30000}
-                fallback={1000}
                 value={draft.timeout_ms ?? 1000}
                 onChange={(n) => update({ timeout_ms: n })}
               />
@@ -258,65 +247,56 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
                 <div className="ia2-field-grid">
                   <Field
                     label="Reconnect backoff (ms)"
-                    title="Initial retry delay after link loss (doubles up to 10 s)"
+                    title="Initial retry delay after link loss (limited to 10–10000 ms, doubles after each failure)"
                   >
-                    <NumberCell
-                      min={100}
-                      max={30000}
-                      fallback={1000}
+                    <NumberCell strict
+                      min={0}
                       value={draft.reconnect_backoff_ms ?? 1000}
                       onChange={(n) => update({ reconnect_backoff_ms: n })}
                     />
                   </Field>
                   <Field
                     label="Inter-frame delay (ms)"
-                    title="RS-485 bus turnaround settle between requests (0 = none)"
+                    title="Minimum time between requests. Zero uses automatic RTU timing or no extra delay on TCP."
                   >
-                    <NumberCell
+                    <NumberCell strict
                       min={0}
-                      max={1000}
-                      fallback={0}
                       value={draft.inter_frame_delay_ms ?? 0}
                       onChange={(n) =>
-                        update({ inter_frame_delay_ms: n > 0 ? n : undefined })
+                        update({ inter_frame_delay_ms: n === 0 ? undefined : n })
                       }
                     />
                   </Field>
                   <Field
-                    label="Max span gap (regs)"
+                    label="Max span gap (offsets)"
                     title="Gap bridged into one bulk read (0 = never bridge gaps)"
                   >
-                    <NumberCell
+                    <NumberCell strict
                       min={0}
-                      max={64}
-                      fallback={8}
+                      max={65535}
                       value={draft.max_span_gap ?? 8}
                       onChange={(n) => update({ max_span_gap: n })}
                     />
                   </Field>
                   <Field
                     label="Unhealthy after failures"
-                    title="Consecutive poll failures before link trips unhealthy (1 = fastest)"
+                    title="Consecutive failed polls before marking the device unhealthy. Disconnects and write errors are immediate."
                   >
-                    <NumberCell
+                    <NumberCell strict
                       min={1}
-                      max={20}
-                      fallback={3}
                       value={draft.unhealthy_after_failures ?? 3}
                       onChange={(n) => update({ unhealthy_after_failures: n })}
                     />
                   </Field>
                   <Field
                     label="Output refresh (ms)"
-                    title="Periodically re-push unchanged outputs for slave power-cycle recovery (0 = off)"
+                    title="Re-send unchanged outputs on the next scan after this interval (0 = off)"
                   >
-                    <NumberCell
+                    <NumberCell strict
                       min={0}
-                      max={60000}
-                      fallback={0}
                       value={draft.output_refresh_ms ?? 0}
                       onChange={(n) =>
-                        update({ output_refresh_ms: n > 0 ? n : undefined })
+                        update({ output_refresh_ms: n === 0 ? undefined : n })
                       }
                     />
                   </Field>
@@ -445,6 +425,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
                           </td>
                           <td className="px-2 py-1.5">
                             <EnumSelect<ModbusChannelKind>
+                              aria-label={`Area for ${ch.name}`}
                               value={ch.kind}
                               onValueChange={(v) => setChannel(i, { kind: v })}
                               options={[
@@ -459,6 +440,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
                           <td className="px-2 py-1.5">
                             <Input
                               type="number"
+                              aria-invalid={!Number.isInteger(ch.address) || ch.address < 0 || ch.address + registerWidth(ch) > 65536 || undefined}
                               min={0}
                               max={is32 ? 65534 : 65535}
                               aria-label={`Offset for ${ch.name}`}
@@ -471,6 +453,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
                           </td>
                           <td className="px-2 py-1.5">
                             {isReg ? <EnumSelect<ModbusDataType>
+                              aria-label={`Type for ${ch.name}`}
                               value={ch.data_type ?? "u16"}
                               onValueChange={(v) => setChannel(i, { data_type: v })}
                               options={[
@@ -485,6 +468,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
                           </td>
                           <td className="px-2 py-1.5">
                             {is32 ? <EnumSelect<ModbusWordOrder>
+                              aria-label={`Word order for ${ch.name}`}
                               value={ch.word_order ?? "hi_lo"}
                               onValueChange={(v) => setChannel(i, { word_order: v })}
                               options={[
@@ -498,6 +482,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
                           </td>
                           <td className="px-2 py-1.5">
                             <EnumSelect<ModbusAccess>
+                              aria-label={`Access for ${ch.name}`}
                               value={isReadOnlyKind ? "read" : ch.access ?? "write"}
                               onValueChange={(v) => setChannel(i, { access: v })}
                               disabled={isReadOnlyKind}
@@ -518,6 +503,8 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
                                   ? "border-foreground/30 bg-accent text-foreground"
                                   : "border-border text-muted-foreground hover:bg-accent/50 hover:text-foreground",
                               )}
+                              aria-label={`Tune ${ch.name}`}
+                              aria-expanded={expanded}
                               title="Configure linear scaling, register bit, deadband, and failsafe policy"
                             >
                               <Settings className="size-3 shrink-0" />
@@ -533,6 +520,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
                               type="button"
                               onClick={() => removeChannel(i)}
                               className="inline-flex size-7 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent/40 hover:text-destructive"
+                              aria-label={`Remove ${ch.name}`}
                               title="Remove"
                             >
                               <Trash2 className="size-3.5" />
@@ -612,25 +600,29 @@ function ChannelTuningRow({
             {channel.scale && (
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-muted-foreground">raw</span>
-                <NumberCell
+                <NumberCell strict
+                  aria-label="Raw minimum" step="any"
                   value={channel.scale.raw_min}
                   onChange={(n) => onChange({ scale: { ...channel.scale!, raw_min: n } })}
                   className="h-7 w-24 font-mono text-xs"
                 />
                 <span>..</span>
-                <NumberCell
+                <NumberCell strict
+                  aria-label="Raw maximum" step="any"
                   value={channel.scale.raw_max}
                   onChange={(n) => onChange({ scale: { ...channel.scale!, raw_max: n } })}
                   className="h-7 w-24 font-mono text-xs"
                 />
                 <span className="text-muted-foreground">→ eng</span>
-                <NumberCell
+                <NumberCell strict
+                  aria-label="Engineering minimum" step="any"
                   value={channel.scale.eng_min}
                   onChange={(n) => onChange({ scale: { ...channel.scale!, eng_min: n } })}
                   className="h-7 w-20 font-mono text-xs"
                 />
                 <span>..</span>
-                <NumberCell
+                <NumberCell strict
+                  aria-label="Engineering maximum" step="any"
                   value={channel.scale.eng_max}
                   onChange={(n) => onChange({ scale: { ...channel.scale!, eng_max: n } })}
                   className="h-7 w-20 font-mono text-xs"
@@ -662,9 +654,10 @@ function ChannelTuningRow({
               Packed register bit (0–15)
             </label>
             {channel.bit != null && (
-              <NumberCell
+              <NumberCell strict
                 min={0}
                 max={15}
+                aria-label="Packed register bit"
                 value={channel.bit}
                 onChange={(n) => onChange({ bit: n })}
                 className="h-7 w-20 font-mono text-xs"
@@ -676,11 +669,11 @@ function ChannelTuningRow({
         {isWritable && isReg && channel.bit == null && (
           <div className="space-y-1">
             <span className="block text-muted-foreground">Write deadband</span>
-            <NumberCell
+            <NumberCell strict
               min={0}
-              fallback={0}
+              aria-label="Write deadband" step="any"
               value={channel.deadband ?? 0}
-              onChange={(n) => onChange({ deadband: n > 0 ? n : undefined })}
+              onChange={(n) => onChange({ deadband: n === 0 ? undefined : n })}
               className="h-7 w-24 font-mono text-xs"
             />
           </div>
@@ -706,7 +699,8 @@ function ChannelTuningRow({
                 className="h-7 w-40 text-xs"
               />
               {channel.failsafe?.mode === "value" && (
-                <NumberCell
+                <NumberCell strict
+                  aria-label="Custom safe value" step="any"
                   value={channel.failsafe.value}
                   onChange={(n) => setFailsafe("value", n)}
                   className="h-7 w-24 font-mono text-xs"
@@ -747,7 +741,7 @@ function ModbusTransportEditor({
           rs485: transport.rs485,
         }
       : {
-          serial_device: defaultSerialPath(),
+          serial_device: "",
           baud_rate: 9600,
           data_bits: "eight" as ModbusDataBits,
           stop_bits: "one" as ModbusStopBits,
@@ -820,10 +814,9 @@ function ModbusTransportEditor({
             />
           </Field>
           <Field label="Port">
-            <NumberCell
+            <NumberCell strict
               min={1}
               max={65535}
-              fallback={502}
               value={transport.port}
               onChange={(n) =>
                 onTransport({ kind: "tcp", host: transport.host, port: n })
@@ -846,9 +839,9 @@ function ModbusTransportEditor({
             <EnumSelect
               value={String(transport.baud_rate)}
               onValueChange={(v) =>
-                onTransport({ ...transport, baud_rate: Number(v) || 9600 })
+                onTransport({ ...transport, baud_rate: Number(v) })
               }
-              options={BAUD_RATES.map((b) => ({
+              options={[...new Set([...BAUD_RATES, transport.baud_rate])].map((b) => ({
                 value: String(b),
                 label: String(b),
               }))}
@@ -947,13 +940,13 @@ function ModbusTransportEditor({
                   }
                   options={[
                     { value: "off", label: "Off" },
-                    { value: "on", label: "On (echo-tolerant)" },
+                    { value: "on", label: "On (no local echo)" },
                   ]}
                   className="h-9 w-full"
                 />
               </Field>
               <Field label="RTS delay before (ms)">
-                <NumberCell
+                <NumberCell strict
                   min={0}
                   value={transport.rs485.delay_rts_before_send_ms}
                   onChange={(n) =>
@@ -968,7 +961,7 @@ function ModbusTransportEditor({
                 />
               </Field>
               <Field label="RTS delay after (ms)">
-                <NumberCell
+                <NumberCell strict
                   min={0}
                   value={transport.rs485.delay_rts_after_send_ms}
                   onChange={(n) =>
@@ -987,7 +980,7 @@ function ModbusTransportEditor({
           <div className="col-span-2 mt-1 flex items-start gap-2 text-xs text-muted-foreground">
             <Info className="mt-0.5 size-3 shrink-0" />
             <span>
-              Device path: macOS{" "}
+              RTU waits at least 3.5 character times between frames (1.75 ms above 19,200 baud). Device path: macOS{" "}
               <span className="font-mono">/dev/cu.usbserial-*</span>, Linux{" "}
               <span className="font-mono">/dev/ttyUSB0</span>, Windows{" "}
               <span className="font-mono">COM3</span>. Turn{" "}

@@ -30,7 +30,10 @@ echo '{}'                         | cs api POST /api/devices/<name>/modbus-probe
 
 ## Modbus device
 
-Transport is a **tagged union** on `kind`. Old flat-`host`/`port` projects still load (auto-upgraded to `kind:"tcp"`); always *write* the new shape.
+Write a tagged `transport` with a `kind`. Old flat TCP `host` and `port` still
+load together when `transport` is absent. Never mix both shapes. Use
+station IDs 1–247 for serial and gateway traffic. Direct TCP also accepts
+0 and 255. Use a positive port, timeout, polling interval and baud rate.
 
 ### TCP
 ```json
@@ -42,7 +45,7 @@ Transport is a **tagged union** on `kind`. Old flat-`host`/`port` projects still
     { "name": "estop", "kind": "discrete_input",   "address": 0 },
     { "name": "start", "kind": "discrete_input",   "address": 1 },
     { "name": "valve", "kind": "coil",             "address": 0 },
-    { "name": "level", "kind": "holding_register", "address": 0 },
+    { "name": "level", "kind": "holding_register", "address": 0, "access": "read" },
     { "name": "temp",  "kind": "input_register",   "address": 0 }
   ]
 }
@@ -77,7 +80,7 @@ Transport is a **tagged union** on `kind`. Old flat-`host`/`port` projects still
 
 Start with [modbus_loopback](../../../../examples/modbus_loopback/) on a
 private server. Confirm its built-in demo listener bound the loopback port
-before running the scenario. It writes both a valve command and simulated
+before running `track.toml` and `limits.toml`. They write a valve command and simulated
 flow to the slave. Never substitute a physical device address.
 Register channels accept optional fields (defaults: `u16`, `hi_lo`, `access: "write"`, `failsafe: { "mode": "zero" }`):
 ```json
@@ -89,20 +92,44 @@ Register channels accept optional fields (defaults: `u16`, `hi_lo`, `access: "wr
 { "name": "run_bit", "kind": "holding_register", "address": 20, "data_type": "u16", "bit": 3 }
 ```
 - `data_type`: `u16` (def) | `i16` | `u32` | `i32` | `f32`. 32-bit types span **two consecutive registers** from `address`.
-- `word_order` (32-bit only): `hi_lo` = ABCD (spec default) | `lo_hi` = CDAB | `byte_swap_hi_lo` = BADC | `byte_swap_lo_hi` = DCBA. Use `POST /api/devices/<name>/modbus-probe` to see all four decodings side by side from live raw bytes. Coils/discretes ignore both.
+- `word_order` (32-bit only): `hi_lo` = ABCD (IA2 default) | `lo_hi` = CDAB | `byte_swap_hi_lo` = BADC | `byte_swap_lo_hi` = DCBA. Use `POST /api/devices/<name>/modbus-probe` to see all four decodings side by side from live raw bytes. Coils/discretes ignore both.
 - `scale`: optional linear engineering scaling `{ raw_min, raw_max, eng_min, eng_max, clamp? }` — maps raw counts (e.g. `0..10000`) to/from engineering units (`REAL`, e.g. `0..100%`) transparently inside the adapter.
 - `bit` (`0..15`, 16-bit registers only): extracts a single bit as `BOOL` on read and writes a mask with FC22. If the device replies Illegal Function, the adapter reads the current word with FC03 and writes the modified word with FC06. This two-frame fallback needs a single writer for the whole register. A failed read cancels the write.
 - `deadband` (writable registers): suppresses redundant bus writes when `|new - last| < deadband` (prevents PID jitter flooding slow RS-485 links).
 - `failsafe` (writable channels): `{ "mode": "zero" }` (default) | `{ "mode": "value", "value": <f64> }` (e.g. safe 50% damper position) | `{ "mode": "hold" }` (leave actuator as-is on stop/trip).
 - `access`: `write` (default) | `read`. The register KIND alone does not grant write permission — couplers routinely map read-only measurements into HOLDING registers (the NX6 maps its DI word and AIs there; see `examples/nx6_modbus`). Mark those `"read"`: writes to them are rejected up front, and the shutdown/trip **failsafe sweep** skips them instead of drawing an Illegal-data-address exception. `validate_iomap` errors on an Output binding to an `access="read"` channel and warns when an input-only writable register is still marked writable.
-- **Closed-loop device timing/resilience** (all optional): `poll_interval_ms` (min 5 ms TCP / 10 ms RTU), `timeout_ms`, `reconnect_backoff_ms`, `inter_frame_delay_ms` (RS-485 settle), `max_span_gap` (default 8; 0 = no gap bridging), `unhealthy_after_failures` (default 3; 1 = fastest trip), `output_refresh_ms` (periodic re-push of unchanged outputs for slave power-cycle recovery).
+- **Closed-loop device timing/resilience** (all optional): `poll_interval_ms` (positive, effective minimum 5 ms TCP / 10 ms RTU), `timeout_ms` (positive), `reconnect_backoff_ms` (effective minimum 10 ms), `inter_frame_delay_ms` (RS-485 settle), `max_span_gap` (default 8; 0 = no gap bridging), `unhealthy_after_failures` (positive, default 3, set 1 for the first failed poll), `output_refresh_ms` (periodic re-push of unchanged outputs for slave power-cycle recovery).
 - **Virtual health channels**: every Modbus device automatically exposes read-only input channels `_healthy` (`BOOL`) and `_poll_age_ms` (`DINT`) so PLC logic can directly interlock on link loss or stale measurements.
+
+Reserve the entire address range of each writable channel, including both
+words of a 32-bit register. Distinct bits in a 16-bit register can have
+different writers. Use `access: read` on aliases that only read back.
+Overlapping writable bits are invalid even without an I/O mapping.
+Scale only numeric registers. Both spans must be finite and non-zero.
+Reversed ranges are supported. Bit channels cannot have positive deadbands.
+Do not put a failsafe on a read-only channel.
+
+A range probe requires both `kind` and `address`. The optional `count` is
+1–125 registers or 1–2000 bits, within offsets 0–65535. Never send explicit
+nulls. A range is a read-only request. `{}` reads the configured channels
+or holding register 0 when there are none. Stop the local run and wait for
+device teardown before a serial probe. HTTP 409 indicates contention.
 
 A configured probe and a running device use the same **read spans**. The adapter splits rejected ranges at gaps before trying individual addresses. Set `max_span_gap = 0` for instruments with read-sensitive gaps. Send the saved device ETag as `If-Match` to `POST /api/devices/<name>/modbus-probe` to pin the probe to that version. On HTTP 412, re-read the device before probing. The probe has a 15 s total budget.
 
-A poll only publishes a complete image. Failed reads retain the previous image, so monitor `_poll_age_ms` even before `_healthy` trips. Under sustained overruns a pending output batch gets a turn after a read cycle. `inter_frame_delay_ms` applies between requests, including across reads, writes and fallback attempts.
+A poll only publishes a complete image. Failed reads retain the previous image, so monitor `_poll_age_ms` even before `_healthy` trips. Under sustained overruns a pending output batch gets a turn after a read cycle. `inter_frame_delay_ms` applies between requests, including across reads, writes and fallback attempts. RTU always waits at least 3.5 character times through 19,200 baud and 1.75 ms above it. Reconnect and output refresh timers do not wait for the next input poll.
 
 The mailbox keeps the latest encoded command per channel. Contiguous outputs can share FC15 (coils) or FC16 (holding registers). Devices explicitly rejecting a batch use per-channel writes, with FC16 still required for a two-word value. A timeout or mismatched acknowledgement drops the link. The failed frame is unconfirmed. The next scan may resubmit its command. Unsent commands stay queued until superseded, cleared by stop or sent after reconnection. Check `device_health[].modbus` on `/api/runtime/status` for poll RTT, overruns, confirmed ordinary write frames, coalesced commands and errors. A write acknowledgement does not establish physical feedback.
+
+Within one PROGRAM invocation each Modbus device supplies one input
+image and accepts output changes as a group. Several wire requests can
+still be required. A non-finite reading leaves the prior complete image
+in place with stale inputs. Rejected outputs set `_healthy` false and
+appear in `unconfirmed_outputs` and `output_error` until that channel
+succeeds. An unrelated success cannot clear the error. Use the actual
+scheduled `instance` for each mapping, even when two instances share the
+same PROGRAM. An input slot has one source. A command may feed multiple
+distinct outputs.
 
 ---
 

@@ -3,6 +3,7 @@ import type { VarValue } from "@/types/generated/VarValue"
 
 // Task instance names admit Unicode. Case the prefix on its own (Greek
 // final sigma depends on context). ST identifiers use ASCII case only.
+export { key as variableKey }
 function key(name: string): string {
   const dot = name.indexOf(".")
   const leaf = name.slice(dot + 1)

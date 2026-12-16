@@ -286,14 +286,9 @@ pub struct WriteVariableResponse {
     pub sample_after: u64,
     pub name: String,
     pub value: DebugValue,
-    /// Set when the value landed in the VM but the device carrying this
-    /// variable has a dead transport, so it is NOT reaching the field.
-    /// The write is still applied — a Stop that arrives late when the link
-    /// returns beats one that was never commanded — but a caller that
-    /// reports a bare success here would be telling the operator the plant
-    /// obeyed. `null` on an internal variable with no Output mapping, and
-    /// on a healthy link, which is transport health only: it does not
-    /// prove the value took effect.
+    /// Name of one affected output device when an adapter or channel
+    /// reports a delivery problem at VM write time. A null result does
+    /// not establish that the command reached the device.
     pub undelivered_device: Option<String>,
 }
 

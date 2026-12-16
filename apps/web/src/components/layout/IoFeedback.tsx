@@ -1,3 +1,4 @@
+import { deviceProblem } from "@/lib/device-health"
 import { useSyncExternalStore } from "react"
 
 import { snapshotVariable } from "@/lib/hmi-binding"
@@ -24,15 +25,16 @@ function mappedName(frame: VarSnapshot | null, application: string, variable: st
 type FeedbackProps = { snapshot?: VarSnapshot | null; fresh: boolean }
 
 export function DeviceLink({ device, snapshot, fresh }: FeedbackProps & { device: string }) {
-  const healthy = useFeedback(snapshot, (frame) =>
-    frame?.device_health?.find((entry) => entry.name === device)?.healthy,
-  )
+  const problem = useFeedback(snapshot, (frame) => {
+    const row = frame?.device_health?.find((entry) => entry.name === device)
+    return row && deviceProblem(row)
+  })
   return (
     <span className={cn(
       "text-[11px] font-medium",
-      !fresh ? "text-warn" : healthy == null ? "text-muted-foreground" : healthy ? "text-highlight" : "text-destructive",
+      !fresh ? "text-warn" : problem === undefined ? "text-muted-foreground" : problem ? "text-destructive" : "text-highlight",
     )}>
-      {!fresh ? "Stale" : healthy == null ? "Unknown" : healthy ? "Healthy" : "Fault"}
+      {!fresh ? "Stale" : problem === undefined ? "Unknown" : problem ?? "Healthy"}
     </span>
   )
 }
@@ -77,8 +79,7 @@ export function InputSignal({ mapping, d, snapshot }: {
 }) {
   const live = useFeedback(snapshot, (frame) => {
     const input = snapshotVariable(frame, mappedName(frame, mapping.application, mapping.variable))?.input
-    return input?.device === mapping.device && input.channel === mapping.channel &&
-      !input.stale && frame?.device_health?.some((h) => h.name === mapping.device && h.healthy)
+    return input?.device === mapping.device && input.channel === mapping.channel && !input.stale
   })
   return live ? (
     <path

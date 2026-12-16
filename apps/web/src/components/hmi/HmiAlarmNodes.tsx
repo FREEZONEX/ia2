@@ -102,7 +102,7 @@ export function AlarmBar({ host, summary = false }: { host: HmiHost; summary?: b
       )}
     >
       <PriorityMark shape={tone.mark} />
-      <span className="truncate">{text}</span>
+      <span className="truncate" title={text}>{text}</span>
     </div>
   )
 }

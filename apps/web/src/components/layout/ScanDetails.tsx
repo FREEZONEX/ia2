@@ -1,5 +1,6 @@
 import { Popover } from "radix-ui"
 import { Activity } from "@/components/ui/icons"
+import { deviceProblem } from "@/lib/device-health"
 import type { DeviceHealth } from "@/types/generated/DeviceHealth"
 import type { ScanObservation } from "./ScanOverruns"
 
@@ -49,17 +50,21 @@ export function ScanDetails({ timing, observation, devices }: {
             <div key={name} className="mt-3 border-t border-border pt-3">
               <div className="mb-2 flex items-center justify-between gap-2">
                 <span className="truncate font-mono text-xs" title={name}>{name}</span>
-                <span className={healthy && bus.connected ? "text-xs text-muted-foreground" : "text-xs text-warn"}>
-                  {healthy && bus.connected ? "Modbus" : "Link down"}
+                <span className={healthy && bus.connected && !bus.consecutive_failures && !bus.unconfirmed_outputs ? "text-xs text-muted-foreground" : "text-xs text-warn"}>
+                  {deviceProblem({ name, healthy, modbus: bus }) ?? "Link healthy"}
                 </span>
               </div>
               <dl className="grid grid-cols-[auto_1fr] gap-y-1.5 text-xs [&_dd]:text-right [&_dd]:font-mono [&_dt]:text-muted-foreground">
-                <dt>RTT · mean / peak</dt><dd>{bus.avg_rtt_ms.toFixed(2)} / {bus.max_rtt_ms.toFixed(2)} ms</dd>
+                <dt>Poll · avg / peak</dt><dd>{bus.avg_rtt_ms.toFixed(2)} / {bus.max_rtt_ms.toFixed(2)} ms</dd>
                 <dt>Polls / overruns</dt><dd>{String(bus.poll_count)} / {String(bus.poll_overruns)}</dd>
-                <dt>Writes / coalesced</dt><dd>{String(bus.write_count)} / {String(bus.coalesced_writes)}</dd>
+                <dt>Write acks / coalesced</dt><dd>{String(bus.write_count)} / {String(bus.coalesced_writes)}</dd>
                 <dt>Transport / protocol errors</dt><dd>{String(bus.transport_errors)} / {String(bus.protocol_errors)}</dd>
               </dl>
-              {bus.last_error && <p className="mt-2 break-words text-xs text-warn">{bus.last_error}</p>}
+              {bus.output_error && <p className="mt-2 break-words text-xs text-destructive">
+                {bus.unconfirmed_outputs} unconfirmed · {bus.output_error}
+              </p>}
+              {bus.last_error && bus.output_error !== bus.last_error &&
+                <p className="mt-2 break-words text-xs text-muted-foreground">Last error · {bus.last_error}</p>}
             </div>
           ))}
         </Popover.Content>

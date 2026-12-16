@@ -414,13 +414,40 @@ fn print_runtime_status(status: &serde_json::Value) {
                             .and_then(|v| v.as_u64())
                             .unwrap_or(0);
                     line.push_str(&format!(
-                        "  rtt={avg:.1}ms(max {max:.1}ms)  polls={polls}  writes={writes}"
+                        "  rtt={avg:.2}ms(max {max:.2}ms)  polls={polls}  writes={writes}"
                     ));
+                    if let Some(age) = mb
+                        .get("last_good_age_ms")
+                        .and_then(|v| v.as_u64())
+                        .filter(|_| polls > 0)
+                    {
+                        line.push_str(&format!("  last_good_age={age}ms"));
+                    }
+                    if let Some(n) = mb
+                        .get("poll_overruns")
+                        .and_then(|v| v.as_u64())
+                        .filter(|&n| n > 0)
+                    {
+                        line.push_str(&format!("  poll_overruns={n}"));
+                    }
                     if errs > 0 {
                         line.push_str(&format!("  errors={errs}"));
                     }
+                    let output = mb.get("output_error").and_then(|v| v.as_str());
+                    if let Some(n) = mb
+                        .get("unconfirmed_outputs")
+                        .and_then(|v| v.as_u64())
+                        .filter(|&n| n != 0)
+                    {
+                        line.push_str(&format!("  unconfirmed_outputs={n}"));
+                    }
+                    if let Some(message) = output {
+                        line.push_str(&format!("  output_error={message:?}"));
+                    }
                     if let Some(le) = mb.get("last_error").and_then(|v| v.as_str()) {
-                        line.push_str(&format!("  err=\"{le}\""));
+                        if Some(le) != output {
+                            line.push_str(&format!("  last_error={le:?}"));
+                        }
                     }
                 }
                 println!("{line}");

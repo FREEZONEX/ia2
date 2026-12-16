@@ -41,7 +41,7 @@ impl Scan<'_> {
 
         let connected = self.devices.len();
         for device in self.task.reconnect.take_devices() {
-            self.io.attach(device.name(), self.devices.len());
+            self.io.attach(device.as_ref(), self.devices.len());
             self.devices.push(device);
         }
         // Fence the whole group before dispatching any late attempts.

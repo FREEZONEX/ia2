@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type ReactNode } from "react"
+import { deviceProblem } from "@/lib/device-health"
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 
 import { Button } from "@/components/ui/button"
 import { EnumSelect } from "@/components/ui/enum-select"
@@ -28,28 +29,36 @@ export function ModbusTelemetry({ name }: { name: string }) {
     </div>
   }
   const diag = device.modbus
-  const healthy = device.healthy && diag?.connected !== false
+  const rejected = diag?.unconfirmed_outputs ?? 0
+  const problem = deviceProblem(device)
+  const healthy = !problem
   const errors = diag && Number(diag.transport_errors) + Number(diag.protocol_errors)
   const hasPoll = diag && Number(diag.poll_count) > 0
   return (
     <div className="flex flex-wrap items-center gap-x-5 gap-y-2 rounded border border-border bg-card px-3 py-2 text-xs tabular-nums">
       <strong className={cn("inline-flex items-center gap-1.5", healthy ? "text-highlight" : "text-destructive")}>
         <Activity className="size-4" />
-        {healthy ? "Link healthy" : diag?.connected === false ? "Disconnected" : "Link fault"}
+        {problem ?? "Link healthy"}
       </strong>
       {diag && <>
         <Metric label="Last good poll" value={hasPoll ? `${Number(diag.last_good_age_ms)} ms ago` : "—"} />
-        <Metric label="Poll avg / max" value={hasPoll ? `${diag.avg_rtt_ms.toFixed(1)} / ${diag.max_rtt_ms} ms` : "—"} />
+        <Metric label="Poll avg / max" value={hasPoll ? `${diag.avg_rtt_ms.toFixed(2)} / ${diag.max_rtt_ms.toFixed(2)} ms` : "—"} />
         <Metric label="Polls" value={Number(diag.poll_count).toLocaleString()} />
         <Metric label="Spans" value={diag.span_count} />
-        <Metric label="Writes" value={Number(diag.write_count).toLocaleString()} />
+        <Metric label="Write acks" value={Number(diag.write_count).toLocaleString()} />
         {Number(diag.coalesced_writes) > 0 && <Metric label="Coalesced" value={Number(diag.coalesced_writes).toLocaleString()} />}
         {Number(diag.poll_overruns) > 0 && <span className="text-warn">{Number(diag.poll_overruns)} poll overruns</span>}
         {!!errors && <span className="text-warn">
           Errors · {Number(diag.transport_errors)} transport / {Number(diag.protocol_errors)} protocol
         </span>}
         {diag.consecutive_failures > 0 && <span className="text-destructive">{diag.consecutive_failures} consecutive failures</span>}
-        {diag.last_error && <span className="basis-full break-words text-destructive">Last error · {diag.last_error}</span>}
+        {rejected > 0 && <span role="alert" className="basis-full break-words text-destructive">
+          {rejected} {rejected === 1 ? "output" : "outputs"} unconfirmed{diag.output_error && ` · ${diag.output_error}`}
+        </span>}
+        {diag.last_error && diag.last_error !== diag.output_error &&
+          <span className={cn("basis-full break-words", healthy ? "text-muted-foreground" : "text-destructive")}>
+            {healthy ? "Previous error" : "Last error"} · {diag.last_error}
+          </span>}
       </>}
     </div>
   )
@@ -109,25 +118,44 @@ export function ModbusProbe({
   const [kind, setKind] = useState<ModbusChannelKind>("holding_register")
   const [offset, setOffset] = useState("0")
   const [length, setLength] = useState("2")
-  const seq = useRef(0)
-  useEffect(() => () => { seq.current++ }, [])
+  const active = useRef<AbortController | null>(null)
+  const clear = useCallback(() => {
+    active.current?.abort()
+    active.current = null
+    setPending(false)
+    setSample(null)
+    setError(null)
+  }, [])
+  // Edits, changing station and closing the panel all invalidate the
+  // result. An in-flight response must never re-enable an old import.
+  useLayoutEffect(() => {
+    if (dirty || serialBusy) clear()
+    return () => active.current?.abort()
+  }, [dirty, serialBusy, clear])
 
   const address = Number(offset)
   const count = Number(length)
+  const limit = kind === "coil" || kind === "discrete_input" ? 2000 : 125
   const valid = /^\d+$/.test(offset) && /^\d+$/.test(length) &&
-    count >= 1 && count <= 120 && address + count <= 65536
+    count >= 1 && count <= limit && address + count <= 65536
   const reason = dirty ? "Save changes before probing." :
     serialBusy ? "A local program is running. Stop it before opening the serial port for a separate probe." : null
   const run = async (range: boolean) => {
     if (pending || reason || (range && !valid)) return
-    const id = ++seq.current
+    const request = new AbortController()
+    active.current = request
     setOpen(true)
     setPending(true)
     setError(null)
     setSample(null)
     try {
-      const response = await probeModbusDevice(device, range ? { kind, address, count } : {})
-      if (id !== seq.current) return
+      const response = await probeModbusDevice(device, range ? { kind, address, count } : {}, request.signal)
+      if (request.signal.aborted) return
+      if (range && response.ok && (response.channels.length !== count ||
+        response.channels.some((row, i) => row.kind !== kind || row.address !== address + i || row.error))) {
+        setError("The reply did not match the requested range. Read it again before adding channels.")
+        return
+      }
       const t = device.transport
       const endpoint = t.kind === "tcp" ? `${t.host}:${t.port}` : t.serial_device
       setSample({
@@ -137,15 +165,19 @@ export function ModbusProbe({
         time: new Date().toLocaleTimeString(),
       })
     } catch (err) {
-      if (id === seq.current) setError(err instanceof DocumentConflictError
+      if (!request.signal.aborted) setError(err instanceof DocumentConflictError
         ? "Device changed on disk. Reload it before probing."
         : String(err))
     } finally {
-      if (id === seq.current) setPending(false)
+      if (active.current === request) {
+        active.current = null
+        setPending(false)
+      }
     }
   }
 
-  const additions = sample && !dirty ? newInputs(sample, device.channels) : []
+  const additions = useMemo(() => sample && !reason ? newInputs(sample, device.channels) : [],
+    [sample, reason, device.channels])
   return (
     <>
       <SectionHeader title="Connection" action={
@@ -166,14 +198,15 @@ export function ModbusProbe({
             <span className="inline-flex items-center gap-2 font-medium">
               <Activity className="size-4 text-trend" /> Modbus probe · read-only
             </span>
-            <Button size="icon-xs" variant="ghost" aria-label="Close probe" onClick={() => setOpen(false)}>
+            <Button size="icon-xs" variant="ghost" aria-label="Close probe" onClick={() => { clear(); setOpen(false) }}>
               <X className="size-3.5" />
             </Button>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <EnumSelect<ModbusChannelKind>
+              aria-label="Probe area"
               value={kind}
-              onValueChange={setKind}
+              onValueChange={(v) => { clear(); setKind(v) }}
               options={[
                 { value: "holding_register", label: "Holding · FC03" },
                 { value: "input_register", label: "Input · FC04" },
@@ -184,21 +217,24 @@ export function ModbusProbe({
             />
             <label className="flex items-center gap-2">Offset (0-based)
               <Input aria-label="Probe address" inputMode="numeric" value={offset}
-                onChange={(e) => setOffset(e.target.value)} className="h-8 w-20 font-mono text-xs" />
+                onChange={(e) => { clear(); setOffset(e.target.value) }} className="h-8 w-20 font-mono text-xs" />
             </label>
             <label className="flex items-center gap-2">Count
               <Input aria-label="Probe count" inputMode="numeric" value={length}
-                onChange={(e) => setLength(e.target.value)} className="h-8 w-16 font-mono text-xs" />
+                onChange={(e) => { clear(); setLength(e.target.value) }} className="h-8 w-16 font-mono text-xs" />
             </label>
             <Button variant="primary" size="sm" disabled={pending || !!reason || !valid}
               onClick={() => void run(true)}>Read</Button>
-            {!valid && <span role="alert" className="text-destructive">Read 1–120 points within offsets 0–65535.</span>}
+            {!valid && <span role="alert" className="text-destructive">Read 1–{limit} points within offsets 0–65535.</span>}
           </div>
           {pending && <div role="status">Reading saved device…</div>}
           {error && <div role="alert" className="break-words text-destructive">{error}</div>}
           {sample && <ProbeResult sample={sample} />}
+          {sample?.range && sample.response.ok && !reason && additions.length < sample.requested && <div className="text-muted-foreground">
+            {sample.requested - additions.length} already configured · existing channels will be kept.
+          </div>}
           {additions.length > 0 && (
-            <Button variant="outline" size="xs" onClick={() => onAdd(additions)}>
+            <Button variant="outline" size="xs" onClick={() => { clear(); setOpen(false); onAdd(additions) }}>
               <Plus className="size-3" /> Add {additions.length} read-only {additions.length === 1 ? "channel" : "channels"} to draft
             </Button>
           )}
@@ -210,6 +246,10 @@ export function ModbusProbe({
 
 function ProbeResult({ sample }: { sample: Sample }) {
   const { response, requested, target, time } = sample
+  const [page, setPage] = useState(0)
+  const pageSize = 32
+  const start = page * pageSize
+  const rows = response.channels.slice(start, start + pageSize)
   const good = response.channels.filter((ch) => !ch.error).length
   const ok = response.ok && requested === good
   return (
@@ -220,11 +260,11 @@ function ProbeResult({ sample }: { sample: Sample }) {
           {requested ? `${good}/${requested} read` : ok ? "Device replied · No configured channels" : "Probe failed"}
         </span>
         <span className="font-mono">{target}</span>
-        <span>Sampled {time} · {response.rtt_ms} ms total</span>
+        <span>Sampled {time} · {response.rtt_ms === 0 ? "<1" : response.rtt_ms} ms total</span>
       </div>
       {response.error && <div className="break-words text-destructive">{response.error}</div>}
       {response.channels.length > 0 && (
-        <div className="max-h-60 overflow-auto rounded border border-border bg-background">
+        <div key={page} className="max-h-60 overflow-auto rounded border border-border bg-background">
           <table className="ia2-table w-full text-left text-xs">
             <thead className="sticky top-0 bg-secondary text-muted-foreground">
               <tr>
@@ -233,7 +273,7 @@ function ProbeResult({ sample }: { sample: Sample }) {
               </tr>
             </thead>
             <tbody className="font-mono">
-              {response.channels.map((ch, i) => (
+              {rows.map((ch, i) => (
                 <tr key={i} className="border-t border-border">
                   <td className="px-2 py-2">{ch.name}</td>
                   <td className="whitespace-nowrap px-2 py-2">{modbusArea[ch.kind]} {ch.address}</td>
@@ -246,6 +286,14 @@ function ProbeResult({ sample }: { sample: Sample }) {
               ))}
             </tbody>
           </table>
+        </div>
+      )}
+      {response.channels.length > pageSize && (
+        <div className="flex items-center justify-end gap-2 tabular-nums">
+          <Button variant="ghost" size="xs" disabled={page === 0} onClick={() => setPage(page - 1)}>Previous results</Button>
+          <span>{start + 1}–{start + rows.length} / {response.channels.length}</span>
+          <Button variant="ghost" size="xs" disabled={start + rows.length >= response.channels.length}
+            onClick={() => setPage(page + 1)}>Next results</Button>
         </div>
       )}
     </div>

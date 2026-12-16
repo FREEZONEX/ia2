@@ -48,7 +48,7 @@ import { LocalRunAction } from "./LocalRunAction"
  */
 export function TasksPane() {
   const { project, tasks, saveTasks, migrateTasks } = useRuntime()
-  const { draft, setDraft, dirty, conflict, reload } = useDocumentDraft(tasks, project?.name ?? "")
+  const { draft, setDraft, dirty, conflict, reload, save: saveDraft } = useDocumentDraft(tasks, project?.name ?? "", "the task schedule")
   const [migrating, setMigrating] = useState(false)
   const [migrationNote, setMigrationNote] = useState<string | null>(null)
   // Parser-driven list of every IEC POU declared anywhere in the project.
@@ -218,7 +218,7 @@ export function TasksPane() {
 
   return (
     <main className="ia2-pane">
-      <Header dirty={dirty} save={() => saveTasks(draft)}
+      <Header dirty={dirty} save={() => saveDraft(saveTasks)}
         reload={() => reload(fetchTasks)} conflict={conflict} />
 
       <div className="min-h-0 flex-1 space-y-6 overflow-auto px-4 pb-6 md:px-6">
@@ -346,7 +346,7 @@ function Header({ dirty, save, reload, conflict }: {
       description="Schedule programs and set their scan intervals"
       meta={dirty ? <span className="text-warn">Unsaved changes</span> : undefined}
       actions={<>
-        <DocumentReloadButton reload={reload} conflict={conflict} />
+        <DocumentReloadButton saving={pending !== null} reload={reload} conflict={conflict} />
         <Button size="sm" variant={dirty ? "primary" : "outline"} disabled={!dirty || pending !== null} onClick={() => void act("save")}>
           <Save className="size-4" /> {pending === "save" ? "Saving…" : "Save changes"}
         </Button>

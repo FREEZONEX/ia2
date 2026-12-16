@@ -240,15 +240,43 @@ fn inspect(
         RunTarget::Program { file, .. } => project::InputScope::Single(file),
     };
     let inputs = store.build_inputs(scope)?;
-    if !matches!(target, RunTarget::Scheduled) {
-        // An isolated PROGRAM can intentionally omit other instances' tags.
-        return assemble(store, target, inputs, cache);
-    }
     for issue in project::validate_devices(&inputs.devices) {
         findings.push(CheckDiagnostic::project(
             "device-validate",
             format!("device '{}': {}", issue.device, issue.message),
         ));
+    }
+    let scheduled = matches!(target, RunTarget::Scheduled);
+    if let RunTarget::Program { name, .. } = target {
+        if inputs.devices.is_empty() && inputs.iomap.mappings.is_empty() {
+            return assemble(store, target, inputs, cache);
+        }
+        // An ad-hoc VM has a single storage image. It must not merge
+        // several instances' commands or stop writes onto the same slot.
+        let instances = inputs
+            .tasks
+            .as_ref()
+            .map_or(&[][..], |t| t.programs.as_slice());
+        let mut owners = inputs
+            .iomap
+            .mappings
+            .iter()
+            .map(|m| &m.application)
+            .filter(|app| !app.is_empty());
+        let multiple_owners = owners.next().is_some_and(|first| {
+            let first = first.to_lowercase();
+            owners.any(|other| other.to_lowercase() != first)
+        });
+        if multiple_owners
+            || instances.len() > 1
+            || instances
+                .first()
+                .is_some_and(|pi| !pi.program.eq_ignore_ascii_case(name))
+        {
+            return Err(EngineError::Configuration(format!(
+                "cannot isolate PROGRAM '{name}' with I/O assigned to another instance. Run the project schedule from Tasks or use a device-free copy"
+            )));
+        }
     }
     let mappings = project::validate_iomap(&inputs.iomap, &inputs.devices);
     let plan = assemble(store, target, inputs, cache);
@@ -256,7 +284,7 @@ fn inspect(
         crate::runtime::validate_bindings(
             &unit.schedule.units,
             &unit.iomap.mappings,
-            &unit.alarms,
+            if scheduled { &unit.alarms } else { &[] },
             findings,
         );
     }

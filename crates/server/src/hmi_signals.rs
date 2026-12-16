@@ -23,21 +23,9 @@ pub(super) fn visit_programs(
         if project::is_library_slug(&pou.path) {
             continue;
         }
-        let declarations = if pou.language == project::PouLanguage::St {
-            ia2_engine::extract_program_variables(&pou.source)
-        } else {
-            ia2_engine::extract_pou_declarations(&pou.source, pou.language)
-                .into_iter()
-                .filter(|d| d.type_ == project::PouType::Program)
-                .map(|d| {
-                    (
-                        d.name,
-                        ia2_engine::extract_symbols(&pou.source, pou.language),
-                    )
-                })
-                .collect()
-        };
-        for (name, vars) in declarations {
+        for group in ia2_engine::extract_symbol_groups(&pou.source, pou.language) {
+            let Some(name) = group.program else { continue };
+            let vars = group.variables;
             // Before scheduling a program it can run under its own name.
             let draft = [name.as_str()];
             let instances = schedule

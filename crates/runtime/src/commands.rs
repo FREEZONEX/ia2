@@ -202,11 +202,8 @@ pub(crate) fn audit_outcome(
     }
 }
 
-/// Writes carry delivery state on top of the applied value. An undelivered
-/// write IS an applied write — the ring records what the VM took — so the
-/// distinction rides in the outcome text, where the trail shows the value
-/// never reached that device. Forces use [`audit_outcome`] directly; they
-/// pin a VM value and make no claim about the field.
+/// Record the applied VM value and any known delivery problem separately.
+/// Neither outcome confirms physical action.
 pub(crate) fn write_audit_outcome(
     requested: DebugValue,
     result: &Result<WriteOutcome, RuntimeWriteError>,
@@ -218,7 +215,7 @@ pub(crate) fn write_audit_outcome(
             match &o.undelivered_device {
                 Some(device) => (
                     applied,
-                    format!("{base}; not delivered to device '{device}' (link down)"),
+                    format!("{base}. Delivery to device '{device}' unconfirmed"),
                 ),
                 None => (applied, base),
             }
@@ -284,7 +281,7 @@ fn write_response(name: &str, outcome: &WriteOutcome) -> serde_json::Value {
         "value": outcome.value,
         "sample_after": outcome.sample_after,
         // Same contract as the IDE server's WriteVariableResponse: the write
-        // was applied, and this names the device it cannot currently reach.
+        // was applied, and this names an output device with a known delivery issue.
         "undelivered_device": outcome.undelivered_device,
     })
 }

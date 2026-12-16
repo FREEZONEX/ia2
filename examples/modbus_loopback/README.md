@@ -25,9 +25,10 @@ cp -R examples/modbus_loopback "$demo"
 ./bin/cs project open "$demo"
 ./bin/cs check hmi/flow
 ./bin/cs sim run "$demo/scenarios/track.toml"
+./bin/cs sim run "$demo/scenarios/limits.toml"
 ```
 
-场景先确认反馈有效，再启用回路。流量依次跟踪 72% 和 28%，每个阶段检查误差在满量程 ±0.5% 以内保持 500 ms。停用后，启用回读变为关、阀位回到零，流量衰减到 0.1% 以下。最后检查扫描看门狗未触发。场景结束时程序自动停止。
+`track.toml` 先确认反馈有效，再启用回路。流量依次跟踪 72% 和 28%，每个阶段检查误差在满量程 ±0.5% 以内保持 500 ms。停用后，启用回读变为关、阀位回到零，流量衰减到 0.1% 以下。最后检查扫描看门狗未触发。`limits.toml` 接着检查越界停用和恢复。设定为 101% 或 −1% 时，回读必须停用且阀位归零。在 100% 和 0% 两个边界，回路都能重新启用。每个场景结束时程序自动停止。
 
 ## 手动体验
 

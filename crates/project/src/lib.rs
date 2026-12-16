@@ -46,8 +46,8 @@ pub use alarm_check::{
     SUPERVISION_ALARM_ID, SUPERVISION_ALARM_PREFIX,
 };
 pub use device_check::{
-    duplicate_channel_names, pdi_bit_offset_problem, validate_devices, DeviceIssue,
-    MAX_PDI_BIT_OFFSET,
+    duplicate_channel_names, modbus_channel_issues, modbus_connection_issues,
+    pdi_bit_offset_problem, validate_devices, DeviceIssue, MAX_PDI_BIT_OFFSET,
 };
 pub use errors::StoreError;
 pub use fbd::{

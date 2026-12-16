@@ -1,3 +1,4 @@
+import { variableKey } from "@/lib/snapshot-variable"
 import type { Device } from "@/types/generated/Device"
 import type { Mapping } from "@/types/generated/Mapping"
 import type { ModbusChannel } from "@/types/generated/ModbusChannel"
@@ -141,9 +142,15 @@ export function buildDeviceGroups(
 
 export type WiringProblem = { severity: "error" | "warning"; message: string }
 
+// In a single-instance run a legacy application label still resolves
+// to that one slot, including when checking for duplicate input sources.
+export function mappedSlot(applications: string[], app: string, variable: string) {
+  return variableKey(applications.length === 1 || !app ? variable : `${app}.${variable}`)
+}
+
 /** Draft feedback only. The server's project validator remains authoritative.
  * Keep unknown EtherCAT channels editable (they may be virtual gear routes). */
-export function inspectWiring(devices: Device[], mappings: Mapping[]) {
+export function inspectWiring(devices: Device[], mappings: Mapping[], applications: string[] = []) {
   const groups = buildDeviceGroups(devices, [])
   const byDevice = new Map(groups.map((g) => [g.name, g]))
   const channels = new Map(groups.flatMap((g) =>
@@ -159,14 +166,25 @@ export function inspectWiring(devices: Device[], mappings: Mapping[]) {
   }
 
   const problems = new Map<number, WiringProblem>()
+  const seen = new Map<string, number>()
   mappings.forEach((m, i) => {
     const key = chPortKey(m.device, m.channel)
     const channel = channels.get(key)
     const group = byDevice.get(m.device)
     const outputs = writers.get(key)
     const error = (message: string) => problems.set(i, { severity: "error", message })
+    const slot = mappedSlot(applications, m.application, m.variable)
+    const route = m.direction === "input" ? `input:${slot}` : `output:${slot}:${key}`
+    const first = seen.get(route)
+    if (first == null && m.variable && m.device && m.channel) seen.set(route, i)
     if (!m.application || !m.variable.trim() || !m.device || !m.channel.trim()) {
       problems.set(i, { severity: "warning", message: "Choose a variable and a device channel." })
+    } else if (first != null) {
+      error(m.direction === "input"
+        ? `Input already assigned on row ${first + 1}. Keep one source per variable.`
+        : `Duplicate output mapping. See row ${first + 1}.`)
+    } else if (applications.length > 1 && !applications.some((name) => name.toLowerCase() === m.application.toLowerCase())) {
+      error("Instance not found. Choose a scheduled instance from the list.")
     } else if (!group || (!channel && group.protocol !== "ethercat")) {
       error("Channel not found. Check the device and channel name.")
     } else if (m.direction === "output" && channel?.readOnly) {

@@ -53,6 +53,11 @@ for guide in AGENTS.md README.md; do
 done
 pass "agent instructions match the native Rust workspace"
 
+for guide in "$REPO_ROOT/README.md" "$REPO_ROOT/scripts/install-skill.sh" \
+             "$SKILL_SRC/SKILL.md" "$SKILL_SRC/checklists/first-contact.md"; do
+  grep -Fq 'https://github.com/FREEZONEX/ia2' "$guide" \
+    || fail "$guide must point to the current IA2 repository"
+done
 bash -n "$REPO_ROOT/scripts/install-skill.sh"
 tmp_root="$(mktemp -d "${TMPDIR:-/tmp}/ia2-agent-adaptation.XXXXXX")"
 trap 'rm -rf "$tmp_root"' EXIT

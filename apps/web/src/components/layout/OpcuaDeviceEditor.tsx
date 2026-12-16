@@ -33,7 +33,7 @@ const OPCUA_DATA_TYPES: { value: OpcuaDataType; label: string }[] = [
 ]
 
 export function OpcuaDeviceEditor({ device, onSave, link }: DeviceEditorProps) {
-  const { draft, setDraft, dirty, reload, conflict } = useDeviceDraft(device)
+  const { draft, setDraft, dirty, reload, conflict, save } = useDeviceDraft(device)
   if (draft.protocol !== "opcua") return null
 
   const update = (patch: Partial<typeof draft>) =>
@@ -97,7 +97,7 @@ export function OpcuaDeviceEditor({ device, onSave, link }: DeviceEditorProps) {
         name={device.name}
         protocol="OPC UA"
         dirty={dirty}
-        onSave={() => onSave(draft)}
+        onSave={() => save(onSave)}
         reload={reload}
         conflict={conflict}
       />

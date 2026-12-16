@@ -35,7 +35,7 @@ const CANOPEN_DATA_TYPES: { value: CanopenDataType; label: string }[] = [
 type TransportKind = "sdo" | "tpdo" | "rpdo"
 
 export function CanopenDeviceEditor({ device, onSave, link }: DeviceEditorProps) {
-  const { draft, setDraft, dirty, reload, conflict } = useDeviceDraft(device)
+  const { draft, setDraft, dirty, reload, conflict, save } = useDeviceDraft(device)
   if (draft.protocol !== "canopen") return null
 
   const update = (patch: Partial<typeof draft>) =>
@@ -83,7 +83,7 @@ export function CanopenDeviceEditor({ device, onSave, link }: DeviceEditorProps)
         name={device.name}
         protocol="CANopen"
         dirty={dirty}
-        onSave={() => onSave(draft)}
+        onSave={() => save(onSave)}
         reload={reload}
         conflict={conflict}
       />

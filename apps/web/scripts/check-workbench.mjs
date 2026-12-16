@@ -122,8 +122,22 @@ try {
   await page.goto(origin)
   const endpoint = origin.replace('http:', 'ws:') + '/api/lsp?project=sim_smoke'
   const checkLsp = observeEditorLsp(page, endpoint)
-  await page.getByRole('button', {name: 'sim_smoke', exact: true}).click()
+  // Let the real project_opened event reach both pickers before the POST
+  // response. Only the initiating window should select the project.
+  const picker = await browser.newPage()
+  await picker.goto(origin)
+  const choice = { name: 'sim_smoke', exact: true }
+  await picker.getByRole('button', choice).waitFor()
+  await page.route('**/api/projects/open', async route => {
+    const response = await route.fetch()
+    await delay(250)
+    await route.fulfill({ response })
+  }, { times: 1 })
+  await page.getByRole('button', choice).click()
   await button('Expand Monitor').waitFor()
+  assert.equal(new URL(page.url()).searchParams.get('project'), 'sim_smoke')
+  assert.ok(await picker.getByRole('button', choice).isVisible(), 'second picker switched projects')
+  await picker.close()
   await checkLsp()
   await checkSavedWorkspace(page, 'sim_smoke', target, implementation)
   const sourceFile = join(project, 'pous/main.st')

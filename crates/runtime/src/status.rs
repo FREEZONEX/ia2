@@ -17,11 +17,8 @@ pub(super) struct Health {
     status: &'static str,
     uptime_secs: u64,
     scan_count: u64,
-    /// `true` only when every configured device's transport is live.
-    /// `false` means at least one device failed to connect or its
-    /// background link is down — input variables from that device are
-    /// frozen at last-known values, even though `scan_count` keeps
-    /// climbing and `/status` keeps serving snapshots.
+    /// Aggregate device health, independent of HTTP liveness. A rejected
+    /// write alone can make this false even while inputs remain current.
     fieldbus_healthy: bool,
     /// Per-device breakdown behind `fieldbus_healthy`.
     devices: Vec<DeviceHealth>,
@@ -140,9 +137,8 @@ struct Status<'a, R> {
     /// PROGRAM instances scheduled by the project's tasks.toml.
     program_instances: &'a [String],
     devices: &'a [String],
-    /// Live transport health per configured device. A `healthy: false`
-    /// entry means that device's input variables in `last_snapshot` are
-    /// frozen at last-known values (link down or connect failed).
+    /// Live device health. Use the per-input stale flag in last_snapshot
+    /// to distinguish acquisition problems from unconfirmed outputs.
     device_health: Vec<DeviceHealth>,
     /// Normal output publication is inhibited until this run is restarted.
     /// The VM may keep computing; safe-value attempts are reported separately

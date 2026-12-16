@@ -534,15 +534,13 @@ run clears the old receipt. A stopped run has no live outputs to inspect.
 
 Before writing, the canvas reads the host's current runtime status (2-second
 request deadline) and requires a running, unpaused, fault-free runtime. Device
-health is deliberately NOT part of that gate: it belongs to one device, not to
-the runtime, and the canvas cannot tell which device carries the variable — the
-standalone panel has no iomap at all. Refusing on any unhealthy device took away
-every control on the screen, a configured Stop included, because an unrelated
-island dropped, and no coupling declaration exists anywhere in the schema that
-could honestly narrow that. The runtime scopes it instead: it knows the Output
-mapping, applies the write, and returns `undelivered_device` when that
-variable's own device cannot carry the value out. The canvas reports that
-caveat — applied, not delivered — and never retries. The standalone panel maps `watchdog_tripped` to an output-lock
+health is scoped to the output mapping. An unrelated device problem
+leaves other controls available. A VM write receipt may name an affected
+adapter in `undelivered_device`. Both hosts show delivery as unconfirmed
+and never retry for the operator. Verify feedback separately. The
+`CHECK I/O` badge and alarm bar distinguish a disconnected Modbus adapter,
+stale inputs and unconfirmed outputs when diagnostics are available.
+The standalone panel maps `watchdog_tripped` to an output-lock
 fault just as the IDE does, even when scan counts continue advancing. When the edge's
 `snapshot_tap` says its snapshot task has stopped, is stuck, or faulted within the
 last 10 s, the header shows an `ALARMS OFF` chip and the alarm bar reads

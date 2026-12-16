@@ -251,10 +251,12 @@ fn check_channel(index: usize, mapping: &Mapping, device: &Device, issues: &mut 
                 unknown_channel(issues);
                 return;
             };
-            if matches!(
-                ch.kind,
-                ModbusChannelKind::Coil | ModbusChannelKind::DiscreteInput
-            ) {
+            if ch.bit.is_some()
+                || matches!(
+                    ch.kind,
+                    ModbusChannelKind::Coil | ModbusChannelKind::DiscreteInput
+                )
+            {
                 warn_range_on_bool_channel(index, mapping, issues);
             }
             // Every Modbus kind is readable (FC 1/2/3/4), so Input is
@@ -514,11 +516,18 @@ fn check_input_only_writable_modbus(
                 ModbusChannelKind::Coil | ModbusChannelKind::HoldingRegister
             )
         {
+            let action = match ch.failsafe {
+                Some(crate::ModbusFailsafe::Hold) => continue,
+                Some(crate::ModbusFailsafe::Value { value }) => {
+                    format!("will request value {value}")
+                }
+                _ => "will write zeros to it".into(),
+            };
             issues.push(warning(
                 index,
                 format!(
                     "channel '{ch}' on Modbus device '{dev}' is only read (Input) but still \
-                     marked access=write — the shutdown failsafe will write zeros to it; if it \
+                     marked access=write — the shutdown failsafe {action}; if it \
                      is a measurement register, set access = \"read\"",
                     ch = m.channel,
                     dev = m.device

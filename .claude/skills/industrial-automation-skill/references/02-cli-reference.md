@@ -198,6 +198,24 @@ from that server's `/health`, only on a temporary loopback project.
 An empty address means the demo is disabled or unavailable. Earlier
 versions echoed the configured value even when binding failed.
 
+`cs api POST /api/devices/<name>/modbus-probe --from -` uses the saved
+configuration. Send `{}` for configured channels, or send both `kind` and
+zero-based `address` with an optional `count` (default 1, maximum 125
+registers or 2000 bits). Do not send null fields. HTTP 400/422 means
+correct the input, 412 means re-read the saved version and 409 on RTU
+means wait for exclusive access. Read `ok` and channel errors on HTTP 200.
+Use only an authorized target. For the local example use the private port.
+
+Get the `program` from `cs get project/variables` and match it to an
+instance in `cs get tasks`. A POU file may contain multiple PROGRAMs.
+Use the full schedule when configuring I/O for multiple instances.
+Isolated runs with ambiguous I/O are rejected before a device opens.
+`cs runtime status` shows fractional poll durations, time since the last
+good read, nonzero poll overruns and current
+`unconfirmed_outputs` and `output_error` separately from the last error.
+Only a successful replacement on the affected channel clears a write
+failure. Check the input's `stale` flag independently.
+
 Pin `IA2_PROJECT` or use `cs --project NAME`. In local status, compare
 `running_project` with the selected `project` before acting. The IDE has one
 global run slot. A mismatched explicit project gets HTTP 409 on debug
@@ -473,10 +491,9 @@ cs deploy <edge> [--if-match @edge.etag]  # tar → ssh → versioned extract �
 cs probe <edge>         # reachability; exit 0/1
 ```
 
-`probe` distinguishes *reachable* from *working*. A runtime whose fieldbus
-is down still answers `/health`, so it prints `⚠ … reachable` plus a
-`fieldbus DEGRADED — N down (inputs frozen, outputs dropped): <names>`
-line. **Exit code stays 0** — the edge IS reachable — so scripts that
+`probe` distinguishes *reachable* from *working*. A runtime with an I/O failure can still answer `/health`.
+The CLI prints `⚠ … reachable` and `fieldbus DEGRADED — N affected · <names>`.
+Check for a rejected output as well as a lost connection. **Exit code stays 0** — the edge IS reachable — so scripts that
 gate on health must read `fieldbus_healthy` / `unhealthy_devices` from
 `cs probe --json`, not the exit status. Same data on
 `/api/runtime/status`'s `device_health` for a locally-running program.

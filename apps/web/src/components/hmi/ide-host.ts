@@ -1,3 +1,4 @@
+import { deviceProblems } from "@/lib/device-health"
 import {
   ackRuntimeAlarm, apiFetch, currentProject, fetchHmi, fetchRuntimeAlarms,
   fetchRuntimeHistory, fetchRuntimeStatus, writeVariable,
@@ -88,7 +89,7 @@ export function ideHmiHost(
         alarm: [projectRuntimeError(s), latch].filter(Boolean).join(". ") || null,
         mode: s.mode?.kind,
         scanPeriodMs: s.scan_period_ms,
-        unhealthyDevices: s.device_health.filter(d => !d.healthy).map(d => d.name),
+        unhealthyDevices: deviceProblems(s.device_health),
       }
     },
     history: async (vars, opts) => {

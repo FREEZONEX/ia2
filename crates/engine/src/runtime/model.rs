@@ -127,11 +127,9 @@ pub struct DeviceReport {
     pub slaves: Vec<DiscoveredSlave>,
 }
 
-/// Live transport health of one configured device, refreshed by the scan
-/// loop every round from [`iocore::IoDevice::is_healthy`]. This is the monitor-layer
-/// consumer that flag was designed for: while a device's background link is
-/// down its inputs keep serving the last-known mirror, and nothing in the
-/// variable values themselves reveals that — only this flag does.
+/// Aggregate adapter health for the local IDE and remote runtime.
+/// Inspect input quality and protocol diagnostics separately.
+///
 ///
 /// Devices that failed the initial connect appear here too, initially
 /// `healthy: false`, so a project configured for a device that never came
@@ -143,9 +141,8 @@ pub struct DeviceReport {
 #[ts(export)]
 pub struct DeviceHealth {
     pub name: String,
-    /// `true` = transport believed good, variable values are live.
-    /// `false` = connect failed, link down, or a cycle handoff fault; input
-    /// variables are frozen at last-known values.
+    /// Connection, transfer, cycle handoff or output faults can make this
+    /// false. Read the mapped input's stale flag for acquisition quality.
     pub healthy: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -157,7 +154,7 @@ pub struct DeviceHealth {
 
 pub use project::Device as DeviceSpec;
 
-/// Receipt for a write applied to VM memory. A disconnected adapter is
+/// Receipt for a write applied to VM memory. An affected adapter is
 /// reported separately. Even a healthy transport cannot prove that an
 /// output reached its device or that a physical action took place.
 #[derive(Debug, Clone, PartialEq, Eq)]

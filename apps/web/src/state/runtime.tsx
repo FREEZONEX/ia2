@@ -71,17 +71,18 @@ import {
   withDocumentVersion,
 } from "@/lib/api"
 
-import { useDiscardChanges } from "@/lib/use-discard-changes"
+import { DraftContext, useDiscardChanges } from "@/lib/use-discard-changes"
 import { useExternalChangePrompt } from "@/lib/use-external-change"
 
 export type View = "app" | "device" | "iomap" | "edge" | "tasks" | "hmi"
 
 /** Select the project before the next API request reads its routing header.
  * Creating and opening must both replace a previous window's selector. */
-function selectWindowProject(name: string): void {
+function selectWindowProject(name: string | null): void {
   if (typeof window === "undefined") return
   const url = new URL(window.location.href)
-  url.searchParams.set("project", name)
+  if (name) url.searchParams.set("project", name)
+  else url.searchParams.delete("project")
   window.history.replaceState(null, "", url.toString())
 }
 
@@ -354,7 +355,6 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     setReveal(null)
     updateSource(text)
   }, [updateSource])
-  const { confirmDiscard, discardDialog } = useDiscardChanges(!!currentPou && source !== currentPou.source)
   const { askExternalChange, externalChangeDialog } = useExternalChangePrompt()
   // What another writer left on disk while this buffer was dirty. Kept raw
   // and compared against the base on every render, so this window's own
@@ -371,6 +371,8 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   // Unified navigation token across POU / Device / Edge / HMI / IO Map / Tasks
   // so an earlier slow fetch can never jump the center pane over a newer click.
   const navSeqRef = useRef(0)
+  const { confirmDiscard, discardDialog, reportDraft, form } =
+    useDiscardChanges(!!currentPou && source !== currentPou.source, navSeqRef)
   // Serializes overlapping saveCurrentBuffer calls (e.g. rapid Cmd+S or Save+Run).
   const saveInFlightRef = useRef<Promise<"saved" | "cancelled" | "conflict"> | null>(null)
   const iomapRevisionRef = useRef(0)
@@ -446,8 +448,13 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     setTasks({ tasks: [], programs: [] })
   }, [finishOpeningPou])
 
-  const clearProjectState = useCallback(() => {
+  const windowRevision = useRef(0)
+  const refreshProjectInFlight = useRef<{ project: string; promise: Promise<void> } | null>(null)
+  const clearProjectState = useCallback((next: string | null = null) => {
+    ++windowRevision.current
     ++attachmentRevision.current
+    refreshProjectInFlight.current = null
+    selectWindowProject(next)
     clearEditorState()
     displayedProjectRef.current = null
     setProject(null)
@@ -529,41 +536,6 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
 
   // ---------------- Bootstrap ----------------
 
-  const refreshProjectInFlight = useRef<{ project: string | null; promise: Promise<void> } | null>(null)
-  const refreshProject = useCallback(async () => {
-    const targetProject = currentProject() ?? displayedProjectRef.current
-    if (
-      refreshProjectInFlight.current &&
-      refreshProjectInFlight.current.project === targetProject
-    ) {
-      return refreshProjectInFlight.current.promise
-    }
-    let p: Promise<void> | undefined
-    p = (async () => {
-      try {
-        const tree = await fetchProject()
-        // Ignore stale refresh if the window switched to another project while in flight.
-        const nowProject = currentProject() ?? displayedProjectRef.current
-        if (targetProject && nowProject && targetProject !== nowProject) return
-        setProject(tree)
-        setProjectEpoch((e) => e + 1)
-        const cur = currentPouRef.current
-        if (tree && cur && !tree.pous.some((pou) => pou.path === cur.path)) {
-          setCurrentPou(null)
-          setSource("")
-        }
-      } catch (e) {
-        setError(String(e))
-      } finally {
-        if (refreshProjectInFlight.current?.promise === p) {
-          refreshProjectInFlight.current = null
-        }
-      }
-    })()
-    refreshProjectInFlight.current = { project: targetProject, promise: p }
-    return p
-  }, [])
-
   const refreshProjects = useCallback(async () => {
     const request = ++listRequest.current
     try {
@@ -576,27 +548,73 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
+  const refreshProject = useCallback(async () => {
+    // Only a window already displaying a project may refresh its tree.
+    // A picker must not adopt the server's active-project fallback.
+    const targetProject = displayedProjectRef.current
+    if (!targetProject) return
+    if (
+      refreshProjectInFlight.current &&
+      refreshProjectInFlight.current.project === targetProject
+    ) {
+      return refreshProjectInFlight.current.promise
+    }
+    let p: Promise<void> | undefined
+    p = (async () => {
+      try {
+        const tree = await fetchProject(targetProject)
+        // A close and reopen can select a new copy with the same name.
+        if (refreshProjectInFlight.current?.promise !== p || targetProject !== displayedProjectRef.current) return
+        if (!tree) {
+          clearProjectState()
+          await refreshProjects()
+          return
+        }
+        setProject(tree)
+        setProjectEpoch((e) => e + 1)
+        const cur = currentPouRef.current
+        if (cur && !tree.pous.some((pou) => pou.path === cur.path)) {
+          setCurrentPou(null)
+          setSource("")
+        }
+      } catch (e) {
+        if (refreshProjectInFlight.current?.promise === p) setError(String(e))
+      } finally {
+        if (refreshProjectInFlight.current?.promise === p) {
+          refreshProjectInFlight.current = null
+        }
+      }
+    })()
+    refreshProjectInFlight.current = { project: targetProject, promise: p }
+    return p
+  }, [clearProjectState, refreshProjects])
+
   // Initial fetch.
   useEffect(() => {
+    let cancelled = false
     ;(async () => {
       let loadedProject = false
       try {
         const tree = await fetchProject()
+        if (cancelled) return
         loadedProject = true
         // Pin a window opened at / before another client can change the
         // server's active-project fallback for subsequent requests.
         if (tree && !currentProject()) selectWindowProject(tree.name)
         setProject(tree)
         if (!tree) {
+          if (currentProject()) selectWindowProject(null)
           await refreshProjects()
         }
       } catch (e) {
+        if (cancelled) return
         if (!loadedProject) setProjectListError(String(e))
         setError(String(e))
       } finally {
-        setProjectLoading(false)
+        if (!cancelled) setProjectLoading(false)
       }
     })()
+    return () => { cancelled = true }
   }, [refreshProjects])
 
   // Auto-select the first POU when a project loads and nothing is open yet.
@@ -612,15 +630,23 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!project) return
     let cancelled = false
+    const mapRev = ++iomapRevisionRef.current
+    const taskRev = ++tasksRevisionRef.current
     void Promise.all([fetchIomap(), fetchTasks()]).then(([map, schedule]) => {
       if (cancelled) return
-      setIomap(map)
-      setTasks(schedule)
+      if (mapRev === iomapRevisionRef.current) setIomap(map)
+      if (taskRev === tasksRevisionRef.current) setTasks(schedule)
     }).catch((e) => { if (!cancelled) setError(String(e)) })
     return () => { cancelled = true }
   }, [project])
 
   const onMutation = useCallback((event: MutationEvent) => {
+    // The server can send project_opened before POST /projects/open
+    // returns. Auto-selecting a POU here would cancel the user's navigation.
+    if (!displayedProjectRef.current) {
+      if (event.topic === Topic.PROJECT_META) void refreshProjects()
+      return
+    }
     handleMutationEvent(event, currentPouRef, sourceRef, selectPouRef, displayedProjectRef.current, () => {
       clearProjectState()
       void refreshProjects()
@@ -700,7 +726,8 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         // A start can land in the gap between the initial GET and SSE open.
         reconcile()
       }
-      if (!attached && openedOnce) {
+      if (!attached && openedOnce && !displayedProjectRef.current) void refreshProjects()
+      if (!attached && openedOnce && displayedProjectRef.current) {
         void refreshProjectRef.current()
         const ioRev = ++iomapRevisionRef.current
         void fetchIomap()
@@ -807,7 +834,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       liveFeedStore.setConnected(false)
       liveFeedStore.setSnapshot(null)
     }
-  }, [attached, onMutation, checkAttachment, fullSnapshots])
+  }, [attached, onMutation, checkAttachment, fullSnapshots, refreshProjects])
 
   // Secondary local /api/events subscription ONLY while attached to a remote
   // edge (when the primary stream above is repointed at the edge runtime).
@@ -1015,15 +1042,16 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
 
   const createProject = useCallback(async (name: string): Promise<boolean> => {
     if (!await confirmDiscard()) return false
+    const navSeq = ++navSeqRef.current
     setError(null)
     try {
       const info = await apiCreateProject(name)
       const tree = await fetchProject(info.name)
       if (!tree) throw new Error("Project closed before it could be opened.")
+      if (navSeq !== navSeqRef.current) return false
       // Switch the transport, project header and rendered tree together.
       if (attached) void releaseAttachment(attached).catch(() => {})
-      clearProjectState()
-      selectWindowProject(info.name)
+      clearProjectState(info.name)
       setProject(tree)
       return true
     } catch (e) {
@@ -1034,15 +1062,16 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
 
   const openProject = useCallback(async (path: string): Promise<boolean> => {
     if (!await confirmDiscard()) return false
+    const navSeq = ++navSeqRef.current
     setError(null)
     try {
       const info = await apiOpenProject(path)
       const tree = await fetchProject(info.name)
       if (!tree) throw new Error("Project closed before it could be opened.")
+      if (navSeq !== navSeqRef.current) return false
       // Switch the transport, project header and rendered tree together.
       if (attached) void releaseAttachment(attached).catch(() => {})
-      clearProjectState()
-      selectWindowProject(info.name)
+      clearProjectState(info.name)
       setProject(tree)
       return true
     } catch (e) {
@@ -1055,7 +1084,10 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     if (!await confirmDiscard()) return
     setError(null)
     try {
+      const revision = windowRevision.current
       await apiCloseProject()
+      // A close event may have arrived and the user opened a second copy.
+      if (revision !== windowRevision.current) return
       clearProjectState()
       await refreshProjects()
     } catch (e) {
@@ -1067,6 +1099,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
 
   const selectPou = useCallback(async (path: string, target?: PouTarget) => {
     const same = currentPouRef.current?.path === path
+    if (same && form.current && !await confirmDiscard("form")) return
     if (same && !target) {
       ++navSeqRef.current
       if (openingPou.current && openingPou.current.path !== path) {
@@ -1114,15 +1147,17 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         if (navSeq === navSeqRef.current) setError(String(e))
       }
     }
-  }, [confirmDiscard, beginOpeningPou, finishOpeningPou, setSource])
+  }, [confirmDiscard, beginOpeningPou, finishOpeningPou, setSource, form])
 
   // Mirror selectPou into the ref so the SSE Mutation handler (which
   // lives outside React's render scope) can call the latest version.
   useEffect(() => {
-    selectPouRef.current = selectPou
-  }, [selectPou])
+    selectPouRef.current = (path) => form.current ? Promise.resolve() : selectPou(path)
+  }, [selectPou, form])
 
   const selectDevice = useCallback(async (name: string) => {
+    if (view === "device" && currentDevice?.name === name) { ++navSeqRef.current; return }
+    if (form.current && !await confirmDiscard("form")) return
     const navSeq = ++navSeqRef.current
     setError(null)
     try {
@@ -1133,16 +1168,19 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     } catch (e) {
       if (navSeq === navSeqRef.current) setError(String(e))
     }
-  }, [])
+  }, [confirmDiscard, form, view, currentDevice?.name])
 
   const selectHmi = useCallback(async (path: string) => {
+    if (form.current && !await confirmDiscard("form")) return
     ++navSeqRef.current
     setError(null)
     setCurrentHmi(path)
     setView("hmi")
-  }, [])
+  }, [confirmDiscard, form])
 
   const selectEdge = useCallback(async (name: string) => {
+    if (view === "edge" && currentEdge?.name === name) { ++navSeqRef.current; return }
+    if (form.current && !await confirmDiscard("form")) return
     const navSeq = ++navSeqRef.current
     setError(null)
     try {
@@ -1153,9 +1191,11 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     } catch (e) {
       if (navSeq === navSeqRef.current) setError(String(e))
     }
-  }, [])
+  }, [confirmDiscard, form, view, currentEdge?.name])
 
   const openIoMap = useCallback(async () => {
+    if (view === "iomap") { ++navSeqRef.current; return }
+    if (form.current && !await confirmDiscard("form")) return
     const navSeq = ++navSeqRef.current
     setError(null)
     try {
@@ -1167,13 +1207,15 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     } catch (e) {
       if (navSeq === navSeqRef.current) setError(String(e))
     }
-  }, [])
+  }, [confirmDiscard, form, view])
 
   const openTasks = useCallback(async () => {
+    if (view === "tasks") { ++navSeqRef.current; return }
+    if (form.current && !await confirmDiscard("form")) return
     ++navSeqRef.current
     setError(null)
     setView("tasks")
-  }, [])
+  }, [confirmDiscard, form, view])
 
   const saveDevice = useCallback(
     async (device: Device) => {
@@ -1182,7 +1224,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         const owner = currentProject()
         const saved = await apiUpdateDevice(device.name, device)
         if (owner !== currentProject() || owner !== displayedProjectRef.current) return
-        setCurrentDevice(withDocumentVersion(device, saved))
+        setCurrentDevice((cur) => cur?.name === device.name ? withDocumentVersion(device, saved) : cur)
         await refreshProject()
       } catch (e) {
         setError(String(e))
@@ -1199,6 +1241,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         const owner = currentProject()
         const saved = await apiUpdateIomap(next)
         if (owner !== currentProject() || owner !== displayedProjectRef.current) return
+        ++iomapRevisionRef.current
         setIomap(withDocumentVersion(next, saved))
         await refreshProject()
       } catch (e) {
@@ -1216,6 +1259,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         const owner = currentProject()
         const saved = await apiUpdateTasks(next)
         if (owner !== currentProject() || owner !== displayedProjectRef.current) return
+        ++tasksRevisionRef.current
         setTasks(withDocumentVersion(next, saved))
         await refreshProject()
       } catch (e) {
@@ -1299,12 +1343,14 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       language: PouLanguage = "st",
     ): Promise<boolean> => {
       if (!await confirmDiscard()) return false
+      const navSeq = ++navSeqRef.current
       const selection = beginOpeningPou(path)
       setError(null)
       try {
         const pou = await apiCreatePou(path, type_, language)
         await refreshProject()
         if (selection !== pouSelectionRef.current) return true
+        if (navSeq !== navSeqRef.current) { finishOpeningPou(); return true }
         setCurrentPou(pou)
         setSource(pou.source)
         setView("app")
@@ -1339,10 +1385,13 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
 
   const createDevice = useCallback(
     async (name: string, protocol: Protocol): Promise<boolean> => {
+      if (form.current && !await confirmDiscard("form")) return false
+      const navSeq = ++navSeqRef.current
       setError(null)
       try {
         const device = await apiCreateDevice(name, protocol)
         await refreshProject()
+        if (navSeq !== navSeqRef.current) return true
         setCurrentDevice(device)
         setView("device")
         return true
@@ -1351,7 +1400,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         return false
       }
     },
-    [refreshProject],
+    [refreshProject, confirmDiscard, form],
   )
 
   const deleteDevice = useCallback(
@@ -1402,10 +1451,13 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
 
   const createEdgeAction = useCallback(
     async (name: string, host: string): Promise<boolean> => {
+      if (form.current && !await confirmDiscard("form")) return false
+      const navSeq = ++navSeqRef.current
       setError(null)
       try {
         const edge = await apiCreateEdge(name, host)
         await refreshProject()
+        if (navSeq !== navSeqRef.current) return true
         setCurrentEdge(edge)
         setView("edge")
         return true
@@ -1414,7 +1466,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         return false
       }
     },
-    [refreshProject],
+    [refreshProject, confirmDiscard, form],
   )
 
   const deleteEdgeAction = useCallback(
@@ -1436,8 +1488,10 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     async (edge: Edge) => {
       setError(null)
       try {
+        const owner = currentProject()
         const saved = await apiUpdateEdge(edge.name, edge)
-        setCurrentEdge(withDocumentVersion(edge, saved))
+        if (owner !== currentProject() || owner !== displayedProjectRef.current) return
+        setCurrentEdge((cur) => cur?.name === edge.name ? withDocumentVersion(edge, saved) : cur)
         await refreshProject()
       } catch (e) {
         setError(String(e))
@@ -1514,9 +1568,16 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const run = useCallback(
     async (program?: string, file_path?: string) => {
       const revision = ++startRevision.current
+      if (form.current) {
+        setError("Save or reload " + form.current + " before running. Run uses the files on disk.")
+        return
+      }
       const owner = currentProject()
       const local = reconcileLocal.current
-      if (!local || !owner || owner !== displayedProjectRef.current) return
+      if (!local || !owner || owner !== displayedProjectRef.current) {
+        setError("Run cancelled. Reopen the intended local project before running.")
+        return
+      }
       setError(null)
       try {
         // Save the currently-open POU first if it's dirty — the runtime
@@ -1535,6 +1596,10 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         // A Stop, attachment or project switch while saving cancels Run.
         if (revision !== startRevision.current || local !== reconcileLocal.current ||
           owner !== currentProject() || owner !== displayedProjectRef.current) return
+        if (form.current) {
+          setError("The configuration changed while saving. Review it before running.")
+          return
+        }
         await runProgram(program, file_path)
         // A successful start may already have faulted by the time this
         // response arrives. Re-read the installed slot, including if SSE
@@ -1544,7 +1609,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         setError(String(e))
       }
     },
-    [currentPou, source, saveCurrentBuffer],
+    [currentPou, source, saveCurrentBuffer, form],
   )
 
   const stop = useCallback(async () => {
@@ -1686,7 +1751,10 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     ],
   )
 
-  return <Ctx.Provider value={value}>{children}{discardDialog}{externalChangeDialog}</Ctx.Provider>
+  return <Ctx.Provider value={value}>
+    <DraftContext.Provider value={reportDraft}>{children}</DraftContext.Provider>
+    {discardDialog}{externalChangeDialog}
+  </Ctx.Provider>
 }
 
 export function useRuntime() {

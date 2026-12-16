@@ -29,11 +29,18 @@ pub struct ModbusDiagnostics {
     pub span_count: u16,
     pub poll_count: u64,
     pub poll_overruns: u64,
-    pub last_poll_ms: u32,
+    pub last_poll_ms: f32,
     pub avg_rtt_ms: f32,
-    pub max_rtt_ms: u32,
+    pub max_rtt_ms: f32,
     pub last_good_age_ms: u64,
     pub write_count: u64,
+    /// Outputs still waiting for a matching success after a rejection or
+    /// transport failure. Successful polls cannot clear this count.
+    #[serde(default)]
+    pub unconfirmed_outputs: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub output_error: Option<String>,
     pub coalesced_writes: u64,
     pub transport_errors: u64,
     pub protocol_errors: u64,
@@ -170,11 +177,39 @@ pub async fn abort_and_join<T>(
     }
 }
 
+/// Preallocated by the engine. Input adapters replace the result on every
+/// call. On output the VM supplies a value and the adapter records any error.
+pub struct ChannelTransfer {
+    pub name: String,
+    /// Bound once by the owning adapter. Named virtual points use None.
+    pub index: Option<usize>,
+    pub value: Result<ChannelValue, IoError>,
+}
+
+/// Adapters with their own I/O worker can sample a single input generation
+/// and publish a complete output set per PROGRAM invocation. Neither method
+/// performs transport I/O or retains the caller's buffer.
+pub trait ProcessImage {
+    /// The point order cannot change over the lifetime of this adapter.
+    fn resolve(&self, name: &str) -> Option<usize>;
+
+    /// Returns whether the sampled input generation was fresh.
+    fn sample(&self, inputs: &mut [ChannelTransfer]) -> bool;
+
+    /// Offer the whole invocation to the worker together. Check permission
+    /// again at admission. Acceptance is not a field acknowledgement.
+    fn queue(&self, outputs: &mut [ChannelTransfer], permitted: &dyn Fn() -> bool);
+}
+
 /// A fieldbus device — read/write a logical channel by name. Implementations
 /// own their connection / runtime / cache.
 #[async_trait]
 pub trait IoDevice: Send {
     fn name(&self) -> &str;
+
+    fn process_image(&self) -> Option<&dyn ProcessImage> {
+        None
+    }
     /// A read-only handle to the existing master; never creates another owner.
     fn sdo_upload_handle(&self) -> Option<std::sync::Arc<dyn sdo::SdoUpload>> {
         None
@@ -203,19 +238,16 @@ pub trait IoDevice: Send {
     async fn read_channel(&mut self, channel: &str) -> Result<ChannelValue, IoError>;
     async fn write_channel(&mut self, channel: &str, value: ChannelValue) -> Result<(), IoError>;
 
-    /// Whether the device's transport is currently believed good.
-    ///
-    /// Adapters with a background transfer loop (Modbus poll task,
-    /// EtherCAT cyclic thread) flip this to `false` after a run of
-    /// consecutive transfer failures and back to `true` on recovery —
-    /// see [`HealthTracker`]. While unhealthy, reads typically keep
-    /// serving last-known values; this flag is how the scan loop /
-    /// monitor layer can tell "live data" from "stale mirror".
-    ///
-    /// Default `true` for devices without a background link to track
-    /// (sim adapters, synchronous one-shot transports).
+    /// Aggregate adapter health. A failed output can coexist with fresh
+    /// inputs. Process-image adapters report acquisition quality separately.
     fn is_healthy(&self) -> bool {
         true
+    }
+
+    /// Known delivery problems when a VM write is accepted. A true value
+    /// cannot establish later wire delivery or physical actuation.
+    fn output_available(&self, _channel: &str) -> bool {
+        self.is_healthy()
     }
 
     /// Fence new ordinary output transfers before scheduling safe-value I/O.

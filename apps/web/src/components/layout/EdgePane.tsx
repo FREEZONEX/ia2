@@ -104,7 +104,7 @@ function Editor({
   onAttach: () => Promise<void>
   onDetach: () => Promise<void>
 }) {
-  const { draft, setDraft, dirty, conflict, reload } = useDocumentDraft(edge, edge.name)
+  const { draft, setDraft, dirty, conflict, reload, save: saveDraft } = useDocumentDraft(edge, edge.name, "the edge configuration")
   const [tab, setTab] = useState<EdgeTab>("config")
   const [probe, setProbe] = useState<EdgeProbe | null>(null)
   const [probing, setProbing] = useState(false)
@@ -175,13 +175,13 @@ function Editor({
     if (saving || !dirty) return
     setSaving(true)
     try {
-      await onSave(draft)
+      await saveDraft(onSave)
     } catch {
       /* provider displays the error */
     } finally {
       setSaving(false)
     }
-  }, [saving, dirty, onSave, draft])
+  }, [saving, dirty, onSave, saveDraft])
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -238,7 +238,7 @@ function Editor({
         description={<span className="font-mono" title={edge.host}>{edge.host}</span>}
         meta={<><ReachBadge probe={probe} probing={probing} />{dirty && <span className="text-warn">Unsaved changes</span>}</>}
         actions={<>
-          <DocumentReloadButton reload={() => reload(() => fetchEdge(edge.name))} conflict={conflict} />
+          <DocumentReloadButton saving={saving} reload={() => reload(() => fetchEdge(edge.name))} conflict={conflict} />
           <Button size="sm" disabled={!dirty || saving} aria-busy={saving} onClick={() => void handleSave()}><Save className="size-4" />{saving ? "Saving…" : "Save changes"}</Button></>}
       />
 

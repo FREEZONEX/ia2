@@ -24,6 +24,7 @@ export function ProgramPane({ active = true }: { active?: boolean }) {
     project,
     currentPou,
     selectPou,
+    openTasks,
     reveal,
     setReveal,
     source,
@@ -141,6 +142,9 @@ export function ProgramPane({ active = true }: { active?: boolean }) {
   }
 
   const target = currentPou.declarations.find((declaration) => declaration.type === "program")
+  const hasIO = project && (project.devices.length > 0 || project.iomap.mappings.length > 0)
+  const needsSchedule = hasIO && target && (tasks.programs.length > 1 ||
+    (tasks.programs.length === 1 && tasks.programs[0].program.toLowerCase() !== target.name.toLowerCase()))
   const diagram = declaration && ["ld", "fbd", "sfc"].includes(declaration.language)
   const declarationLabel = currentPou.declarations.length > 1
     ? `${currentPou.declarations.length} POUs`
@@ -207,6 +211,10 @@ export function ProgramPane({ active = true }: { active?: boolean }) {
             placement="program" disabled={pending !== null} stopping={pending === "stop"}
             onStop={() => void perform("stop", stop)}
           >
+            {needsSchedule ?
+              <Button variant="outline" size="sm" disabled={pending !== null}
+                title="I/O belongs to scheduled instances. Review the schedule before running the project."
+                onClick={() => void openTasks()}>Review schedule</Button> :
             <Button
               variant="default" size="sm" disabled={!target || pending !== null}
               onClick={() => target && void perform("run", () => run(target.name, currentPou.path))}
@@ -217,7 +225,7 @@ export function ProgramPane({ active = true }: { active?: boolean }) {
             >
               <Play />
               <span className="max-w-48 truncate">{pending === "run" ? "Starting…" : target ? `Run ${target.name}` : "Run"}</span>
-            </Button>
+            </Button>}
           </LocalRunAction>
         </>}
       />

@@ -1412,7 +1412,7 @@ dependencies = [
 
 [[package]]
 name = "esi"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "quick-xml",
  "serde",
@@ -1991,7 +1991,7 @@ dependencies = [
 
 [[package]]
 name = "ia2-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -2014,7 +2014,7 @@ dependencies = [
 
 [[package]]
 name = "ia2-engine"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2042,7 +2042,7 @@ dependencies = [
 
 [[package]]
 name = "ia2-http"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum 0.8.9",
  "flate2",
@@ -2064,7 +2064,7 @@ dependencies = [
 
 [[package]]
 name = "ia2-runtime"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
@@ -2090,7 +2090,7 @@ dependencies = [
 
 [[package]]
 name = "ia2-st"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "fpmath",
@@ -2275,7 +2275,7 @@ dependencies = [
 
 [[package]]
 name = "iocore"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "libc",
@@ -2289,7 +2289,7 @@ dependencies = [
 
 [[package]]
 name = "iomap-canopen"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "iocore",
@@ -2301,7 +2301,7 @@ dependencies = [
 
 [[package]]
 name = "iomap-ethercat"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "esi",
@@ -2320,7 +2320,7 @@ dependencies = [
 
 [[package]]
 name = "iomap-modbus"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "iocore",
@@ -2336,7 +2336,7 @@ dependencies = [
 
 [[package]]
 name = "iomap-opcua"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-opcua",
  "async-trait",
@@ -2511,7 +2511,7 @@ checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
 
 [[package]]
 name = "lsp-launcher"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ia2-st",
  "serde",
@@ -3219,7 +3219,7 @@ dependencies = [
 
 [[package]]
 name = "project"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "dirs",
@@ -3812,7 +3812,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum 0.8.9",

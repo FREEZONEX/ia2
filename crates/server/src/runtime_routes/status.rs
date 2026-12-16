@@ -46,14 +46,8 @@ pub struct RuntimeStatus {
     pub program_instances: Vec<String>,
     /// Configured names. See `device_health` for connectivity of the live run.
     pub devices: Vec<String>,
-    /// Live per-device fieldbus health from the running program: `healthy:
-    /// false` means that device's inputs are frozen at last-known values and
-    /// its outputs are being dropped, while the scan loop keeps running and
-    /// `running` stays `true`. Empty when nothing is running.
-    ///
-    /// Without this, a UI built on `/api/runtime/status` cannot distinguish a
-    /// healthy plant from one whose bus died — the variable values alone never
-    /// reveal it (see `DeviceHealth`).
+    /// Live fieldbus health, empty when idle. An output rejection can
+    /// coexist with fresh inputs. See input quality and adapter diagnostics.
     pub device_health: Vec<DeviceHealth>,
     /// Normal output publication is inhibited until this run is restarted.
     /// The VM may keep computing. This flag does not confirm any device's
