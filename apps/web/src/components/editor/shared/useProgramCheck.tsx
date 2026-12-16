@@ -33,7 +33,7 @@ export function useProgramCheck(source: string | null, language: PouLanguage, pa
     if (!revision) return
     const controller = new AbortController()
     const { signal } = controller
-    const timer = setTimeout(async () => {
+    const check = async () => {
       try {
         const { source, language, path, name } = revision
         const diagnostics = await checkProgram(source, language, path, { project: name, signal })
@@ -41,9 +41,15 @@ export function useProgramCheck(source: string | null, language: PouLanguage, pa
       } catch (error) {
         if (!signal.aborted) setReply({ revision, diagnostics: empty, error: String(error) })
       }
-    }, 150)
+    }
+    // A debounce timer can fire while WebKit is unloading a document.
+    // Start diagnostics on the next paint of this editor. A background
+    // tab will check the latest revision when it becomes visible.
+    let frame: number | undefined
+    const timer = setTimeout(() => { frame = requestAnimationFrame(check) }, 150)
     return () => {
       clearTimeout(timer)
+      if (frame !== undefined) cancelAnimationFrame(frame)
       controller.abort()
     }
   }, [revision])
