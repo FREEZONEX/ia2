@@ -45,7 +45,10 @@ def payload(web):
                 "scripts/install-skill.sh")
     for name in names.rstrip("\0").split("\0"):
         src = ROOT / name
-        if src.is_symlink() or "/devices/" in name or "\n" in name:
+        # The library contains unbound templates under library/devices/.
+        # Only an example's own devices/ directory can bind a live project.
+        has_devices = name.startswith("examples/") and "/devices/" in name
+        if src.is_symlink() or has_devices or "\n" in name:
             raise SystemExit(f"Unexpected file in offline bundle: {name}")
         files[name] = src.read_bytes()
     for name in ("README.md", "start-local.sh"):
@@ -56,7 +59,7 @@ def payload(web):
         if path.is_file() and not path.name.startswith("."):
             files[f"web/{path.relative_to(web).as_posix()}"] = path.read_bytes()
     for name in ("web/index.html", "web/hmi.html", "examples/native_writes/project.toml",
-                 "LICENSE", "scripts/install-skill.sh"):
+                 "LICENSE", "scripts/install-skill.sh", "examples/native_faults/project.toml"):
         if not files.get(name):
             raise SystemExit(f"Missing {name}")
     return files

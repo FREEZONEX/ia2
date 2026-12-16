@@ -528,6 +528,8 @@ connecting. RTU probes return 409 during a local run, device teardown or
 another serial operation holding the run gate. A 200 response can still
 report `ok: false`. Check `error` and per-channel results. The total
 probe budget is 15 s, including connection and read retries.
+`decoded` is display text. Floating-point readings may use scientific
+notation to preserve small values. Use `raw_hex` for the exact wire words.
 
 | Method | Path | Purpose |
 |---|---|---|

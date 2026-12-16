@@ -114,6 +114,8 @@ A range probe requires both `kind` and `address`. The optional `count` is
 nulls. A range is a read-only request. `{}` reads the configured channels
 or holding register 0 when there are none. Stop the local run and wait for
 device teardown before a serial probe. HTTP 409 indicates contention.
+A floating-point `decoded` reading can use scientific notation. Compare
+`raw_hex` when checking register order or an exact wire value.
 
 A configured probe and a running device use the same **read spans**. The adapter splits rejected ranges at gaps before trying individual addresses. Set `max_span_gap = 0` for instruments with read-sensitive gaps. Send the saved device ETag as `If-Match` to `POST /api/devices/<name>/modbus-probe` to pin the probe to that version. On HTTP 412, re-read the device before probing. The probe has a 15 s total budget.
 

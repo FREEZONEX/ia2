@@ -53,7 +53,7 @@ export function modbusProblem(config: ModbusConfig) {
     const analog = isRegister(ch.kind) && ch.bit == null
     if (ch.scale) {
       const { raw_min, raw_max, eng_min, eng_max } = ch.scale
-      if (!analog || [raw_max - raw_min, eng_max - eng_min].some((span) => !Number.isFinite(span) || Math.abs(span) < Number.EPSILON)) {
+      if (!analog || [raw_max - raw_min, eng_max - eng_min].some((span) => !Number.isFinite(span) || span === 0)) {
         return `${ch.name} · Scaling needs a numeric register and two finite, non-zero ranges.`
       }
     }

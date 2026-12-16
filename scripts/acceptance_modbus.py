@@ -170,6 +170,28 @@ END_PROGRAM
             assert p[:6] == struct.pack(">BHHB", 16, 10, 40, 80) and p[6:] == p[6:8] * 40
 
 
+def verify_scaling(host):
+    """A reversed span below machine epsilon at 1.0 still has two distinct endpoints."""
+    scale = 'scale={raw_min=0.0,raw_max=10000.0,eng_min=1e-18,eng_max=0.0,clamp=true}'
+    channels = channel("reading", 1, extra=scale) + channel("echo", 4, "write", scale)
+    body = "PROGRAM Main\nVAR reading : REAL; echo : REAL; END_VAR\necho := reading;\nEND_PROGRAM\n"
+    io = mapping("reading") + mapping("echo", direction="output")
+    with Station() as peer:
+        peer.words[1] = 7500
+        with running(host, peer.transport, channels, body, io) as (call, status):
+            expected = int.from_bytes(struct.pack(">f", 2.5e-19), "big")
+
+            def round_trip():
+                if peer.words.get(4) != 7500:
+                    return False
+                snap = call(status)["last_snapshot"] if status == "/status" else call("/api/runtime/snapshot")
+                return snap and any(v["name"] == "reading" and v["bits"] == expected for v in snap["vars"])
+
+            until(round_trip, "small signal round trip")
+            peer.words[1] = 65535
+            until(lambda: peer.words.get(4) == 10000, "reversed scale clamp")
+
+
 def verify_recovery(host):
     body = """PROGRAM Main
 VAR A : UINT; B : UINT; sensor : REAL; z : REAL; END_VAR
@@ -216,6 +238,13 @@ END_PROGRAM
             assert sample()["z"]["bits"] == 0x40800000  # last good sensor 3 + 1
             peer.words[2] = 0xc080
             until(lambda: health()["healthy"] and sample()["z"]["bits"] == 0xc0400000, "fresh input")
+            if status != "/status":
+                # A small nonzero reading must survive both VM and probe display.
+                peer.words.update({2: 0x3406, 3: 0x37bd})
+                until(lambda: sample()["sensor"]["bits"] == 0x340637bd, "small float")
+                result = call(PROBE, {})
+                row = next(c for c in result["channels"] if c["name"] == "sensor")
+                assert result["ok"] and struct.pack(">f", float(row["decoded"])).hex() == "340637bd", row
 
     with Station() as peer:
         peer.fault = "disconnect"
@@ -397,6 +426,7 @@ if __name__ == "__main__":
             verify_serial(server, rate)
     for binary in (server, edge):
         verify_images(binary)
+        verify_scaling(binary)
         verify_recovery(binary)
         verify_fairness(binary)
         print(f"Modbus {binary.name} passed (loopback TCP, process images, recovery)")

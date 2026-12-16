@@ -706,46 +706,52 @@ fn plan_spans_with_gap(channels: &[ModbusChannel], max_gap: u16) -> Vec<Span> {
     spans
 }
 
-fn scale_to_eng(ch: &ModbusChannel, raw: f64) -> f64 {
-    let Some(s) = ch.scale else {
-        return raw;
-    };
-    let span = s.raw_max - s.raw_min;
-    if !raw.is_finite() || !span.is_finite() || span.abs() < f64::EPSILON {
-        return raw;
+// Both directions use the same affine map. The validator checks finite,
+// nonzero spans, including scales much smaller than the spacing at 1.0.
+fn rescale(value: f64, [x0, x1]: [f64; 2], [y0, y1]: [f64; 2], clamp: bool) -> f64 {
+    if !value.is_finite() {
+        return value;
     }
-    let eng = s.eng_min + (raw - s.raw_min) * (s.eng_max - s.eng_min) / span;
-    if s.clamp && eng.is_finite() && s.eng_min.is_finite() && s.eng_max.is_finite() {
-        let (lo, hi) = if s.eng_min <= s.eng_max {
-            (s.eng_min, s.eng_max)
-        } else {
-            (s.eng_max, s.eng_min)
-        };
-        eng.clamp(lo, hi)
+    let x = if clamp {
+        value.clamp(x0.min(x1), x0.max(x1))
     } else {
-        eng
+        value
+    };
+    if x == x0 {
+        return y0;
+    }
+    if x == x1 {
+        return y1;
+    }
+
+    let dx = x - x0;
+    let span = x1 - x0;
+    let product = dx * (y1 - y0);
+    // Keep ordinary integer ratios exact until the division. For extreme
+    // scales normalize first to avoid overflowing or losing the product.
+    let delta = if product.is_normal() {
+        product / span
+    } else {
+        (dx / span) * (y1 - y0)
+    };
+    let y = y0 + delta;
+    if clamp {
+        y.clamp(y0.min(y1), y0.max(y1))
+    } else {
+        y
     }
 }
 
+fn scale_to_eng(ch: &ModbusChannel, raw: f64) -> f64 {
+    ch.scale.map_or(raw, |s| {
+        rescale(raw, [s.raw_min, s.raw_max], [s.eng_min, s.eng_max], s.clamp)
+    })
+}
+
 fn scale_to_raw(ch: &ModbusChannel, eng: f64) -> f64 {
-    let Some(s) = ch.scale else {
-        return eng;
-    };
-    let span = s.eng_max - s.eng_min;
-    if !eng.is_finite() || !span.is_finite() || span.abs() < f64::EPSILON {
-        return eng;
-    }
-    let raw = s.raw_min + (eng - s.eng_min) * (s.raw_max - s.raw_min) / span;
-    if s.clamp && raw.is_finite() && s.raw_min.is_finite() && s.raw_max.is_finite() {
-        let (lo, hi) = if s.raw_min <= s.raw_max {
-            (s.raw_min, s.raw_max)
-        } else {
-            (s.raw_max, s.raw_min)
-        };
-        raw.clamp(lo, hi)
-    } else {
-        raw
-    }
+    ch.scale.map_or(eng, |s| {
+        rescale(eng, [s.eng_min, s.eng_max], [s.raw_min, s.raw_max], s.clamp)
+    })
 }
 
 fn assemble_u32(a: u16, b: u16, order: ModbusWordOrder) -> u32 {
@@ -1732,14 +1738,27 @@ fn decodings_for(words: &[u16]) -> ModbusProbeDecodings {
     }
 }
 
+// Probes are also read by the CLI. Preserve small signals and distinct
+// adjacent REAL values when converting the decoded reading to text.
+fn probe_float(value: impl Into<f64> + Copy + std::fmt::Display + std::fmt::LowerExp) -> String {
+    let magnitude = value.into().abs();
+    if magnitude != 0.0 && !(1e-4..1e10).contains(&magnitude) {
+        format!("{value:e}")
+    } else if magnitude.fract() == 0.0 {
+        format!("{value:.4}")
+    } else {
+        value.to_string()
+    }
+}
+
 fn format_channel_value(v: ChannelValue) -> String {
     match v {
         ChannelValue::Bool(b) => if b { "TRUE" } else { "FALSE" }.into(),
         ChannelValue::U16(n) => n.to_string(),
         ChannelValue::U32(n) => n.to_string(),
         ChannelValue::I32(n) => n.to_string(),
-        ChannelValue::Real(f) => format!("{f:.4}"),
-        ChannelValue::F64(f) => format!("{f:.4}"),
+        ChannelValue::Real(f) => probe_float(f),
+        ChannelValue::F64(f) => probe_float(f),
     }
 }
 

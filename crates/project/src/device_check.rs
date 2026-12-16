@@ -286,7 +286,7 @@ pub fn modbus_channel_issues(device: &str, channels: &[crate::ModbusChannel]) ->
         };
         let analog = register && ch.bit.is_none();
         if let Some(s) = ch.scale {
-            let valid_span = |span: f64| span.is_finite() && span.abs() >= f64::EPSILON;
+            let valid_span = |span: f64| span.is_finite() && span != 0.0;
             if !analog {
                 issue("scaling requires a numeric register");
             } else if !valid_span(s.raw_max - s.raw_min) || !valid_span(s.eng_max - s.eng_min) {

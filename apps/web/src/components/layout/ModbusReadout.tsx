@@ -111,7 +111,7 @@ export function ModbusProbe({
   preset: ReactNode
   onAdd: (channels: ModbusChannel[]) => void
 }) {
-  const [open, setOpen] = useState(false)
+  const [mode, setMode] = useState<"range" | "saved" | null>(null)
   const [pending, setPending] = useState(false)
   const [sample, setSample] = useState<Sample | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -144,7 +144,7 @@ export function ModbusProbe({
     if (pending || reason || (range && !valid)) return
     const request = new AbortController()
     active.current = request
-    setOpen(true)
+    setMode(range ? "range" : "saved")
     setPending(true)
     setError(null)
     setSample(null)
@@ -183,7 +183,8 @@ export function ModbusProbe({
       <SectionHeader title="Connection" action={
         <div className="flex flex-wrap items-center gap-2">
           {preset}
-          <Button size="sm" variant="outline" disabled={pending || !!reason} onClick={() => setOpen(true)}>
+          <Button size="sm" variant="outline" disabled={pending || !!reason} aria-expanded={mode === "range"}
+            onClick={() => { if (mode !== "range") { clear(); setMode("range") } }}>
             Read range
           </Button>
           <Button size="sm" variant="outline" disabled={pending || !!reason} onClick={() => void run(false)}>
@@ -192,17 +193,18 @@ export function ModbusProbe({
         </div>
       } />
       {reason && <div role="status" className="mb-2 text-xs text-warn">{reason}</div>}
-      {open && (
+      {mode && (
         <section aria-label="Modbus probe" className="mb-4 space-y-3 rounded border border-border bg-secondary/20 p-3 text-xs">
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-2 font-medium">
-              <Activity className="size-4 text-trend" /> Modbus probe · read-only
+              <Activity className="size-4 text-trend" />
+              {mode === "range" ? "Address range" : device.channels.length ? "Saved channels" : "Connection check · HR 0"} · read-only
             </span>
-            <Button size="icon-xs" variant="ghost" aria-label="Close probe" onClick={() => { clear(); setOpen(false) }}>
+            <Button size="icon-xs" variant="ghost" aria-label="Close probe" onClick={() => { clear(); setMode(null) }}>
               <X className="size-3.5" />
             </Button>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+          {mode === "range" && <div className="flex flex-wrap items-center gap-2">
             <EnumSelect<ModbusChannelKind>
               aria-label="Probe area"
               value={kind}
@@ -226,7 +228,7 @@ export function ModbusProbe({
             <Button variant="primary" size="sm" disabled={pending || !!reason || !valid}
               onClick={() => void run(true)}>Read</Button>
             {!valid && <span role="alert" className="text-destructive">Read 1–{limit} points within offsets 0–65535.</span>}
-          </div>
+          </div>}
           {pending && <div role="status">Reading saved device…</div>}
           {error && <div role="alert" className="break-words text-destructive">{error}</div>}
           {sample && <ProbeResult sample={sample} />}
@@ -234,7 +236,7 @@ export function ModbusProbe({
             {sample.requested - additions.length} already configured · existing channels will be kept.
           </div>}
           {additions.length > 0 && (
-            <Button variant="outline" size="xs" onClick={() => { clear(); setOpen(false); onAdd(additions) }}>
+            <Button variant="outline" size="xs" onClick={() => { clear(); setMode(null); onAdd(additions) }}>
               <Plus className="size-3" /> Add {additions.length} read-only {additions.length === 1 ? "channel" : "channels"} to draft
             </Button>
           )}
@@ -247,9 +249,14 @@ export function ModbusProbe({
 function ProbeResult({ sample }: { sample: Sample }) {
   const { response, requested, target, time } = sample
   const [page, setPage] = useState(0)
+  const [query, setQuery] = useState("")
   const pageSize = 32
   const start = page * pageSize
-  const rows = response.channels.slice(start, start + pageSize)
+  // Filter saved points only. Range imports always refer to the entire read.
+  const needle = query.trim().toLowerCase()
+  const matches = !needle ? response.channels : response.channels.filter((ch) =>
+    `${ch.name} ${modbusArea[ch.kind]} ${ch.address}`.toLowerCase().includes(needle))
+  const rows = matches.slice(start, start + pageSize)
   const good = response.channels.filter((ch) => !ch.error).length
   const ok = response.ok && requested === good
   return (
@@ -263,8 +270,14 @@ function ProbeResult({ sample }: { sample: Sample }) {
         <span>Sampled {time} · {response.rtt_ms === 0 ? "<1" : response.rtt_ms} ms total</span>
       </div>
       {response.error && <div className="break-words text-destructive">{response.error}</div>}
-      {response.channels.length > 0 && (
-        <div key={page} className="max-h-60 overflow-auto rounded border border-border bg-background">
+      {!sample.range && response.channels.length > pageSize && <div className="flex flex-wrap items-center gap-2">
+        <Input type="search" aria-label="Filter probe results" placeholder="Channel or offset"
+          className="h-8 w-48 text-xs" value={query} onChange={(e) => { setQuery(e.target.value); setPage(0) }} />
+        {needle && <span role="status">{matches.length === 0 ? "No matching channels" :
+          `${matches.length} matching ${matches.length === 1 ? "channel" : "channels"}`}</span>}
+      </div>}
+      {rows.length > 0 && (
+        <div key={`${page}:${needle}`} className="max-h-60 overflow-auto rounded border border-border bg-background">
           <table className="ia2-table w-full text-left text-xs">
             <thead className="sticky top-0 bg-secondary text-muted-foreground">
               <tr>
@@ -288,11 +301,18 @@ function ProbeResult({ sample }: { sample: Sample }) {
           </table>
         </div>
       )}
-      {response.channels.length > pageSize && (
-        <div className="flex items-center justify-end gap-2 tabular-nums">
+      {matches.length > pageSize && (
+        <div className="flex flex-wrap items-center justify-end gap-2 tabular-nums">
+          {sample.range && <EnumSelect aria-label="Jump to offsets" className="mr-auto h-8 w-40 text-xs"
+            value={String(page)} onValueChange={v => setPage(Number(v))}
+            options={Array.from({ length: Math.ceil(matches.length / pageSize) }, (_, i) => {
+              const first = matches[i * pageSize]
+              const last = matches[Math.min((i + 1) * pageSize, matches.length) - 1]
+              return { value: String(i), label: `${modbusArea[first.kind]} ${first.address}–${last.address}` }
+            })} />}
           <Button variant="ghost" size="xs" disabled={page === 0} onClick={() => setPage(page - 1)}>Previous results</Button>
-          <span>{start + 1}–{start + rows.length} / {response.channels.length}</span>
-          <Button variant="ghost" size="xs" disabled={start + rows.length >= response.channels.length}
+          <span>{start + 1}–{start + rows.length} / {matches.length}</span>
+          <Button variant="ghost" size="xs" disabled={start + rows.length >= matches.length}
             onClick={() => setPage(page + 1)}>Next results</Button>
         </div>
       )}
@@ -310,7 +330,7 @@ function FloatOrders({ values }: { values?: ModbusProbeApiDecodings }) {
     {Object.entries(orders).map(([order, value]) => (
       <span key={order} className="whitespace-nowrap">
         <span className="text-muted-foreground">{order}</span>{" "}
-        {value != null && Number.isFinite(value) ? Number(value.toPrecision(6)) : "—"}
+        {value != null && Number.isFinite(value) ? (Object.is(value, -0) ? "-0" : String(value)) : "—"}
       </span>
     ))}
   </div>
