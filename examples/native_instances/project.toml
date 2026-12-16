@@ -1,0 +1,13 @@
+name = "native_instances"
+version = "0.1"
+
+[retain]
+project_id = "ia2-native-instances"
+sample_interval_ms = 100
+
+[governance]
+write_mode = "allowlist"
+
+[[governance.rules]]
+variable = "MÜHLE_ΟΣ.VALUE"
+max = 17

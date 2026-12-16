@@ -40,6 +40,19 @@ grep -Fq 'default_prompt: "Use $industrial-automation-skill' "$SKILL_SRC/agents/
 [ -f "$SKILL_SRC/checklists/offline-readiness.md" ] || fail "offline readiness checklist is missing"
 pass "skill metadata and offline handoff are present"
 
+for crate in st engine lsp-launcher; do
+  [ -s "$REPO_ROOT/crates/$crate/Cargo.toml" ] || fail "missing IA2 crate $crate"
+done
+grep -Fq 'ia2-st' "$SKILL_SRC/references/05-iec-61131.md" \
+  || fail "language reference must document the IA2 compiler"
+grep -Fq 'ia2-engine' "$REPO_ROOT/AGENTS.md" \
+  || fail "repository instructions must name the shared IA2 engine"
+for guide in AGENTS.md README.md; do
+  grep -Fq 'cargo test --locked --workspace --lib --bins export_bindings_' "$REPO_ROOT/$guide" \
+    || fail "$guide must generate TypeScript bindings from the workspace"
+done
+pass "agent instructions match the native Rust workspace"
+
 bash -n "$REPO_ROOT/scripts/install-skill.sh"
 tmp_root="$(mktemp -d "${TMPDIR:-/tmp}/ia2-agent-adaptation.XXXXXX")"
 trap 'rm -rf "$tmp_root"' EXIT

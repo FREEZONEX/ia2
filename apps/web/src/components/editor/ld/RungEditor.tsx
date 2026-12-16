@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowUp, Plus, Trash2 } from "@/components/ui/icons"
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { powerClass } from "@/components/editor/shared/power"
 import { Input } from "@/components/ui/input"
 import { cn } from "@/lib/utils"
@@ -54,9 +54,16 @@ export function RungEditor({
 
   const isSelected =
     selection?.kind === "rung" && selection.rungIdx === rungIdx
+  const container = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (selection && "rungIdx" in selection && selection.rungIdx === rungIdx) {
+      container.current?.scrollIntoView?.({ block: "nearest" })
+    }
+  }, [rungIdx, selection])
 
   return (
     <div
+      ref={container}
       className={cn(
         "rounded-md border border-border bg-card",
         isSelected && "ring-1 ring-highlight",

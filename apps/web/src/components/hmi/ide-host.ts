@@ -2,7 +2,7 @@ import {
   ackRuntimeAlarm, apiFetch, currentProject, fetchHmi, fetchRuntimeAlarms,
   fetchRuntimeHistory, fetchRuntimeStatus, writeVariable,
 } from "@/lib/api"
-import { outputLatchMessage } from "@/lib/output-latch"
+import { outputLatchMessage, projectRuntimeError } from "@/lib/output-latch"
 import type { HmiHost, HmiRuntimeState } from "./host"
 import { edgeRuntimeState, type EdgeStatus } from "./panel-health"
 
@@ -13,7 +13,7 @@ function edgeStatusReader(project: string, name: string) {
   let pending: Promise<HmiRuntimeState> | undefined
   let nextRead = 0
   async function read(): Promise<HmiRuntimeState> {
-    const response = await apiFetch(`/api/edges/${encodeURIComponent(name)}/status`,
+    const response = await apiFetch(`/api/edges/${encodeURIComponent(name)}/status?view=panel`,
       { signal: AbortSignal.timeout(9000) }, project)
     if (!response.ok) throw new Error(`Edge status unavailable (${response.status})`)
     const status: EdgeStatus & { scan_count?: number } = await response.json()
@@ -85,23 +85,23 @@ export function ideHmiHost(
       return {
         running: s.running && !latch,
         retainProblem: s.retain?.attention ?? null,
-        alarm: [s.last_error, latch].filter(Boolean).join(". ") || null,
+        alarm: [projectRuntimeError(s), latch].filter(Boolean).join(". ") || null,
         mode: s.mode?.kind,
         scanPeriodMs: s.scan_period_ms,
         unhealthyDevices: s.device_health.filter(d => !d.healthy).map(d => d.name),
       }
     },
-    history: async (vars, stepMs) => {
+    history: async (vars, opts) => {
       checkProject()
-      return fetchRuntimeHistory(vars, { stepMs })
+      return fetchRuntimeHistory(vars, opts)
     },
-    alarms: async () => {
+    alarms: async runId => {
       checkProject()
-      return fetchRuntimeAlarms()
+      return fetchRuntimeAlarms(runId)
     },
-    ackAlarm: async id => {
+    ackAlarm: async (id, runId) => {
       checkProject()
-      return ackRuntimeAlarm(id)
+      return ackRuntimeAlarm(id, runId)
     },
   }
 }

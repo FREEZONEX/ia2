@@ -1825,14 +1825,19 @@ impl IoDevice for ModbusDevice {
         let _ = tokio::time::timeout(Duration::from_millis(250), self.ctrl_tx.send(CtrlCmd::Stop))
             .await;
         if let Some(mut task) = self.task.take() {
-            if tokio::time::timeout(Duration::from_secs(2), &mut task)
-                .await
-                .is_err()
-            {
-                task.abort();
-                return Err(IoError::Transport(
-                    "modbus poll task did not exit within 2s; aborted".into(),
-                ));
+            match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    return Err(IoError::Transport(format!(
+                        "modbus poll task failed: {error}"
+                    )))
+                }
+                Err(_) => {
+                    iocore::abort_and_join(Some(task), "Modbus poller").await?;
+                    return Err(IoError::Transport(
+                        "modbus poll task did not exit within 2s, aborted".into(),
+                    ));
+                }
             }
         }
         Ok(())

@@ -10,13 +10,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream;
-use ironplc_bridge::axis_capture::{
-    AxisCapture, CaptureError, Progress, ReplayImport, Start, Status,
-};
-use ironplc_bridge::axis_replay::Source;
-use ironplc_bridge::ProgramHandle;
+use ia2_engine::axis_capture::{AxisCapture, CaptureError, Progress, ReplayImport, Start, Status};
+use ia2_engine::axis_replay::Source;
+use ia2_engine::ProgramHandle;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 use super::{runtime_instance_id, AppState};
@@ -28,6 +25,9 @@ pub(crate) async fn save_after_drain(
     state_dir: PathBuf,
     deadline: tokio::time::Instant,
 ) {
+    if !handle.has_axis_capture() {
+        return;
+    }
     let path = state_dir.join("axis-capture").join("last-shutdown.json");
     let (send, receive) = tokio::sync::oneshot::channel();
     let worker_path = path.clone();
@@ -144,6 +144,7 @@ async fn start(
 async fn stop(
     State(state): State<AppState>,
     Path((device, id)): Path<(String, String)>,
+    _body: axum::body::Bytes,
 ) -> Result<Json<Progress>, Error> {
     Ok(Json(capture(&state, &device)?.stop(&id)?))
 }
@@ -151,7 +152,7 @@ async fn stop(
 async fn samples(
     State(state): State<AppState>,
     Path((device, id, offset)): Path<(String, String, usize)>,
-) -> Result<Json<ironplc_bridge::axis_capture::SamplePage>, Error> {
+) -> Result<Json<ia2_engine::axis_capture::SamplePage>, Error> {
     Ok(Json(capture(&state, &device)?.page(&id, offset)?))
 }
 
@@ -175,8 +176,7 @@ async fn replay(
     let capture = capture(&state, &device)?;
     download(move || {
         let frozen = capture.frozen(&id)?;
-        let mut hash = Sha256::new();
-        serde_json::to_writer(&mut hash, &*frozen).map_err(internal)?;
+        let hash = project::ContentHash::json(&*frozen).map_err(internal)?;
         let origin = if frozen.simulated {
             "simulated"
         } else {
@@ -184,7 +184,7 @@ async fn replay(
         };
         let source = Source {
             path: format!("axis-capture/{origin}/{}.json", frozen.capture_id),
-            sha256: format!("{:x}", hash.finalize()),
+            sha256: hash.hex(),
         };
         serde_json::to_vec(&frozen.replay(import, source)?).map_err(internal)
     })
@@ -200,7 +200,7 @@ async fn download(
             "capture download in progress, retry after it finishes".into(),
         )
     })?;
-    let (bytes, permit) = tokio::task::spawn_blocking(move || {
+    let (bytes, permit) = ia2_engine::background::run(move || {
         // Retain the permit while encoding even if the request is canceled.
         encode().map(|bytes| (Bytes::from(bytes), permit))
     })

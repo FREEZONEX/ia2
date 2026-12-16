@@ -1,7 +1,7 @@
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
-use ironplc_bridge::BridgeError;
+use ia2_engine::EngineError;
 use project::StoreError;
 
 /// Unified API error → HTTP response.
@@ -24,13 +24,37 @@ pub enum ApiError {
     Forbidden(String),
     Unavailable(String),
     Internal(String),
-    Operation(ironplc_bridge::monitor::operations::Error),
+    Operation(ia2_engine::monitor::operations::Error),
+}
+
+impl From<ia2_engine::background::WorkError> for ApiError {
+    fn from(error: ia2_engine::background::WorkError) -> Self {
+        use ia2_engine::background::WorkError;
+        match error {
+            WorkError::Unavailable => Self::Unavailable(error.to_string()),
+            WorkError::Worker(_) => Self::Internal(error.to_string()),
+        }
+    }
+}
+
+impl From<ia2_engine::monitor::history::HistoryError> for ApiError {
+    fn from(e: ia2_engine::monitor::history::HistoryError) -> Self {
+        use ia2_engine::monitor::history::HistoryError::*;
+        match e {
+            NoPrevious => Self::NotFound(e.to_string()),
+            InvalidFilter => Self::BadRequest(e.to_string()),
+            SeriesLimit | PointLimit => Self::Unprocessable(e.to_string()),
+        }
+    }
 }
 
 impl From<StoreError> for ApiError {
     fn from(e: StoreError) -> Self {
         match e {
+            e @ StoreError::SourceLimit(_) => Self::PayloadTooLarge(e.to_string()),
             StoreError::NotFound(p) => Self::NotFound(format!("project not found: {p}")),
+            StoreError::DocumentChanged => Self::PreconditionFailed,
+            StoreError::ProjectConflict(reason) => Self::Conflict(reason),
             StoreError::AlreadyExists(p) => Self::Conflict(format!("already exists: {p}")),
             StoreError::InvalidName(n) => Self::BadRequest(format!("invalid name: {n}")),
             e @ StoreError::InvalidEdgeTarget { .. } => Self::BadRequest(e.to_string()),
@@ -55,27 +79,24 @@ impl From<StoreError> for ApiError {
     }
 }
 
-/// Wrap a StoreError as ApiError. Tiny helper for places where the
-/// `.map_err(Into::into)` form is awkward — e.g. when not inside
-/// `with_project`'s closure.
-pub fn project_err(e: StoreError) -> ApiError {
-    ApiError::from(e)
-}
-
-impl From<BridgeError> for ApiError {
-    fn from(e: BridgeError) -> Self {
-        Self::BadRequest(e.to_string())
+impl From<EngineError> for ApiError {
+    fn from(e: EngineError) -> Self {
+        match e {
+            EngineError::Input(e) => e.source.into(),
+            other => Self::BadRequest(other.to_string()),
+        }
     }
 }
 
 /// One canonical mapping for the runtime write/force family — the same
 /// three-way split that write / force / unforce each hand-rolled before:
 /// unknown variable → 404, scan loop gone → 409, VM trap → 500.
-impl From<ironplc_bridge::RuntimeWriteError> for ApiError {
-    fn from(e: ironplc_bridge::RuntimeWriteError) -> Self {
-        use ironplc_bridge::RuntimeWriteError as E;
+impl From<ia2_engine::RuntimeWriteError> for ApiError {
+    fn from(e: ia2_engine::RuntimeWriteError) -> Self {
+        use ia2_engine::RuntimeWriteError as E;
         match e {
             E::UnknownVariable(n) => Self::NotFound(format!("variable '{n}' not declared")),
+            E::InvalidTarget(msg) => Self::Unprocessable(msg),
             E::Disconnected => Self::Conflict("scan loop has stopped".into()),
             E::Busy => Self::TooManyRequests(e.to_string()),
             E::Vm(msg) => Self::Internal(msg),
@@ -123,10 +144,7 @@ impl IntoResponse for ApiError {
 /// body does not claim that nothing happened.
 pub fn handler_panic_response(payload: Box<dyn std::any::Any + Send + 'static>) -> Response {
     // The body is the one the edge runtime answers with too.
-    ApiError::Internal(ironplc_bridge::monitor::handler_panic_body(
-        payload.as_ref(),
-    ))
-    .into_response()
+    ApiError::Internal(ia2_engine::monitor::handler_panic_body(payload.as_ref())).into_response()
 }
 
 #[cfg(test)]
@@ -206,7 +224,7 @@ mod tests {
     /// write paths report denials identically (ADR-0002).
     #[test]
     fn governance_denied_maps_to_forbidden_403() {
-        let api: ApiError = ironplc_bridge::RuntimeWriteError::GovernanceDenied(
+        let api: ApiError = ia2_engine::RuntimeWriteError::GovernanceDenied(
             "x (write_mode = allowlist, no rule allows it)".into(),
         )
         .into();

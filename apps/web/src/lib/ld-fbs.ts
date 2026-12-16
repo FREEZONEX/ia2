@@ -5,17 +5,8 @@
  * values, and human-readable descriptions used by the LD editor to
  * render FB rectangles, populate pin pickers, and validate authoring.
  *
- * The library itself (the actual timing/counting logic) lives in
- * `vendor/ironplc/compiler/vm/src/intrinsic.rs` as Rust intrinsics. We
- * don't reimplement it here. The pin definitions below mirror what
- * ironplc's analyzer accepts; if ironplc adds a new FB to its standard
- * set, add it here too. See `MEMORY/graphical-languages.md` § "Standard
- * function block library — owned by ironplc" for the architecture.
- *
- * Pin types are IEC type names (BOOL / INT / TIME etc.) used purely for
- * documentation and editor input hints. The transpiler does NOT validate
- * them — ironplc enforces type compatibility at compile time, and its
- * diagnostics are the source of truth.
+ * Mirror the pin names in `crates/st/src/blocks.rs`. The compiler
+ * checks types and owns the timing and counting behavior.
  */
 
 export type FbPinDirection = "input" | "output"
@@ -59,7 +50,6 @@ export interface FbDef {
 
 /* ---------------------------------------------------------------- */
 /* Timer family — all share the (IN, PT) → (Q, ET) signature.       */
-/* See vendor/ironplc/compiler/vm/src/intrinsic.rs::ton/tof/tp.     */
 /* ---------------------------------------------------------------- */
 
 const TIMER_PINS: FbPin[] = [
@@ -79,7 +69,7 @@ const EDGE_PINS: FbPin[] = [
 ]
 
 /* ---------------------------------------------------------------- */
-/* Standard FB table — keep in sync with intrinsic.rs.              */
+/* Standard FB table — keep in sync with blocks.rs.                 */
 /* Order chosen for the picker UI (timers first, most common to     */
 /* least common within each category).                              */
 /* ---------------------------------------------------------------- */
@@ -118,7 +108,7 @@ export const STANDARD_FBS: FbDef[] = [
     label: "CTU — Up counter",
     category: "counter",
     description:
-      "CV increments on each rising CU. Q is TRUE when CV >= PV. R = TRUE forces CV to 0.",
+      "CV increments on each rising CU while below PV. Q is TRUE when CV >= PV. R = TRUE forces CV to 0.",
     pins: [
       { pin: "CU", direction: "input", type: "BOOL", doc: "Count up trigger" },
       { pin: "R", direction: "input", type: "BOOL", doc: "Reset to 0" },
@@ -133,7 +123,7 @@ export const STANDARD_FBS: FbDef[] = [
     label: "CTD — Down counter",
     category: "counter",
     description:
-      "CV decrements on each rising CD. Q is TRUE when CV <= 0. LD = TRUE forces CV to PV.",
+      "CV decrements on each rising CD while above zero. Q is TRUE when CV <= 0. LD = TRUE forces CV to PV.",
     pins: [
       { pin: "CD", direction: "input", type: "BOOL", doc: "Count down trigger" },
       { pin: "LD", direction: "input", type: "BOOL", doc: "Load CV := PV" },
@@ -148,7 +138,7 @@ export const STANDARD_FBS: FbDef[] = [
     label: "CTUD — Up/down counter",
     category: "counter",
     description:
-      "Combined up and down counter with separate triggers. QU = TRUE when CV ≥ PV, QD = TRUE when CV ≤ 0. R resets, LD loads.",
+      "Counts up to PV or down to zero. Simultaneous rising edges cancel. QU = TRUE when CV ≥ PV, QD = TRUE when CV ≤ 0. R resets, LD loads.",
     pins: [
       { pin: "CU", direction: "input", type: "BOOL", doc: "Count up trigger" },
       { pin: "CD", direction: "input", type: "BOOL", doc: "Count down trigger" },

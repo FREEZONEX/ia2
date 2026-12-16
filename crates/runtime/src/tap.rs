@@ -21,8 +21,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ironplc_bridge::monitor::{self, AlarmEngine, Historian, SnapshotTapHealth};
-use ironplc_bridge::VarSnapshot;
+use crate::SnapshotFrame;
+use ia2_engine::monitor::{self, AlarmEngine, Historian, SnapshotTapHealth};
+use ia2_engine::VarSnapshot;
 use parking_lot::Mutex;
 use tokio::sync::broadcast::{self, error::RecvError};
 
@@ -33,11 +34,12 @@ use tokio::sync::broadcast::{self, error::RecvError};
 const STALL_AFTER: Duration = Duration::from_secs(2);
 
 /// One consumer of the snapshot stream, named for the fault report.
-pub type Stage = (&'static str, Box<dyn Fn(&VarSnapshot) + Send>);
+pub type Stage = (&'static str, Box<dyn Fn(&SnapshotFrame) + Send>);
 
 /// The tap's own state, shared with the HTTP handlers.
 pub struct TapStatus {
     running: AtomicBool,
+    closing: AtomicBool,
     faults: AtomicU64,
     last_fault: Mutex<Option<String>>,
     /// When `last_fault` happened.
@@ -52,12 +54,17 @@ impl TapStatus {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             running: AtomicBool::new(true),
+            closing: AtomicBool::new(false),
             faults: AtomicU64::new(0),
             last_fault: Mutex::new(None),
             last_fault_at: Mutex::new(None),
             busy_since: Mutex::new(None),
             stall_after: STALL_AFTER,
         })
+    }
+
+    pub fn begin_shutdown(&self) {
+        self.closing.store(true, Ordering::Release);
     }
 
     pub fn health(&self) -> SnapshotTapHealth {
@@ -91,7 +98,7 @@ impl TapStatus {
         *self.busy_since.lock() = None;
     }
 
-    fn record_fault(&self, what: String) {
+    pub(super) fn record_fault(&self, what: String) {
         *self.last_fault.lock() = Some(what.clone());
         *self.last_fault_at.lock() = Some(Instant::now());
         let n = self.faults.fetch_add(1, Ordering::Relaxed) + 1;
@@ -114,9 +121,11 @@ struct EndGuard(Arc<TapStatus>);
 impl Drop for EndGuard {
     fn drop(&mut self) {
         self.0.running.store(false, Ordering::Relaxed);
-        tracing::error!(
-            "snapshot tap ended: history, process alarms and /status are no longer being fed"
-        );
+        if !self.0.closing.load(Ordering::Acquire) {
+            tracing::error!(
+                "snapshot tap ended: history, process alarms and /status are no longer being fed"
+            );
+        }
     }
 }
 
@@ -124,8 +133,8 @@ impl Drop for EndGuard {
 pub fn standard_stages(
     historian: Arc<Historian>,
     alarms: Arc<Mutex<AlarmEngine>>,
-    latest: Arc<Mutex<Option<VarSnapshot>>>,
-    events: broadcast::Sender<VarSnapshot>,
+    latest: Arc<Mutex<Option<SnapshotFrame>>>,
+    events: broadcast::Sender<SnapshotFrame>,
 ) -> Vec<Stage> {
     vec![
         (
@@ -145,18 +154,15 @@ pub fn standard_stages(
         (
             "events",
             Box::new(move |snap| {
-                // Skip deep-cloning VarSnapshot when no SSE client is connected.
-                if events.receiver_count() > 0 {
-                    let _ = events.send(snap.clone());
-                }
+                let _ = events.send(snap.clone());
             }),
         ),
     ]
 }
 
-fn feed(stages: &[Stage], snap: &VarSnapshot, status: &TapStatus) {
+fn feed(stages: &[Stage], snap: SnapshotFrame, status: &TapStatus) {
     for (name, stage) in stages {
-        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| stage(snap))) {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| stage(&snap))) {
             status.record_fault(format!(
                 "the {name} stage panicked on scan {}: {}",
                 snap.scan_count,
@@ -168,16 +174,17 @@ fn feed(stages: &[Stage], snap: &VarSnapshot, status: &TapStatus) {
 
 /// Take snapshots off `rx` until the sender goes away.
 pub async fn run(
-    mut rx: broadcast::Receiver<VarSnapshot>,
+    mut rx: broadcast::Receiver<Arc<VarSnapshot>>,
     stages: Vec<Stage>,
     status: Arc<TapStatus>,
 ) {
     let _ended = EndGuard(status.clone());
+    let publisher = ia2_http::telemetry::Publisher::default();
     loop {
         match rx.recv().await {
             Ok(snap) => {
                 status.begin_snapshot(Instant::now());
-                feed(&stages, &snap, &status);
+                feed(&stages, publisher.frame(snap), &status);
                 status.end_snapshot();
             }
             Err(RecvError::Lagged(skipped)) => status.record_fault(format!(
@@ -194,19 +201,25 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
 
-    fn snap(scan: u64) -> VarSnapshot {
-        VarSnapshot {
+    fn snap(scan: u64) -> Arc<VarSnapshot> {
+        Arc::new(VarSnapshot {
+            instances: None,
+            run_id: None,
+            sequence: None,
+            changes: None,
             timestamp_us: scan * 1_000_000,
             scan_count: scan,
             device_health: None,
-            vars: vec![ironplc_bridge::VarValue {
+            vars: vec![std::sync::Arc::new(ia2_engine::VarValue {
                 name: "level".into(),
                 type_name: "REAL".into(),
                 value: "1".into(),
                 bits: 1.0f32.to_bits() as u64,
+                numeric: Some(1.0),
+                access: None,
                 input: None,
-            }],
-        }
+            })],
+        })
     }
 
     fn counter_stage(name: &'static str, n: &Arc<AtomicUsize>) -> Stage {
@@ -430,7 +443,7 @@ mod tests {
 
     #[tokio::test]
     async fn running_is_false_however_the_task_ends() {
-        let (tx, rx) = broadcast::channel::<VarSnapshot>(2);
+        let (tx, rx) = broadcast::channel::<Arc<VarSnapshot>>(2);
         let status = TapStatus::new();
         let task = tokio::spawn(run(rx, vec![], status.clone()));
         tokio::task::yield_now().await;
@@ -456,12 +469,12 @@ mod tests {
         assert_eq!(names, ["historian", "alarms", "latest", "events"]);
 
         let status = TapStatus::new();
-        feed(&stages, &snap(5), &status);
+        feed(&stages, SnapshotFrame::new(snap(5), None), &status);
 
         assert_eq!(status.health().faults, 0);
         assert_eq!(latest.lock().as_ref().map(|s| s.scan_count), Some(5));
         assert_eq!(events_rx.try_recv().unwrap().scan_count, 5);
-        let history = historian.query(&[], 0, 0, 1_000);
+        let history = historian.query(&[], 0, 0, 1_000).unwrap();
         assert_eq!(history.series.len(), 1, "the historian recorded `level`");
     }
 }

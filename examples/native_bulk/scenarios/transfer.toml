@@ -1,0 +1,58 @@
+description = "Array assignment preserves per-cell defaults, receiver overwrites and by-reference updates on every scan."
+
+[[steps]]
+expect = { var = "actual", op = "eq", value = 25 }
+
+[[steps]]
+expect = { var = "copied", op = "eq", value = 25 }
+
+[[steps]]
+expect = { var = "original", op = "eq", value = 0 }
+
+[[steps]]
+expect = { var = "initialPoint", op = "eq", value = 11 }
+
+[[steps]]
+expect = { var = "total", op = "eq", value = 36 }
+
+[[steps]]
+expect = { var = "resetOK", op = "is_true" }
+
+[[steps]]
+set = { var = "probeIndex", value = -256 }
+
+[[steps]]
+set = { var = "reading", value = 2002 }
+
+[[steps]]
+expect = { var = "total", op = "eq", value = 2013 }
+
+[[steps]]
+expect = { var = "clean", op = "eq", value = 0 }
+
+[[steps]]
+set = { var = "useBackup", value = true }
+
+[[steps]]
+expect = { var = "copied", op = "eq", value = -30 }
+
+[[steps]]
+expect = { var = "total", op = "eq", value = -19 }
+
+[[steps]]
+set = { var = "reading", value = -987 }
+
+[[steps]]
+expect = { var = "total", op = "eq", value = -19 }
+
+[[steps]]
+set = { var = "useBackup", value = false }
+
+[[steps]]
+expect = { var = "total", op = "eq", value = -976 }
+
+[[steps]]
+expect = { var = "emptyPoint", op = "eq", value = 0 }
+
+[[steps]]
+expect = { var = "resetOK", op = "is_true" }

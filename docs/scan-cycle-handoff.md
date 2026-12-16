@@ -140,9 +140,19 @@ synchronized scan closed. Direct adapter writes outside an active scan are refus
 HTTP variable writes still enter the VM and are processed by subsequent scans.
 
 Ordinary runtime commands use a bounded FIFO. A full queue rejects new debug
-commands with HTTP 429. Each scan round applies at most 16 commands and, for
+commands with HTTP 429. With devices configured, a scan round applies
+at most 16 commands and, for
 bus-clocked runs, stops admitting work once it has spent one eighth of a
 period on commands. It admits one command for progress even at short periods.
+An ordinary timer wait can wake to process a command. All wakes before
+the next scan share the same allowance. A longer idle interval refreshes
+the allowance every 100 ms, or every 10 ms while paused. On a device-free
+run the scan can also service a fresh batch once 1 ms has passed since the last refill
+between ticks. The same two limits of 16 apply to that batch. Stop adding
+ordinary commands when a batch reaches one eighth of its time window.
+There is no periodic 1 ms wake without pending work. A disconnected
+configured device still counts as a device. A command wake
+does not release a synchronized device tick or run ST ahead of schedule.
 Stop and output inhibition have separate paths. A pulse duration starts at
 VM application. Each round has a separate budget of up to 16 pulse resets,
 earliest expiry first, including while paused. A reset is eligible when the
@@ -157,9 +167,9 @@ is drained after device teardown.
 In a bus-clocked run, pause, step and missed handoffs latch normal outputs off.
 The first cause appears in `latch_reason`. Each adapter keeps sole ownership of its transport
 while its independent safe-value attempt runs. The scan can resume in a
-latched observation mode. Safe-value and teardown workers are created from
-the ordinary I/O runtime and do not inherit the scan's optional real-time
-priority. Inputs from an adapter are marked stale while its
+latched observation mode. Safe-value and teardown tasks reuse the ordinary
+I/O driver, admitted before connecting and before the scan thread requests
+real-time priority. A latch never needs a fresh OS thread. Inputs from an adapter are marked stale while its
 attempt owns it. Modbus discards queued ordinary writes after the fence. A
 previously admitted write may still start or finish after the fence. The same
 owner then starts the safe-value sweep. Timer-driven EtherCAT selects an

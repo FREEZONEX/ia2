@@ -13,10 +13,16 @@ tracing.workspace = true
 ts-rs.workspace = true
 toml.workspace = true
 dirs.workspace = true
-sha2 = "0.10"
+# CPU detection on both x86 and ARM. No external assembler.
+sha2 = { version = "0.11.3", default-features = false }
+hex = "0.4"
+blake3 = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
-libc = "0.2"
+rustix = { version = "1.1", features = ["fs"] }
 
 [target.'cfg(not(unix))'.dependencies]
 same-file = "1"

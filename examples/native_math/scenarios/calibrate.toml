@@ -1,0 +1,28 @@
+description = "Report an invalid square root, apply the numeric fallback and resume after a valid sample."
+
+[[steps]]
+expect = { var = "invalid", op = "is_true" }
+
+[[steps]]
+expect_alarm = { id = "domain", active = true }
+
+[[steps]]
+expect = { var = "selected", op = "eq", value = 0.0 }
+
+[[steps]]
+set = { var = "squared", value = "LREAL#6.25" }
+
+[[steps]]
+expect = { var = "selected", op = "eq", value = 2.5 }
+
+[[steps]]
+expect = { var = "rawRoot", op = "eq", value = 2.5 }
+
+[[steps]]
+expect_alarm = { id = "domain", active = false }
+
+[[steps]]
+set = { var = "fraction", value = "REAL#1.0" }
+
+[[steps]]
+expect = { var = "corrected", op = "eq", value = 1.0 }

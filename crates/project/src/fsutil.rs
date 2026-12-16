@@ -10,6 +10,14 @@
 //! the alarm definitions vanish without an error. A cut at a TOML table
 //! boundary does the same for part of a file.
 
+mod guard;
+mod regular;
+pub use guard::AtomicGuard;
+pub(crate) use guard::{move_new, Staged};
+pub(crate) use regular::read_limited;
+pub use regular::{
+    discard_interrupted_writes, open_regular, read_regular, write_versioned, ContentHash,
+};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -24,10 +32,12 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 /// disk, and renamed over the target; the directory is then synced so the
 /// rename itself survives a power cut. The temporary is a dot-file ending in
 /// `.tmp`, which every project listing already skips; a crash can leave one
-/// behind, and nothing reads it.
+/// behind. Readers never load it as live state.
 ///
 /// A symlinked `path` is written through to its target, as `fs::write`
 /// would, rather than replaced by a regular file.
+/// The resolved destination must be absent or a regular file. Renaming
+/// over a FIFO, for example, would silently disconnect its readers.
 /// Existing file permissions are retained. On Unix a new file, and every
 /// temporary while its contents are being written, is private (mode 0600,
 /// subject to umask); saving a private device config must not expose its
@@ -65,10 +75,132 @@ enum WriteStage {
 fn write_atomic_with(
     path: &Path,
     contents: &[u8],
+    stage: impl FnMut(WriteStage) -> io::Result<()>,
+) -> io::Result<AtomicWriteReceipt> {
+    commit(resolve_symlink(path)?, contents, None, None, stage)
+}
+
+/// Keep the destination name literal and enforce the supplied condition
+/// at publication time. The caller must hold its writer lock throughout.
+pub fn write_atomic_checked(
+    path: &Path,
+    contents: &[u8],
+    guard: AtomicGuard<'_>,
+) -> io::Result<AtomicWriteReceipt> {
+    commit(path.to_path_buf(), contents, Some(guard), None, |_| Ok(()))
+}
+
+/// Compare filesystem identities, including hard links and aliases on
+/// case-insensitive volumes. The prospective second path need not exist.
+pub fn same_file(target: &Path, other: &Path) -> io::Result<bool> {
+    let metadata = match fs::metadata(other) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let target = fs::metadata(target)?;
+        Ok((metadata.dev(), metadata.ino()) == (target.dev(), target.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        same_file::is_same_file(target, other)
+    }
+}
+
+/// Create an append stream with a complete first record. A failed first
+/// write must not consume a rotation slot. Keep the same open descriptor
+/// after publication. Durability of subsequent appends is up to the caller.
+pub fn create_stream(path: &Path, prefix: &[u8]) -> io::Result<fs::File> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let (mut staged, file) = stage_contents(dir, path, Some(""), prefix)?;
+    file.sync_data()?;
+    staged.publish(path, Some(AtomicGuard::Missing))?;
+    Ok(file)
+}
+
+pub(crate) fn temporary_file(dir: &Path, target: &Path) -> io::Result<(Staged, fs::File)> {
+    create_temporary(dir, target, "")
+}
+
+fn temporary_path(dir: &Path, name: &str, tag: &str) -> PathBuf {
+    dir.join(format!(
+        ".{name}.{}.{}{tag}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+fn create_temporary(dir: &Path, target: &Path, tag: &str) -> io::Result<(Staged, fs::File)> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    stage_new(dir, target, tag, |path| options.open(path))
+}
+
+/// Both create_new and linkat acquire the name exclusively. Only arm
+/// cleanup after success, even if a recycled PID encounters a stale name.
+fn stage_new<T>(
+    dir: &Path,
+    target: &Path,
+    tag: &str,
+    mut acquire: impl FnMut(&Path) -> io::Result<T>,
+) -> io::Result<(Staged, T)> {
+    let name = target
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?
+        .to_string_lossy();
+    let mut attempt = 0u32;
+    loop {
+        let candidate = temporary_path(dir, &name, tag);
+        match acquire(&candidate) {
+            Ok(value) => return Ok((Staged::new(candidate), value)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 64 => attempt += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn stage_contents(
+    dir: &Path,
+    target: &Path,
+    version: Option<&str>,
+    contents: &[u8],
+) -> io::Result<(Staged, fs::File)> {
+    #[cfg(target_os = "linux")]
+    if let Some(tag) = version {
+        if let Some(pair) = regular::write_unnamed(dir, target, tag, contents)? {
+            return Ok(pair);
+        }
+    }
+    let (tmp, mut file) = create_temporary(dir, target, version.unwrap_or_default())?;
+    file.write_all(contents)?;
+    Ok((tmp, file))
+}
+
+fn commit(
+    target: PathBuf,
+    contents: &[u8],
+    guard: Option<AtomicGuard<'_>>,
+    version: Option<&str>,
     mut stage: impl FnMut(WriteStage) -> io::Result<()>,
 ) -> io::Result<AtomicWriteReceipt> {
-    let target = resolve_symlink(path)?;
-    let permissions = match fs::metadata(&target) {
+    let permissions = match fs::symlink_metadata(&target) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(io::Error::other(
+                "expected a regular file at the destination",
+            ));
+        }
         Ok(meta) => Some(meta.permissions()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
@@ -77,55 +209,17 @@ fn write_atomic_with(
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
     };
-    let name = target
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?
-        .to_string_lossy()
-        .into_owned();
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    stage(WriteStage::Write)?;
+    let (mut tmp, file) = stage_contents(&dir, &target, version, contents)?;
+    if let Some(permissions) = permissions {
+        file.set_permissions(permissions)?;
     }
-    // Only clean up a temporary we created, never a pre-existing file or
-    // symlink at this name. Retry on AlreadyExists in case a stale `.tmp`
-    // from a prior recycled PID happens to share the sequence number.
-    let (tmp, mut file) = {
-        let mut attempt = 0u32;
-        loop {
-            let candidate = dir.join(format!(
-                ".{name}.{}.{}.tmp",
-                std::process::id(),
-                SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            match options.open(&candidate) {
-                Ok(file) => break (candidate, file),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 64 => {
-                    attempt += 1;
-                    continue;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-    };
-    let written = (|| {
-        stage(WriteStage::Write)?;
-        file.write_all(contents)?;
-        if let Some(permissions) = permissions {
-            file.set_permissions(permissions)?;
-        }
-        stage(WriteStage::FileSync)?;
-        file.sync_all()?;
-        drop(file);
-        stage(WriteStage::Rename)?;
-        fs::rename(&tmp, &target)
-    })();
-    if let Err(e) = written {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
+    stage(WriteStage::FileSync)?;
+    file.sync_all()?;
+    drop(file);
+    stage(WriteStage::Rename)?;
+    tmp.publish(&target, guard)?;
+    drop(tmp);
     let directory_sync_error = stage(WriteStage::DirectorySync)
         .and_then(|_| fs::File::open(&dir).and_then(|d| d.sync_all()))
         .err()

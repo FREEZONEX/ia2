@@ -2,10 +2,10 @@
 //!
 //! Two operating modes, picked by `EthercatConfig.nic`:
 //!
-//! - `"_sim"` — in-memory PDO buffer, no hardware. Used for macOS
+//! - `"_sim"` (or empty) — in-memory PDO buffer, no hardware. Used for macOS
 //!   development (raw L2 sockets aren't portable), IDE round-trip
-//!   verification, and CI tests. Output channels echo what the program
-//!   writes; input channels start at zero.
+//!   verification, and CI tests. Output channels echo encoded PDO values.
+//!   Input channels start at zero.
 //!
 //! - Anything else (e.g. `"eth0"`, `"eth1"`) — real `ethercrab::MainDevice`
 //!   on the named NIC. Walks the bus on connect, transitions to OP,
@@ -37,6 +37,7 @@ use project::EthercatConfig;
 /// scan into bindable channels without depending on the `esi` crate
 /// directly.
 pub use esi_map::assemble_channels;
+pub use sim::VirtualEthercat;
 
 /// Sentinel NIC name that selects the in-memory sim path. Anything else
 /// is treated as a real network interface name. Defined by `project`, which
@@ -67,7 +68,7 @@ pub struct EthercatDevice(Inner);
 
 enum Inner {
     Sim(sim::SimEthercat),
-    Real(real::RealEthercat),
+    Real(Box<real::RealEthercat>),
 }
 
 impl EthercatDevice {
@@ -80,6 +81,7 @@ impl EthercatDevice {
         } else {
             real::RealEthercat::connect(name, config)
                 .await
+                .map(Box::new)
                 .map(Inner::Real)
                 .map(EthercatDevice)
         }
@@ -291,11 +293,8 @@ mod tests {
         assert!(msg.contains("spill"), "{msg}");
     }
 
-    /// Sim deliberately accepts channel shapes the real bus refuses — it
-    /// keeps values per name and never runs the bit packers — so legacy
-    /// sim-only configs keep working. Pinned because it is a real asymmetry:
-    /// "it connected in sim" is not evidence that it will connect on the
-    /// bench, which is why the sim path logs a WARN naming the difference.
+    /// The live simulator warns on legacy layouts and stores independent
+    /// slots. A real controller and the logical clock reject bad shapes.
     #[tokio::test]
     async fn sim_accepts_a_channel_shape_the_real_bus_would_refuse() {
         let mut cfg = sim_config_with_two_outputs_and_one_input();

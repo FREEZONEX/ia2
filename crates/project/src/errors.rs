@@ -2,6 +2,12 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error("document version changed")]
+    DocumentChanged,
+
+    #[error("project input exceeds {0}")]
+    SourceLimit(&'static str),
+
     #[error("project library transaction is busy; retry the read after it finishes")]
     LibraryBusy,
 
@@ -28,6 +34,9 @@ pub enum StoreError {
 
     #[error("project not found at {0}")]
     NotFound(String),
+
+    #[error("{0}")]
+    ProjectConflict(String),
 
     #[error("project already exists at {0}")]
     AlreadyExists(String),

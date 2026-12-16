@@ -1,8 +1,8 @@
 //! Function Block Diagram (FBD) JSON schema.
 //!
 //! Stored on disk as `pous/<slug>.fbd.json`. Loaded by the store,
-//! transpiled to ST by `crates/ironplc-bridge/src/fbd_transpile.rs`,
-//! then compiled by ironplc.
+//! transpiled to ST by `crates/engine/src/fbd_transpile.rs`,
+//! then compiled by ia2-st.
 //!
 //! Design notes (see also MEMORY/graphical-languages.md § FBD):
 //!
@@ -75,7 +75,7 @@ pub struct FbdBlock {
     pub id: String,
     /// IEC type name — `"TON"`, `"CTU"`, or any FB declared elsewhere
     /// in the project. The transpiler emits `<instance> : <fb_type>;`
-    /// in the internal VAR block; ironplc resolves the type at
+    /// in the internal VAR block; ia2-st resolves the type at
     /// compile time.
     #[serde(rename = "fb_type")]
     pub fb_type: String,
@@ -84,7 +84,7 @@ pub struct FbdBlock {
     /// valid IEC identifier and unique within the POU.
     pub instance: String,
     /// Pin bindings in authoring order. Pins that aren't bound here
-    /// fall back to ironplc's defaults (FALSE / 0 / T#0ms). Always
+    /// fall back to ia2-st's defaults (FALSE / 0 / T#0ms). Always
     /// serialized (see `FbdProgram::outputs` for the rationale).
     #[serde(default)]
     pub inputs: Vec<FbdInputBinding>,
@@ -113,7 +113,7 @@ pub struct FbdInputBinding {
 pub enum FbdInputSource {
     /// Reference to one of the POU's variables (input, output, or
     /// internal). The transpiler emits the variable name verbatim;
-    /// ironplc enforces type compatibility.
+    /// ia2-st enforces type compatibility.
     Var { name: String },
     /// Inline literal — `"TRUE"`, `"T#3s"`, `"42"`. Passed through
     /// verbatim. Quoting / escaping is the author's problem.

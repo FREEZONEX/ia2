@@ -1,40 +1,62 @@
-# R11 offline systemd verification fixture
+# R11 · Deployment restart and rollback
 
-**Status: V — pending real systemd evidence.** Preparing this fixture,
-passing its offline smoke check, and verifying its hashes do not reproduce or
-close R11. No production deploy/recovery behavior changes in this branch.
-Normal automatic restarts and reconnections remain allowed by their
-existing contracts.
+## Observations on systemd 255
+
+The previous deploy path could start a prior version after a reported
+restart failure. In a disposable Ubuntu 24.04 arm64 guest with systemd
+255.4-1ubuntu8.19 and kernel 6.8.0-155, the nine cases below ran against
+the system and user managers.
+The short control and handover runs each used 12 seconds per case.
+The long handover, image validation, final stop confirmation and timer
+probe runs each used 72 seconds per case, for a total of 54 observations.
+The [case measurements](benchmarks/systemd.tsv) include the Rust deploy
+source hash, effective service type, start limits and actual launch counts.
+The VM had no external network, shared directories or field devices. The
+payloads were version witnesses. Healthy controls ran separately before
+the comparison. No cleanup errors were recorded.
+
+| Case | Old starts after the previous installer restored the link and exited | After the change |
+| --- | ---: | ---: |
+| Missing interpreter with `Type=exec` | 1 | 0 |
+| Failing precondition with retry | 1 | 0 |
+| Failing preconditions in both managers | 2 | 0 |
+
+The previous default `Type=simple` reported restart success on a missing
+interpreter without starting a new witness. The legacy comparison retains
+that behavior. The previous fallback could also start the user service
+after the system service failed. The updated installer never switched
+managers. All six rollback cases ended with a failed deploy, a restored
+link, no further witness starts and no pending system job at the final
+observation. The normal new version started once and the crash-once new
+version started twice. These are bounded observations on this guest.
 
 ## Question and source boundary
 
-The deploy generator in `crates/server/src/edges.rs` switches `current` to
-the new version, tries the system service restart, then tries a user service
-restart if the first failed. If both fail, it restores the prior link and
-returns 3. The question is whether a real manager still has a pending
-automatic restart that subsequently follows that restored link and starts
-the old version. Link restoration alone is not evidence of that start.
+When an enabled system unit fails to restart, can its automatic retry
+execute the program behind a restored link? The installer now prepares
+the new version first, stops the enabled system service, switches the
+link and restarts the same service. On restart failure it cancels that
+manager's retries with a synchronous stop before restoring the link.
+See [edge recovery](edge-deploy.md#rollback) for unconfirmed stop handling.
 
 The fixture exports **the actual `remote_deploy_script` generator** through
 an ignored Rust test. It keeps the generated shell bytes, production service
 snapshot, source commit/dirty flag, and SHA-256 hashes. At execution, only
 the sentinel `INSTALL_DIR='__R11_INSTALL_ROOT__'` assignment is substituted;
-the staging, fallback, and link-restoration logic is unchanged. The export
+the staging, service commands and link-restoration logic are unchanged. Each export
+has its own completion trailer, recorded in `source.json` and checked
+against the generated script. The fixture appends it to the test archive. The export
 passes no web-asset directory, so the generated shell lacks the `web` move
 branch; that branch is outside the restart and link-restoration path under test.
 
-`infra/ia2.service` currently leaves `Type` unspecified. With `ExecStart`
-present it defaults to `simple`, which can report a successful start before
-the executable succeeds. `Type=exec` waits for execution. These are separate
-cases, not interchangeable evidence. See the official
-[service type documentation](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#Type=).
-Record the tested systemd version; the linked documentation describes the
-current release, not necessarily the installed guest.
+The [shipped unit](../infra/ia2.service) uses `Type=exec`. The legacy
+`simple` case can acknowledge a start before the executable succeeds.
+See the [service type documentation](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#Type=).
+Record the installed version and check the manager's effective properties.
 
 ## Offline preparation on macOS or Linux
 
-From a checkout with the pinned `vendor/ironplc` submodule and the Rust
-toolchain/dependencies available:
+Start from a checkout with the Rust toolchain and locked dependencies available.
 
 ```bash
 python3 scripts/r11-systemd/smoke.py
@@ -56,9 +78,9 @@ tar -czf target/r11-bundle.tar.gz -C target r11-bundle
 
 Record the archive hash when the archive is made and check it again after the
 copy (`shasum -a 256 -c r11-bundle.tar.gz.sha256`). Inside the archive, the
-integrity anchor is `manifest.json`. Make the bundle from a committed tree:
-`export/source.json` records `source_dirty`, and `true` means the bundle does
-not identify the code it was built from.
+integrity anchor is `manifest.json`. For a dirty tree, keep the exact source snapshot with the bundle.
+The commit in `export/source.json` alone cannot identify local edits.
+Check the hashes of the Rust deploy source, exported script and service.
 
 Use a new output directory for each export; preparation never replaces one.
 It compiles the server test target and invokes only
@@ -90,7 +112,7 @@ manager restarts it. A missing-interpreter payload separately tests exec
 failure. The offline smoke check exercises these witness processes and the
 CLI guards; actual manager behavior and cleanup are checked only on the guest.
 
-## Real execution later: disposable guest only
+## Running in a disposable guest
 
 This step is **NOT RUN during offline preparation**. Use a disposable Linux
 VM with systemd as PID 1, no attached PLC/drive/bus, and no deployed IA2 unit.
@@ -120,8 +142,9 @@ bundle hash, or a pre-existing generated unit. It creates only its own
 `ia2-r11-<run-id>-<case>.service` units, runtime enablement links, and
 `/var/tmp/ia2-r11-<run-id>/` evidence directory. It never invokes a real
 `ia2.service`. Production `systemctl … ia2` calls pass through a restricted
-alias relay that forwards only the three known argument shapes to the
-unique fixture unit in the **real** system/user manager. Manager stdout,
+alias relay that forwards only the enablement query, stop and restart to the
+unique fixture unit in the real system manager. Dual-manager cases also
+start and monitor an independent user control. Manager stdout,
 stderr, and return codes are preserved. The `sudo -n` wrapper delegates to
 the same restricted relay; the relay uses actual noninteractive sudo for
 system-manager access. Authentication and timing overhead are consequently
@@ -141,37 +164,29 @@ unit configuration.
 
 | Case | Setup | Required observation |
 |---|---|---|
-| `healthy` | Unspecified Type, normal new witness | Restart result, new link, actual new start. Positive control must pass. |
+| `healthy` | Shipped Type=exec, normal new witness | Restart result, new link, actual new start. Positive control must pass. |
 | `crash-once` | New witness exits once, then runs | New-version automatic restart works; do not call an authorized same-version restart a rollback. |
-| `bad-exec-simple` | Production default Type, missing interpreter | Actual restart return code and whether link restoration is reached; do not assume nonzero. |
-| `bad-exec-exec` | Explicit Type=exec variant | Same observations, kept separate from default-Type evidence. |
+| `bad-exec-simple` | Legacy Type=simple, missing interpreter | Actual restart return code and whether link restoration is reached; do not assume nonzero. |
+| `bad-exec-exec` | Shipped Type=exec, missing interpreter | Restart failure, cancelled job, prior link restored without another start. |
 | `pre-no-retry` | New-version-only ExecStartPre failure; Restart=no | Failed deploy/restored link, no new old start during the window; effective Restart=no must be read back. |
-| `pre-retry` | Same injected precondition, Restart=on-failure | Both restart results, auto-restart state, restoration time, and any subsequent old start. |
+| `pre-retry` | Same injected precondition, Restart=on-failure | Failed restart, completed stop, restoration time and no subsequent old start. |
 | `pre-rate-limit` | Precondition failure, explicit Unit-section burst=2/interval=60 | Effective limits, Result/start-limit state, retry count and actual launches; read back, do not infer from the file. |
-| `dual-user-succeeds` | System precondition fails; user instance can run new | Which manager actually succeeded, both process identities, link state and remaining system retries. |
-| `dual-both-fail` | Both managers fail the new-version precondition | Both results, restoration, and later launches attributed separately to each manager. |
+| `dual-user-succeeds` | System precondition fails; user instance can run new | System deploy fails. No new user process starts and no system retry starts the old version. |
+| `dual-both-fail` | Both managers fail the new-version precondition | System deploy fails. The user service remains untouched and neither manager launches another process. |
 
 The witnesses do not bind API ports. Dual-manager rows test manager selection
 with two configured witnesses; they do not prove that two real runtimes using
 the same bind address can coexist. The runtime's bind-before-device behavior
 and any shared-port conflict require their own evidence.
 
-The default-Type rows preserve the production unit's restart/type and
-start-limit line placement. The shipped unit puts `StartLimitIntervalSec=60`
-and `StartLimitBurst=5` under `[Service]`. These keys belong to the common
-`[Unit]` options, and the upstream `[Service]` table is understood to accept
-only the older `StartLimitInterval` spelling there. If so, the 60 s interval is
-ignored with an "unknown key" warning and the default interval applies. With
-`RestartSec=3s`, five starts would then never fall inside one interval, so a
-retry loop would not be rate-limited. **This is a hypothesis about the
-guest's systemd, not a result.** Each case saves:
-
-- `<manager>.analyze-verify.txt`: `systemd-analyze verify` output for the
-  fixture unit, where a rejected key is reported;
-- `start_limit` in `result.json`: the start-limit lines found in the unit
-  text with their sections, the limits the manager reports, and
-  `interval_matches_declared` (`false` is a readback to review, not a verdict
-  on the unit, and `null` means a side could not be read).
+The old service placed `StartLimitIntervalSec=60` under `[Service]`.
+On this guest, `systemd-analyze verify` reported an unknown key and
+`systemctl show` returned 10 seconds. With a three-second delay the
+intended five-start limit could fail to engage. Moving both settings to
+`[Unit]` gave a one-minute interval and a burst of five. Each case saves
+the analyzer output in `<manager>.analyze-verify.txt` and compares the
+declared interval with the manager's readback in `result.json`. A missing
+or inconsistent setting fails the controls that require it.
 
 The explicit rate-limit row adds `[Unit]`-section settings so its effective
 limits can be compared with the baseline rows. Save warnings and effective
@@ -183,7 +198,7 @@ service User is the invoking UID, CAP_NET_RAW is removed, PrivateTmp is
 disabled so `/var/tmp` witnesses remain visible, and the system case adds
 a private network/AF_UNIX restriction and a closed device policy. User
 instances omit privileged namespace/hardening directives and use
-default.target. ExecStartPre, Type=exec, Restart=no and the explicit rate
+default.target. ExecStartPre, Type=simple, Restart=no and the explicit rate
 limit are only the labeled variants. Unit texts and effective properties
 are saved so those differences cannot be mistaken for the shipped unit.
 
@@ -221,13 +236,20 @@ cargo test -p server a_restarted_program_that_traps_is_faulted
 cargo test -p server a_restarted_program_that_never_scans_is_unconfirmed
 ```
 
-They are software controls, not a systemd/health-check integration result.
-That integration row stays NOT_RUN until a real deploy-health observation
-records the new version remaining current, no implicit old-version start,
-and the failed health verdict. Do not manufacture a shell health failure:
-the production shell does not perform the Rust health check.
+A separate isolated Ubuntu arm64 boot exercised the release IDE server,
+OpenSSH over guest loopback, the system manager and the release edge
+runtime. A deployment of `examples/native_tasks` reported advancing scans
+and equal counters. A source variant with division by zero returned
+`ok: false` and `faulted`. The selected version and its service invocation
+were unchanged 12.5 seconds later. Explicit deployment of the original
+project restored the retained counters. A guest-only `ExecStartPre`
+refusal then restored the prior selection and left the service stopped
+for 73 seconds. After a manual start, killing just its main process
+restarted the same selected version. The guest had no external network,
+field devices or persistent disk. This bounds the observation to software
+in that guest. The Rust server performs the health check after restart.
 
-## Cleanup and later decision
+## Cleanup and interpretation
 
 The runner collects evidence before stopping, disabling runtime enablement,
 resetting failure state, and reloading **only its recorded fixture units**.
@@ -257,10 +279,7 @@ systemctl --user reset-failed "$R11_UNIT"
 systemctl --user daemon-reload
 ```
 
-Before choosing a production fix, review whether the target default/custom
-unit actually reaches the failed-restart branch, whether retries survived,
-what version really started, and which manager controlled it. Decide any
-change to stop/cancel/restart handling separately; stopping a possibly live
-old process is a process-control decision. This fixture changes none of
-those policies, adds no automatic-recovery prohibition, and does not modify
-X03 bench scripts, HMI, or field protocol behavior.
+A successful stop command does not demonstrate physical output state.
+Inspect the effective unit and deployment permissions on each intended
+target. Normal authorized restarts remain enabled. Never assume that an
+older installed unit changed when a project was deployed.

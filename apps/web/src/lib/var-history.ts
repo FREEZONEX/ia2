@@ -1,28 +1,15 @@
 import type { HistoryPoint } from "@/types/generated/HistoryPoint"
+import type { HistoryResponse } from "@/types/generated/HistoryResponse"
+import type { VarSnapshot } from "@/types/generated/VarSnapshot"
+import { bindingNumber, snapshotVariable } from "./hmi-binding"
 import type { VarValue } from "@/types/generated/VarValue"
 
 export const MAX_HISTORY = 256
 
-const HEX_RE = /^16#[0-9A-F]+$/i
-const TIME_RE = /^L?TIME?#-?[\d.]+/i
-
-/** Coerce a ironplc-formatted value string into a number for charting.
- *  TRUE/FALSE → 1/0, hex/time literals strip prefixes, everything else
- *  goes through parseFloat. NaN/Infinity fall back to 0. */
-export function parseVarValue(v: VarValue): number {
-  const s = v.value
-  if (s === "TRUE") return 1
-  if (s === "FALSE") return 0
-  if (HEX_RE.test(s)) {
-    const n = parseInt(s.slice(3), 16)
-    return Number.isFinite(n) ? n : 0
-  }
-  if (TIME_RE.test(s)) {
-    const m = s.match(/-?[\d.]+/)
-    return m ? parseFloat(m[0]) : 0
-  }
-  const n = parseFloat(s)
-  return Number.isFinite(n) ? n : 0
+/** Missing, non-finite or imprecise samples leave a gap in the plot. */
+export function parseVarValue(v: VarValue): number | null {
+  const n = bindingNumber(v.value, v.type_name, v.numeric)
+  return Number.isFinite(n) ? n : null
 }
 
 export function isBoolType(typeName: string): boolean {
@@ -32,12 +19,7 @@ export function isBoolType(typeName: string): boolean {
 /** Category a variable's type falls into. Drives how Monitor renders
  *  it — numeric gets a sparkline, bool a chip, bits a hex pill, time a
  *  pretty duration, text plain text, and FB instances are skipped from
- *  the trace because they're internal byte-offset bookkeeping.
- *
- *  Categorisation is by the type-name string the bridge reports
- *  (`VariableRenderer` already preserves these via ironplc's
- *  debug section), so this is the one place to extend when new IEC
- *  types come online. */
+ *  the trace because they have no scalar reading. */
 export type VarCategory =
   | "bool"
   | "numeric"
@@ -86,27 +68,27 @@ export function classifyType(typeName: string): VarCategory {
   return "other"
 }
 
-/** Pretty-format a `TIME` / `LTIME` value the bridge serialised as
- *  `T#NNNms` into something a process operator would read. Sub-second:
- *  "750 ms". Seconds: "12.3 s". Minutes: "1m 23s". Hours similar. */
+/** Only durations may change units. Calendar values retain their literal. */
 export function prettyTime(raw: string): string {
-  const m = raw.match(/-?\d+(?:\.\d+)?/)
+  const m = /^(?:L?T(?:IME)?)#(-?\d+)(ms|ns)$/i.exec(raw)
   if (!m) return raw
-  const ms = parseFloat(m[0])
-  if (!Number.isFinite(ms)) return raw
+  const count = Number(m[1])
+  if (!Number.isSafeInteger(count)) return raw
+  const nanos = m[2].toLowerCase() === "ns"
+  const ms = nanos ? count / 1e6 : count
   const abs = Math.abs(ms)
+  if (nanos && abs < 0.001) return `${count} ns`
+  if (nanos && abs < 1) return `${count / 1000} µs`
+  if (abs < 1000) return `${ms} ms`
+  if (abs < 60_000) return `${(ms / 1000).toFixed(abs < 10_000 ? 2 : 1)} s`
   const sign = ms < 0 ? "-" : ""
-  if (abs < 1000) return `${sign}${abs.toFixed(0)} ms`
-  if (abs < 60_000) return `${sign}${(abs / 1000).toFixed(abs < 10_000 ? 2 : 1)} s`
-  const mins = Math.floor(abs / 60_000)
-  const secs = Math.round((abs % 60_000) / 1000)
-  if (abs < 3_600_000) return `${sign}${mins}m ${secs}s`
-  const hours = Math.floor(abs / 3_600_000)
-  const restMin = Math.floor((abs % 3_600_000) / 60_000)
-  return `${sign}${hours}h ${restMin}m`
+  const seconds = Math.round(abs / 1000)
+  const mins = Math.floor(seconds / 60)
+  if (mins < 60) return `${sign}${mins}m ${seconds % 60}s`
+  return `${sign}${Math.floor(mins / 60)}h ${mins % 60}m`
 }
 
-/** Strip the `16#` prefix some bridge-formatted hex values carry so
+/** Strip the `16#` prefix IEC hex values carry so
  *  the row can render the digits with its own styling. */
 export function stripHexPrefix(raw: string): string {
   return raw.startsWith("16#") ? raw.slice(3) : raw
@@ -249,5 +231,87 @@ export function seedTimedBuffer(
   history: TimedSample[],
   windowS: number,
 ): TimedSample[] {
-  return windowSlice(mergeHistory(history, live), windowS)
+  const merged = windowSlice(mergeHistory(history, live), windowS)
+  return merged.length > MAX_TIMED_HISTORY ? merged.slice(-MAX_TIMED_HISTORY) : merged
+}
+
+
+export type HistoryOptions = {
+  fromUs?: bigint | number
+  toUs?: bigint | number
+  stepMs?: number
+  runId?: string
+  signal?: AbortSignal
+}
+
+export type HistoryReader = (vars: string[], opts: HistoryOptions) => Promise<HistoryResponse>
+
+export function historyQuery(vars: string[], opts: HistoryOptions = {}) {
+  return new URLSearchParams({
+    vars: vars.join(","),
+    from_us: String(opts.fromUs ?? 0),
+    to_us: String(opts.toUs ?? 0),
+    step_ms: String(opts.stepMs ?? 1000),
+  })
+}
+
+/** Read the visible interval at a fixed end time. Resolve each binding
+ * to the exact published tag, then fan its samples back out to aliases.
+ * Keep each request within the API limits and send one at a time. */
+export async function backfillTrends(
+  read: HistoryReader,
+  frame: VarSnapshot,
+  windows: ReadonlyMap<string, number>,
+  buffers: Map<string, TimedSample[]>,
+  signal: AbortSignal,
+  stopped = false,
+) {
+  const until = Number(frame.timestamp_us)
+  if (!frame.run_id || !(until > 0)) return false
+  const bindings = new Map<string, string[]>()
+  let span = 1
+  for (const [key, seconds] of windows) {
+    const name = snapshotVariable(frame, key)?.name
+    if (!name) continue
+    const keys = bindings.get(name) ?? []
+    keys.push(key)
+    bindings.set(name, keys)
+    span = Math.max(span, Math.ceil(seconds))
+  }
+  // Use whole seconds so all panels use the same bucket boundaries.
+  span = Math.min(span, MAX_TIMED_HISTORY)
+  const fromUs = Math.max(0, Math.floor(until / 1e6) - span) * 1e6
+  const limit = Math.min(256, Math.floor(131_072 / (span + 1)))
+  let updated = false
+  const names = Array.from(bindings.keys())
+  for (let start = 0; start < names.length && !signal.aborted;) {
+    let end = start
+    let size = 0
+    while (end < names.length && end - start < limit) {
+      size += encodeURIComponent(names[end]).length + 3
+      if (size > 6000 && end > start) break
+      end++
+    }
+    const batch = names.slice(start, end)
+    start = end
+    try {
+      const response = await read(batch, {
+        runId: stopped ? undefined : frame.run_id, fromUs, toUs: until, stepMs: 1000, signal,
+      })
+      if (signal.aborted || response.run_id !== frame.run_id) break
+      for (const series of response.series) {
+        const stored = historyToSamples(series.points)
+        for (const key of bindings.get(series.name) ?? []) {
+          const live = buffers.get(key)
+          if (!live || !stored.length) continue
+          buffers.set(key, seedTimedBuffer(live, stored, windows.get(key)!))
+          updated = true
+        }
+      }
+    } catch {
+      // History is optional. Keep live feedback even when a read failed.
+      break
+    }
+  }
+  return updated && !signal.aborted
 }

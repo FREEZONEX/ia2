@@ -1,0 +1,10 @@
+description = "Follow a failing ST function through the chart action, block and ladder rung that called it."
+
+[[steps]]
+expect = { var = "accepted", op = "eq", value = 1 }
+
+[[steps]]
+set = { var = "windowCount", value = 0 }
+
+[[steps]]
+expect_fault = { contains = "DivideByZero" }

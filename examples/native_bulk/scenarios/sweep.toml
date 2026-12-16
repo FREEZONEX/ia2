@@ -1,0 +1,85 @@
+description = "Partial sweeps in both directions with delayed capture, empty input and overlapping scalar references."
+
+[[steps]]
+expect = { var = "aliasSum", op = "eq", value = 19 }
+
+[[steps]]
+expect = { var = "aliasCursor", op = "eq", value = 10 }
+
+[[steps]]
+expect = { var = "untouched", op = "eq", value = 4 }
+
+[[steps]]
+expect = { var = "channelTotal", op = "eq", value = 4928 }
+
+[[steps]]
+expect = { var = "checksum", op = "eq", value = -2016 }
+
+[[steps]]
+expect = { var = "afterLoop", op = "eq", value = 64 }
+
+[[steps]]
+expect = { var = "inspected", op = "eq", value = 77 }
+
+[[steps]]
+set = { var = "recordNow", value = false }
+
+[[steps]]
+set = { var = "beginAt", value = 63 }
+
+[[steps]]
+set = { var = "endAt", value = 0 }
+
+[[steps]]
+expect = { var = "channelTotal", op = "eq", value = 0 }
+
+[[steps]]
+expect = { var = "afterLoop", op = "eq", value = 63 }
+
+[[steps]]
+set = { var = "stride", value = -1 }
+
+[[steps]]
+set = { var = "channelValue", value = -31 }
+
+[[steps]]
+expect = { var = "channelTotal", op = "eq", value = -1984 }
+
+[[steps]]
+expect = { var = "checksum", op = "eq", value = -2016 }
+
+[[steps]]
+expect = { var = "afterLoop", op = "eq", value = -1 }
+
+[[steps]]
+expect = { var = "inspected", op = "eq", value = 77 }
+
+[[steps]]
+set = { var = "recordNow", value = true }
+
+[[steps]]
+expect = { var = "inspected", op = "eq", value = -31 }
+
+[[steps]]
+set = { var = "probe", value = 63 }
+
+[[steps]]
+expect = { var = "inspected", op = "eq", value = -31 }
+
+[[steps]]
+set = { var = "stride", value = -3 }
+
+[[steps]]
+expect = { var = "channelTotal", op = "eq", value = -682 }
+
+[[steps]]
+expect = { var = "checksum", op = "eq", value = -693 }
+
+[[steps]]
+expect = { var = "afterLoop", op = "eq", value = -3 }
+
+[[steps]]
+expect = { var = "aliasSum", op = "eq", value = 19 }
+
+[[steps]]
+expect = { var = "untouched", op = "eq", value = 4 }

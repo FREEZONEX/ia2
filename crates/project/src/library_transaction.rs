@@ -6,14 +6,17 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions, Permissions};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
+use crate::fsutil::{move_new, temporary_file, Staged};
 use crate::library_permissions;
-use crate::store::{validate_single_segment, LIBRARY_SLUG_PREFIX};
+use crate::store::{
+    validate_single_segment, LIBRARY_SLUG_PREFIX, MAX_SOURCE_BYTES, MAX_SOURCE_FILES,
+};
+use crate::AtomicGuard;
 use crate::StoreError;
 
 const STAGE: &str = ".ia2-library-stage";
@@ -172,7 +175,7 @@ struct Image {
 impl Image {
     fn of(bytes: &[u8], mode: u32, access: String) -> Self {
         Self {
-            sha256: format!("{:x}", Sha256::digest(bytes)),
+            sha256: crate::ContentHash::new(bytes).hex(),
             mode,
             access,
         }
@@ -189,6 +192,9 @@ impl Journal {
 
     fn validate(&self) -> Result<(), StoreError> {
         validate_single_segment(&self.library)?;
+        if self.blocks.len() > MAX_SOURCE_FILES {
+            return Err(StoreError::SourceLimit("4,096 files"));
+        }
         let mut names = HashSet::new();
         for name in &self.blocks {
             validate_block(name)?;
@@ -274,10 +280,14 @@ pub(crate) fn import(
             checkpoint(Phase::BeforeInstall(index))?;
             existing_library_dirs(root, library)?;
             let target = journal.target(root, index);
-            if current(&target)?.as_ref() != change.before.as_ref() {
-                return Err(conflict(&target).into());
-            }
-            replace(&active, &target, index, &change.after, "new")?;
+            replace(
+                &active,
+                &target,
+                index,
+                &change.after,
+                "new",
+                change.before.as_ref(),
+            )?;
             checkpoint(Phase::AfterInstall(index))?;
         }
         checkpoint(Phase::BeforeCommit)?;
@@ -330,28 +340,17 @@ pub(crate) fn remove(root: &Path, library: &str) -> Result<(), StoreError> {
         });
     }
 
-    // Verify the new manifest before removing the library directory.
-    let stage = create_stage(root)?;
-    let result = (|| {
-        let path = stage.join("replace.tmp");
-        let file = write_private(
-            &path,
-            toml::to_string_pretty(&table)?.as_bytes(),
-            before.mode,
-        )?;
-        check_replacement_access(&file, &manifest, before.mode, Some(&before.access))?;
-        drop(file);
-        // Commit the updated manifest before deleting the library files so a
-        // crash or rename failure never leaves `project.toml` referencing a
-        // deleted library; if directory deletion fails afterward, retrying
-        // `remove` takes the idempotent path above and cleans up the files.
-        fs::rename(path, &manifest)?;
-        sync_directory(root)?;
-        remove_library_dirs(&dirs, count)?;
-        Ok(())
-    })();
-    warn_cleanup(root, cleanup_stage(root));
-    result
+    // Publish the updated manifest first. If directory deletion fails
+    // afterward, retrying remove can finish it without losing the manifest.
+    let bytes = toml::to_string_pretty(&table)?;
+    let (mut stage, file) = temporary_file(root, &manifest)?;
+    let file = write_image(file, bytes.as_bytes(), before.mode)?;
+    check_replacement_access(&file, &manifest, before.mode, Some(&before.access))?;
+    drop(file);
+    publish(&mut stage, &manifest, Some(&before))?;
+    drop(stage);
+    sync_directory(root)?;
+    Ok(remove_library_dirs(&dirs, count)?)
 }
 
 fn remove_library_dirs(dirs: &[PathBuf; 3], count: usize) -> io::Result<()> {
@@ -420,6 +419,9 @@ fn prepare(
             Err(error) => return Err(error.into()),
         }
         let index = journal.blocks.len();
+        if index >= MAX_SOURCE_FILES {
+            return Err(StoreError::SourceLimit("4,096 files"));
+        }
         journal.blocks.push(name.clone());
         let target = journal.target(root, index);
         journal.files.push(stage_change(
@@ -520,6 +522,7 @@ fn recover(root: &Path) -> Result<(), StoreError> {
     let active = root.join(ACTIVE);
     let (journal, committed) = read_journal(&active).map_err(recovery_required)?;
     if committed {
+        check_exchanges(&active, &journal).map_err(recovery_required)?;
         verify_installed(root, &journal).map_err(recovery_required)?;
         sync_directory(&active).map_err(recovery_required)?;
         warn_cleanup(root, retire(root));
@@ -552,7 +555,8 @@ fn read_journal(active: &Path) -> Result<(Journal, bool), StoreError> {
         (None, Some(meta)) if meta.is_file() => (COMMITTED, true),
         _ => return Err(invalid("expected exactly one regular library journal").into()),
     };
-    let journal: Journal = toml::from_str(&fs::read_to_string(active.join(filename))?)?;
+    let text = crate::SourceReader::default().read(&active.join(filename))?;
+    let journal: Journal = toml::from_str(&text)?;
     journal.validate()?;
     let manifest_index = journal.blocks.len();
     let change = &journal.files[manifest_index];
@@ -575,6 +579,7 @@ fn read_journal(active: &Path) -> Result<(Journal, bool), StoreError> {
 }
 
 fn rollback(root: &Path, active: &Path, journal: &Journal) -> Result<(), StoreError> {
+    check_exchanges(active, journal)?;
     check_current_library_path(root, &journal.library)?;
     // Validate the entire rollback first, including each backup, before
     // changing any file. Preserve an unexpected external edit in place.
@@ -605,11 +610,8 @@ fn rollback(root: &Path, active: &Path, journal: &Journal) -> Result<(), StoreEr
             return Err(conflict(&target).into());
         }
         match &change.before {
-            Some(before) => replace(active, &target, index, before, "old")?,
-            None => {
-                fs::remove_file(&target)?;
-                sync_directory(target.parent().expect("target parent"))?;
-            }
+            Some(before) => replace(active, &target, index, before, "old", Some(&change.after))?,
+            None => withdraw(active, index, &target, &change.after)?,
         }
     }
     let dirs = library_dirs(root, &journal.library);
@@ -631,8 +633,8 @@ fn blob(active: &Path, kind: &str, index: usize) -> PathBuf {
 fn read_blob(active: &Path, kind: &str, index: usize, expected: &Image) -> io::Result<Vec<u8>> {
     let path = blob(active, kind, index);
     require_type(&path, fs::symlink_metadata(&path)?.is_file())?;
-    let bytes = fs::read(&path)?;
-    if format!("{:x}", Sha256::digest(&bytes)) != expected.sha256 || expected.mode & !0o7777 != 0 {
+    let bytes = crate::read_regular(&path, MAX_SOURCE_BYTES)?;
+    if crate::ContentHash::new(&bytes).hex() != expected.sha256 || expected.mode & !0o7777 != 0 {
         return Err(invalid(format!(
             "library journal blob or mode invalid: {}",
             path.display()
@@ -641,12 +643,76 @@ fn read_blob(active: &Path, kind: &str, index: usize, expected: &Image) -> io::R
     Ok(bytes)
 }
 
+/// Verify bytes and access metadata at the actual handover. A second
+/// check of the displaced file is possible on Linux and macOS.
+fn publish(stage: &mut Staged, target: &Path, expected: Option<&Image>) -> io::Result<()> {
+    let check = |path: &Path| {
+        if current(path).map_err(io::Error::other)?.as_ref() != expected {
+            return Err(conflict(target));
+        }
+        Ok(())
+    };
+    let condition = if expected.is_some() {
+        AtomicGuard::Matches(&check)
+    } else {
+        AtomicGuard::Missing
+    };
+    stage.publish(target, Some(condition))
+}
+
+/// A stopped process may have left a candidate or a displaced file here.
+/// Only the two images recorded for that index are safe to discard.
+fn check_exchanges(active: &Path, journal: &Journal) -> Result<(), StoreError> {
+    for entry in fs::read_dir(active)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(|s| s.strip_prefix("exchange-")) else {
+            continue;
+        };
+        let index: usize = id.parse().map_err(|_| invalid("invalid exchange index"))?;
+        let change = journal
+            .files
+            .get(index)
+            .ok_or_else(|| invalid("unknown exchange index"))?;
+        let path = entry.path();
+        let image = current(&path)?.ok_or_else(|| conflict(&path))?;
+        if image != change.after && Some(&image) != change.before.as_ref() {
+            return Err(conflict(&path).into());
+        }
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+/// Rollback of a creation must prove ownership of the file it removes.
+/// Move it aside first. Restore an external edit without overwriting any
+/// later creation. Leave both names for recovery if that is no longer possible.
+fn withdraw(
+    active: &Path,
+    index: usize,
+    target: &Path,
+    expected: &Image,
+) -> Result<(), StoreError> {
+    let pending = blob(active, "exchange", index);
+    move_new(target, &pending)?;
+    if !matches!(current(&pending), Ok(Some(ref image)) if image == expected) {
+        move_new(&pending, target)?;
+        sync_directory(target.parent().expect("target parent"))?;
+        sync_directory(active)?;
+        return Err(conflict(target).into());
+    }
+    fs::remove_file(&pending)?;
+    sync_directory(target.parent().expect("target parent"))?;
+    Ok(sync_directory(active)?)
+}
+
 fn replace(
     active: &Path,
     target: &Path,
     index: usize,
     image: &Image,
     kind: &str,
+    expected: Option<&Image>,
 ) -> Result<(), StoreError> {
     let bytes = read_blob(active, kind, index, image)?;
     // Keep crash leftovers in the excluded journal directory. The rename
@@ -659,7 +725,11 @@ fn replace(
     let file = write_private(&replacement, &bytes, image.mode)?;
     check_replacement_access(&file, target, image.mode, Some(&image.access))?;
     drop(file);
-    fs::rename(replacement, target)?;
+    // Only complete, synced candidates enter an exchange slot. Never
+    // discard an unverified displacement as a partial scratch write.
+    let pending = blob(active, "exchange", index);
+    move_new(&replacement, &pending)?;
+    publish(&mut Staged::new(pending), target, expected)?;
     sync_directory(target.parent().expect("target parent"))?;
     Ok(sync_directory(active)?)
 }
@@ -728,7 +798,7 @@ fn check_library_path(
     if count == 3 {
         let target = &library_dirs(root, library)[2];
         for other in other_names {
-            if shares_library_directory(target, &target.with_file_name(other))? {
+            if crate::same_file(target, &target.with_file_name(other))? {
                 return Err(library_alias(library, other));
             }
         }
@@ -746,26 +816,6 @@ fn check_library_path(
         fs::remove_dir(target)?;
     }
     Ok(count)
-}
-
-fn shares_library_directory(target: &Path, other: &Path) -> io::Result<bool> {
-    let metadata = match fs::metadata(other) {
-        Ok(metadata) if metadata.is_dir() => metadata,
-        Ok(_) => return Ok(false),
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let target = fs::metadata(target)?;
-        Ok((metadata.dev(), metadata.ino()) == (target.dev(), target.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        same_file::is_same_file(target, other)
-    }
 }
 
 fn library_alias(library: &str, other: &str) -> StoreError {
@@ -814,10 +864,8 @@ fn owner_marker(directory: &Path) -> io::Result<String> {
         format!("{:x}-{:x}", meta.dev(), meta.ino())
     };
     #[cfg(not(unix))]
-    let identity = format!(
-        "{:x}",
-        Sha256::digest(fs::canonicalize(root)?.as_os_str().as_encoded_bytes())
-    );
+    let identity =
+        crate::ContentHash::new(fs::canonicalize(root)?.as_os_str().as_encoded_bytes()).hex();
     Ok(format!("{OWNER}-{identity}"))
 }
 
@@ -915,19 +963,10 @@ fn read_image(path: &Path) -> Result<Option<(Image, Vec<u8>)>, StoreError> {
     };
     require_type(path, meta.is_file())?;
     require_exact_name(path)?;
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let mut file = options.open(path)?;
+    let file = crate::open_regular(path, OpenOptions::new().read(true))?;
     let meta = file.metadata()?;
-    require_type(path, meta.is_file())?;
     let access = access_fingerprint(&file, path)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    let bytes = crate::store::read_bytes(file, MAX_SOURCE_BYTES)?;
     Ok(Some((
         Image::of(&bytes, mode(&meta.permissions()), access),
         bytes,
@@ -983,7 +1022,17 @@ fn write_private(path: &Path, bytes: &[u8], mode: u32) -> io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path)?;
+    write_image(options.open(path)?, bytes, mode)
+}
+
+fn write_image(mut file: File, bytes: &[u8], mode: u32) -> io::Result<File> {
+    // Never publish an image the recovery reader cannot load.
+    if bytes.len() > MAX_SOURCE_BYTES {
+        return Err(io::Error::new(
+            ErrorKind::FileTooLarge,
+            "library file exceeds 16 MiB",
+        ));
+    }
     file.write_all(bytes)?;
     #[cfg(unix)]
     {

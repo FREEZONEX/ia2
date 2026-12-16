@@ -1,0 +1,7 @@
+description = "A DINT step of 255 must never turn into a SINT step of -1."
+
+[[steps]]
+set = { var = "stride", value = 255 }
+
+[[steps]]
+expect_fault = { contains = "OutOfRange", within_ms = 2000 }

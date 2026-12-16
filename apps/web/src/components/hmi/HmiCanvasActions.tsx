@@ -42,6 +42,7 @@ type PendingConfirm = {
   path: string
   host: HmiHost
   viewGeneration: number
+  runId?: string
   feedGeneration: number
   freshnessGeneration: number
 }
@@ -112,6 +113,7 @@ export function useHmiActions(context: ActionContext) {
       throw new Error("Control is no longer enabled — action not sent")
     }
     const variable = lookupVar(fresh, request.write.variable)
+    if (variable?.access && variable.access !== "write") throw new Error("Variable no longer accepts writes")
     if (!variable || variable.type_name !== request.write.typeName) {
       throw new Error("Live variable or type changed — request the action again")
     }
@@ -158,6 +160,7 @@ export function useHmiActions(context: ActionContext) {
         request.write.value,
         request.write.typeName,
         request.action.kind === "pulse" ? request.action.ms : undefined,
+        request.runId,
       )
       // A write that landed in the program but not on the bus is not a
       // failure and not a success — say exactly that, and never retry.
@@ -207,6 +210,7 @@ export function useHmiActions(context: ActionContext) {
       const request: PendingConfirm = {
         nodeId, action, write: res.write, loaded, path, host,
         viewGeneration: viewGeneration.current,
+        runId: fresh.run_id,
         feedGeneration: liveFeedStore.getGeneration(),
         freshnessGeneration: liveFeedStore.getFreshnessGeneration(),
       }

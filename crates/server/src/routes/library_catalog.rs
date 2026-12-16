@@ -1,6 +1,6 @@
 //! Library import/removal and device-catalog HTTP handlers.
 
-use std::fs;
+use std::collections::HashMap;
 
 use axum::{
     extract::{Path as AxumPath, Query, State},
@@ -26,9 +26,8 @@ pub async fn list_libraries(
         Err(ApiError::NoProject) if project.as_deref().is_none() => None,
         Err(error) => return Err(error),
     };
-    tokio::task::spawn_blocking(move || {
-        let registry = crate::library::scan(state.library_dir.as_deref());
-        let mut out: Vec<_> = registry.iter().map(|l| l.to_summary()).collect();
+    super::language_job(move || {
+        let mut out = crate::library::summaries(state.library_dir.as_deref())?;
         if let Some(store) = store {
             let (versions, slugs) = store.library_state()?;
             for summary in &mut out {
@@ -45,7 +44,7 @@ pub async fn list_libraries(
         Ok(Json(out))
     })
     .await
-    .map_err(library_task_error)?
+    .map_err(ApiError::from)?
 }
 
 #[derive(Debug, Deserialize, TS)]
@@ -75,42 +74,32 @@ pub async fn import_library(
     project: ProjectName,
     Json(req): Json<ImportLibraryRequest>,
 ) -> Result<Json<ImportLibraryResponse>, ApiError> {
-    let store = owned_store(&state, &project)?;
-    tokio::task::spawn_blocking(move || {
-        let registry = crate::library::scan(state.library_dir.as_deref());
-        let lib = registry
-            .into_iter()
-            .find(|l| l.name == req.library)
-            .ok_or_else(|| {
+    super::access::edit(state, project, move |state, store| {
+        let lib =
+            crate::library::find(state.library_dir.as_deref(), &req.library)?.ok_or_else(|| {
                 ApiError::NotFound(format!("library '{}' not in registry", req.library))
             })?;
-
-        let chosen: Vec<&crate::library::RegistryBlockFile> = if req.blocks.is_empty() {
-            lib.blocks.iter().collect()
+        // Preserve the caller's order and exact repeats in the receipt, but
+        // move every source at most once, including for a repeated selector.
+        let imported = if req.blocks.is_empty() {
+            lib.blocks.iter().map(|block| block.file.clone()).collect()
         } else {
             req.blocks
-                .iter()
-                .map(|want| {
-                    lib.blocks.iter().find(|b| &b.file == want).ok_or_else(|| {
-                        ApiError::BadRequest(format!(
-                            "library '{}' has no block file '{want}'",
-                            lib.name
-                        ))
-                    })
-                })
-                .collect::<Result<_, _>>()?
         };
-
-        // Read every source up-front so an unreadable registry file fails
-        // the request before the project is half-written.
-        let mut files = Vec::with_capacity(chosen.len());
-        for block in &chosen {
-            let content = fs::read_to_string(&block.path).map_err(|e| {
-                ApiError::Internal(format!("reading registry block '{}': {e}", block.file))
+        let mut available: HashMap<_, _> = lib
+            .blocks
+            .into_iter()
+            .map(|block| (block.file, Some(block.source)))
+            .collect();
+        let mut files = Vec::with_capacity(available.len().min(imported.len()));
+        for name in &imported {
+            let source = available.get_mut(name).ok_or_else(|| {
+                ApiError::BadRequest(format!("library '{}' has no block file '{name}'", lib.name))
             })?;
-            files.push((block.file.clone(), content));
+            if let Some(contents) = source.take() {
+                files.push((name.clone(), contents));
+            }
         }
-
         store.import_library(&lib.name, &lib.version, &files)?;
         state.emit_mutation(
             store.name(),
@@ -122,23 +111,20 @@ pub async fn import_library(
         Ok(Json(ImportLibraryResponse {
             library: lib.name,
             version: lib.version,
-            imported: files.into_iter().map(|(file, _)| file).collect(),
+            imported,
         }))
     })
     .await
-    .map_err(library_task_error)?
-}
-
-fn library_task_error(error: tokio::task::JoinError) -> ApiError {
-    ApiError::Internal(format!("library task failed: {error}"))
 }
 
 /// GET /api/device-catalog — validated device templates from
 /// `<library-dir>/devices/` (see library/devices/README.md).
 pub async fn list_device_catalog(
     State(state): State<AppState>,
-) -> Json<Vec<crate::catalog::CatalogEntry>> {
-    Json(crate::catalog::scan(state.library_dir.as_deref()))
+) -> Result<Json<Vec<crate::catalog::CatalogEntry>>, ApiError> {
+    super::language_job(move || Json(crate::catalog::scan(state.library_dir.as_deref())))
+        .await
+        .map_err(ApiError::from)
 }
 
 #[derive(Debug, Deserialize)]
@@ -155,7 +141,7 @@ pub async fn match_device_catalog(
     State(state): State<AppState>,
     Query(q): Query<CatalogMatchQuery>,
 ) -> Result<Json<crate::catalog::CatalogEntry>, ApiError> {
-    let entries = crate::catalog::scan(state.library_dir.as_deref());
+    let Json(entries) = list_device_catalog(State(state)).await?;
     crate::catalog::match_identity(&entries, q.vendor_id, q.product_id)
         .cloned()
         .map(Json)
@@ -173,9 +159,9 @@ pub async fn remove_library(
     State(state): State<AppState>,
     project: ProjectName,
     AxumPath(name): AxumPath<String>,
+    _body: axum::body::Bytes,
 ) -> Result<Json<RunResponse>, ApiError> {
-    let store = owned_store(&state, &project)?;
-    tokio::task::spawn_blocking(move || {
+    super::access::edit(state, project, move |state, store| {
         store.remove_library(&name)?;
         state.emit_mutation(
             store.name(),
@@ -185,5 +171,4 @@ pub async fn remove_library(
         Ok(Json(RunResponse { ok: true }))
     })
     .await
-    .map_err(library_task_error)?
 }

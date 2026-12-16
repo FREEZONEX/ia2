@@ -51,7 +51,7 @@ const tank = screen('Tank controls', [
   indicator('compact_alarm', 195, { alarm: 'overflow' }, 140),
   { id: 'details', type: 'nav', label: 'Tank details', target: 'details', x: 24, y: 232, w: 225, h: 36 },
   { id: 'trend', type: 'trend', x: 340, y: 24, w: 460, h: 206, window_s: 30,
-    series: [{ variable: 'level', label: 'Level history' }] },
+    series: [{ variable: 'MAIN.LEVEL', label: 'Level history' }] },
   { id: 'alarms', type: 'alarmlist', x: 340, y: 250, w: 460, h: 150, max_rows: 4 },
 ])
 
@@ -99,7 +99,7 @@ function waitFeedback(page, id, state) {
 function updateFeedback(snapshot, { missing = false, mapped = false, staleTrend = false } = {}) {
   return { ...snapshot, vars: snapshot.vars.flatMap(variable => {
     if (missing && variable.name === 'inlet_cmd') return []
-    if (variable.name === 'overflow') return [{ ...variable, value: 'TRUE', bits: 1 }]
+    if (variable.name === 'overflow') return [{ ...variable, value: 'TRUE', bits: 1, numeric: 1 }]
     if ((mapped && variable.name === 'inlet_cmd') || (staleTrend && variable.name === 'level')) {
       return [{ ...variable, input: { stale: true, device: 'simulated', channel: 'DI0' } }]
     }
@@ -272,9 +272,20 @@ async function writeJourney(browser, entry, upstream, gateway) {
     assert.equal(await input.inputValue(), '42.25')
     await navigate(page, 'Tank details')
     await page.getByText('This is the detail screen', { exact: true }).waitFor()
+    const history = page.waitForResponse(response =>
+      new URL(response.url()).pathname === (entry === 'ide' ? '/api/runtime/history' : '/history'))
     await navigate(page, 'Back to tank')
     await visibleLevel('0')
-    // The trend can be reseeded from real history on screen navigation.
+    // A live polyline alone cannot prove that backfill worked.
+    const stored = await history
+    assert.equal(stored.status(), 200)
+    const params = new URL(stored.url()).searchParams
+    assert.equal(params.get('vars'), 'level')
+    const end = Number(params.get('to_us'))
+    assert.ok(end > 0 && end - Number(params.get('from_us')) <= 31_000_000)
+    const recording = await stored.json()
+    assert.ok(recording.run_id && recording.run_id === stored.request().headers()['x-ia2-run-id'])
+    assert.ok(recording.series[0].points.length)
     await node(page, 'trend').locator('polyline').first().waitFor({ state: 'attached' })
     receipt.trend = { segmentsBeforeResize: beforeTrace, segmentsAfterResize: resizedTrace, reseeded: true }
     if (entry === 'ide') {
@@ -381,9 +392,20 @@ async function writeJourney(browser, entry, upstream, gateway) {
     const sent = page.waitForResponse(response => response.request().method() === 'POST'
       && /\/(?:write|variables\/level)$/.test(new URL(response.url()).pathname))
     await confirm()
-    assert.equal((await sent).status(), 200)
+    const written = await sent
+    assert.equal(written.status(), 200)
+    const { run_id } = await readJson(upstream + (entry === 'ide' ? '/api/runtime/status' : '/status'))
+    assert.ok(run_id)
+    assert.equal(await written.request().headerValue('x-ia2-run-id'), run_id)
     const readback = await waitValue(upstream, entry, 42.25)
     await node(page, 'alarms').getByText('Tank level high — stop the inlet').waitFor()
+    const acked = page.waitForResponse(r => r.request().method() === 'POST'
+      && r.url().endsWith('/alarms/level_high/ack'))
+    await node(page, 'alarms').getByRole('button', { name: 'ack', exact: true }).click()
+    const ack = await acked
+    assert.equal(ack.status(), 200)
+    assert.equal(await ack.request().headerValue('x-ia2-run-id'), run_id)
+    assert.equal((await ack.json()).acked, true)
     assert.equal(receipt.writes.length, 1)
     receipt.readback = { before, after: readback, alarm: 'level_high' }
     log('readback', { entry, writes: receipt.writes, ...receipt.readback })
@@ -489,6 +511,77 @@ async function editJourney(browser, origin, project) {
   }
 }
 
+// The refusal cases above use a gateway that deliberately edits full
+// snapshots. Here the browser talks directly to the real edge.
+async function panelStream(browser, panel) {
+  const page = await browser.newPage()
+  page.setDefaultTimeout(8000)
+  const statuses = []
+  const streams = []
+  const errors = []
+  page.on('pageerror', error => errors.push(String(error)))
+  page.on('request', request => {
+    const url = new URL(request.url())
+    if (url.pathname === '/status') statuses.push(url.search)
+    if (url.pathname === '/events') streams.push(url.search)
+  })
+  await page.addInitScript(() => {
+    window.deltas = []
+    window.lastFrame = null
+    window.EventSource = class extends EventSource {
+      constructor(...args) {
+        super(...args)
+        this.addEventListener('message', event => {
+          const frame = JSON.parse(event.data)
+          window.lastFrame = frame.sequence
+          for (const [, row] of frame.changes ?? []) {
+            if (row.name === 'level') window.deltas.push(row.value)
+          }
+        })
+      }
+    }
+  })
+  try {
+    const first = page.waitForResponse(r => new URL(r.url()).pathname === '/status')
+    const connected = page.waitForResponse(r => new URL(r.url()).pathname === '/events')
+    await openTank(page, 'panel', panel)
+    const coding = (await connected).headers()['content-encoding']
+    assert.equal(coding, 'gzip')
+    const status = await (await first).json()
+    assert.equal(status.last_snapshot, undefined)
+    assert.equal(status.forces, undefined)
+    assert.deepEqual(Object.keys(status.retain), ['attention'])
+    await waitFeedback(page, 'feedback', 'off')
+    const input = node(page, 'level').getByRole('textbox', { name: 'Tank level' })
+    await page.waitForFunction(() => document.querySelector('[data-hmi-id="level"] input')?.placeholder === '42.25')
+    // Leave room for the write before the next periodic full frame.
+    await page.waitForFunction(() => window.lastFrame && window.lastFrame % 300 < 270)
+    await input.fill('12.5')
+    await input.press('Enter')
+    const response = page.waitForResponse(r => r.url().endsWith('/write'))
+    await button(page.getByRole('dialog', { name: 'Confirm action' }), 'Confirm').click()
+    const written = await response
+    assert.equal(written.status(), 200)
+    assert.equal(await written.request().headerValue('x-ia2-run-id'), status.run_id)
+    await page.waitForFunction(() => window.deltas.includes('12.5') &&
+      document.querySelector('[data-hmi-id="level"] input')?.placeholder === '12.50')
+    await waitValue(panel, 'panel', 12.5)
+    assert.ok(statuses.length >= 2 && statuses.every(query => query === '?view=panel'))
+    assert.deepEqual(streams, ['?delta=true'])
+    assert.deepEqual(errors, [])
+    results.panelStream = { statuses, streams, coding, deltas: await page.evaluate(() => window.deltas) }
+    log('panelStream', results.panelStream)
+  } catch (error) {
+    log('panelStreamError', { errors, streams, statuses, ...await page.evaluate(() => ({
+      lastFrame: window.lastFrame, deltas: window.deltas,
+      value: document.querySelector('[data-hmi-id="level"] input')?.placeholder,
+    })) })
+    throw error
+  } finally {
+    await page.close()
+  }
+}
+
 let browser
 try {
   if (evidence) await mkdir(evidence, { recursive: true })
@@ -528,6 +621,7 @@ try {
   results.version = browser.version()
   log('browser', { version: results.version, executable: results.executable, ...results.runtime })
   await writeJourney(browser, 'panel', panel, panelGateway)
+  await panelStream(browser, panel)
   await writeJourney(browser, 'ide', ide, ideGateway)
   await editJourney(browser, ideGateway.origin, project)
   await readJson(ide + '/api/stop', { method: 'POST', headers: { 'X-IA2-Project': 'hmi_browser' } })

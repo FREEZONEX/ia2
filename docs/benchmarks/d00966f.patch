@@ -1,0 +1,123 @@
+--- a/engine_bench.rs
++++ b/engine_bench.rs
+@@ -1,6 +1,10 @@
+ //! Release benchmark. Run from the workspace root. Batch times are ns/op.
+ mod workloads;
+-use ia2_engine::{check, compile};
+-use ia2_st::{run_scan, ScanOutcome};
++use ironplc_bridge::{check, compile};
++use ironplc_vm::{Vm, VmBuffers};
++#[path = "../src/execution.rs"]
++#[allow(dead_code)]
++mod execution;
++use execution::{run_scan, ScanOutcome};
+ use std::{hint::black_box, sync::atomic::AtomicBool, time::Instant};
+
+@@ -111,18 +115,21 @@
+             });
+         }
+-        let mut vm = c.start().unwrap();
++        let mut mem = VmBuffers::from_container(&c);
++        let mut vm = Vm::new().load(&c, &mut mem).unwrap().start().unwrap();
+         let stop = AtomicBool::new(false);
+         let mut us = 0;
+         measure(&format!("scan/{name}"), batch, || {
+             us += 1000;
+-            let outcome = run_scan(black_box(&mut vm), us, &stop).unwrap();
++            let outcome = run_scan(black_box(&mut vm), us, &stop, 0).unwrap();
+             assert_eq!(outcome, ScanOutcome::Completed);
+         });
+         let values = c
+-            .debug()
+-            .variables
++            .debug_section
++            .as_ref()
++            .unwrap()
++            .var_names
+             .iter()
+-            .filter(|s| s.scalar.is_some())
+-            .map(|v| (v.name.as_str(), vm.read_variable_raw(v.slot).unwrap()))
++            .filter(|v| v.function_id == ironplc_container::FunctionId::GLOBAL_SCOPE)
++            .map(|v| (v.name.as_str(), vm.read_variable_raw(v.var_index).unwrap()))
+             .collect::<std::collections::BTreeMap<_, _>>();
+         verify(name, us / 1000, &values);
+@@ -184,8 +191,9 @@
+ }
+
+-fn first_scan(program: &ia2_st::Program) {
+-    let mut vm = program.start().unwrap();
++fn first_scan(program: &ironplc_bridge::Container) {
++    let mut mem = VmBuffers::from_container(program);
++    let mut vm = Vm::new().load(program, &mut mem).unwrap().start().unwrap();
+     let stop = AtomicBool::new(false);
+-    let outcome = run_scan(black_box(&mut vm), 1000, &stop).unwrap();
++    let outcome = run_scan(black_box(&mut vm), 1000, &stop, 0).unwrap();
+     assert_eq!(outcome, ScanOutcome::Completed);
+     black_box(vm);
+--- a/workloads/mod.rs
++++ b/workloads/mod.rs
+@@ -1,5 +1,5 @@
+ //! The same monitor workload can be linked against each revision.
+ use super::measure;
+-use ia2_engine::{
++use ironplc_bridge::{
+     monitor::{AlarmEngine, Historian},
+     VarSnapshot, VarValue,
+@@ -10,8 +10,4 @@
+     for (size, count, batch) in [(256, 128, 100), (8192, 8, 50), (8192, 1024, 10)] {
+         let mut snapshot = VarSnapshot {
+-            instances: None,
+-            run_id: None,
+-            sequence: None,
+-            changes: None,
+             timestamp_us: 0,
+             scan_count: 0,
+@@ -23,9 +19,6 @@
+                     bits: (i as f32).to_bits().into(),
+                     value: i.to_string(),
+-                    numeric: Some(i as f64),
+-                    access: None,
+                     input: None,
+                 })
+-                .map(std::sync::Arc::new)
+                 .collect(),
+         };
+@@ -91,7 +84,5 @@
+                     |s| history.note_snapshot(s),
+                 );
+-                let series = history
+-                    .query(&[format!("sensor_{}", size - 1)], 0, 0, 1000)
+-                    .unwrap();
++                let series = history.query(&[format!("sensor_{}", size - 1)], 0, 0, 1000);
+                 let points = &series.series[0].points;
+                 assert_eq!(points.len(), 106);
+@@ -115,5 +106,5 @@
+                 history.note_snapshot(std::hint::black_box(&snapshot));
+             });
+-            let series = history.query(&["sensor_4095".into()], 0, 0, 1000).unwrap();
++            let series = history.query(&["sensor_4095".into()], 0, 0, 1000);
+             assert_eq!(series.series[0].points.len(), 106);
+             assert_eq!(series.series[0].points[0].v, 4095.0);
+@@ -136,5 +127,5 @@
+     let first = size - changed;
+     for i in first..size {
+-        let row = std::sync::Arc::make_mut(&mut frames[1].vars[i]);
++        let row = &mut frames[1].vars[i];
+         let value = if reverse {
+             (first + size - 1 - i) as f32
+@@ -143,9 +134,5 @@
+         };
+         row.bits = value.to_bits() as u64;
+-        row.numeric = Some(value as f64);
+         row.value = value.to_string();
+-    }
+-    for sample in &mut frames {
+-        sample.changes = Some((first as u32..size as u32).collect());
+     }
+     let mut n = 0;
+@@ -155,5 +142,4 @@
+         current.scan_count = frame.scan_count + n as u64;
+         current.timestamp_us = frame.timestamp_us + n as u64 * 1_000_000;
+-        current.sequence = Some(current.scan_count);
+         observe(std::hint::black_box(current))
+     });

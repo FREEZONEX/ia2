@@ -195,9 +195,9 @@ pub(crate) fn validate_gear_offsets(
 
 /// Reject channel shapes the PDI bit accessors cannot serve: zero-length
 /// entries and non-byte-aligned multi-bit values (`bits.rs` supports
-/// sub-byte offsets only for single-bit channels). Real mode only — sim
-/// mode stores values per name and never touches the bit packers, so
-/// legacy sim configs with odd shapes keep connecting.
+/// sub-byte offsets only for single-bit channels). The live in-memory
+/// adapter warns and uses independent aligned slots for legacy projects.
+/// Both real inputs and isolated logical-clock runs require valid shapes.
 pub(crate) fn validate_channel_shapes(channels: &[EthercatChannel]) -> Result<(), String> {
     let mut problems: Vec<String> = Vec::new();
     for ch in channels {

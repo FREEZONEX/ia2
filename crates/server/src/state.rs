@@ -1,107 +1,16 @@
 use parking_lot::Mutex;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use ia2_engine::ProgramHandle;
 use iomap_modbus::DemoSlave;
-use ironplc_bridge::{ProgramHandle, VarSnapshot};
-use project::ProjectStore;
 use tokio::sync::broadcast;
 
 use crate::edges::AttachmentRegistry;
 use crate::events::{AgentActivity, AppEvent, MutationDetail, MutationEvent};
 
-/// Holds every project the server has open, plus a pointer to the
-/// "active" one. The active project is the implicit target for
-/// requests that don't specify a project name in the `X-IA2-Project`
-/// header — i.e. every existing CLI / single-window IDE workflow.
-///
-/// Order in `open` is insertion order so the IDE's project picker can
-/// present them stably. Active is by name (not index) so removing a
-/// project doesn't dangle the pointer.
-///
-/// The collection is small in practice — a user has maybe 1-3
-/// projects open at a time — so linear scans on `Vec` beat the cache
-/// allocations of a `HashMap`. `find_by_name` is linear and the
-/// length is the number of windows the user is staring at, not a
-/// database.
-#[derive(Default)]
-pub struct ProjectRegistry {
-    open: Vec<ProjectStore>,
-    active: Option<String>,
-}
-
-impl ProjectRegistry {
-    /// Look up a project by name. Returns `None` if no such project
-    /// is open in this server.
-    pub fn get(&self, name: &str) -> Option<&ProjectStore> {
-        self.open.iter().find(|p| p.name() == name)
-    }
-
-    /// Currently-active project (the default target when an HTTP
-    /// request doesn't specify one). `None` until at least one
-    /// project is opened.
-    pub fn active(&self) -> Option<&ProjectStore> {
-        self.active.as_deref().and_then(|n| self.get(n))
-    }
-
-    /// Name of the active project, if any.
-    pub fn active_name(&self) -> Option<&str> {
-        self.active.as_deref()
-    }
-
-    /// Insert a project, replacing any existing entry of the same
-    /// name (re-open is idempotent), and mark it active. Inserting
-    /// the same project a second time keeps its slot in `open` —
-    /// the IDE's picker order is stable across re-opens.
-    pub fn insert_and_activate(&mut self, store: ProjectStore) {
-        let name = store.name().to_string();
-        if let Some(slot) = self.open.iter_mut().find(|p| p.name() == name.as_str()) {
-            *slot = store;
-        } else {
-            self.open.push(store);
-        }
-        self.active = Some(name);
-    }
-
-    /// Mark an already-open project as active. No-op if name isn't
-    /// open. Used by the routes that take an `X-IA2-Project` header
-    /// — touching a project promotes it (LRU-ish behaviour).
-    pub fn set_active(&mut self, name: &str) -> bool {
-        if self.open.iter().any(|p| p.name() == name) {
-            self.active = Some(name.to_string());
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Remove a project. Returns `true` if it was open. If the closed
-    /// project was active, the most-recently-inserted remaining
-    /// project becomes active (or `None` if the set is now empty).
-    pub fn remove(&mut self, name: &str) -> bool {
-        let initial_len = self.open.len();
-        self.open.retain(|p| p.name() != name);
-        let removed = self.open.len() != initial_len;
-        if removed && self.active.as_deref() == Some(name) {
-            self.active = self.open.last().map(|p| p.name().to_string());
-        }
-        removed
-    }
-
-    /// Snapshot of currently-open projects, in insertion order, for
-    /// the `GET /api/projects` endpoint and persistence on shutdown.
-    pub fn iter(&self) -> impl Iterator<Item = &ProjectStore> {
-        self.open.iter()
-    }
-
-    pub fn len(&self) -> usize {
-        self.open.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.open.is_empty()
-    }
-}
+mod projects;
+pub use projects::ProjectRegistry;
 
 /// Tracks agent activity — the source of truth for the IDE's
 /// "agent in control" takeover overlay. Two distinct shapes:
@@ -180,19 +89,49 @@ pub struct AgentSession {
     pub last_heartbeat: Instant,
 }
 
-/// Cached `(tasks_mtime, devices_dir_mtime, program_instances, device_names)` per project.
-pub type StatusMetaEntry = (
-    Option<std::time::SystemTime>,
-    Option<std::time::SystemTime>,
-    Vec<String>,
-    Vec<String>,
-);
+pub type SnapshotFrame = ia2_http::telemetry::Frame;
 
-/// Map from project name to its cached `/api/runtime/status` filesystem metadata.
-pub type StatusMetaCache = Arc<Mutex<std::collections::HashMap<String, StatusMetaEntry>>>;
+/// One shared window per IDE run, newest first. Readers hold at most
+/// the selected frame after releasing the watch guard.
+#[derive(Default)]
+pub struct SnapshotWindow([Option<SnapshotFrame>; 8]);
+
+impl SnapshotWindow {
+    pub(crate) fn as_ref(&self) -> Option<&SnapshotFrame> {
+        self.0[0].as_ref()
+    }
+
+    pub(crate) fn after(&self, sequence: u64, next: bool) -> Option<&SnapshotFrame> {
+        let later = |frame: &&SnapshotFrame| frame.sequence.is_some_and(|s| s > sequence);
+        if next {
+            self.0.iter().rev().flatten().find(later)
+        } else {
+            self.as_ref().filter(later)
+        }
+    }
+
+    pub(crate) fn publish(
+        tx: &tokio::sync::watch::Sender<Self>,
+        frame: SnapshotFrame,
+        capacity: usize,
+    ) {
+        // Fixed for a run. Use at most an eighth of its broadcast depth
+        // for replay. Large layouts keep just the latest frame.
+        let mut incoming = Some(frame);
+        tx.send_modify(|window| {
+            let depth = (capacity / 8).clamp(1, window.0.len());
+            for slot in &mut window.0[..depth] {
+                std::mem::swap(slot, &mut incoming);
+            }
+        });
+        // Release any evicted variable rows and wire buffers outside the lock.
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
+    pub checks: Arc<ia2_engine::CheckCache>,
+    pub schedules: Arc<ia2_engine::ScheduleCache>,
     pub start_time: Instant,
     /// All currently-open projects, plus which one is the implicit
     /// target for requests that don't supply `X-IA2-Project`.
@@ -210,13 +149,16 @@ pub struct AppState {
     /// the previous run is still shutting down. Entries leave on their own
     /// once the scan thread has finished.
     pub draining: Arc<Mutex<Vec<ProgramHandle>>>,
-    /// Held by `POST /api/run` from retiring the previous run to the new
-    /// run owning the slot, so two overlapping starts cannot both spawn.
+    retired: Arc<tokio::sync::Notify>,
+    /// Serialize create/open/close and the handover phase of `POST /api/run`.
+    /// Compiles and Stop do not wait on filesystem work under this gate.
     pub run_gate: Arc<tokio::sync::Mutex<()>>,
     /// Stop cancels starts still compiling or draining, even with an empty slot.
     /// Incremented under the program lock. Never wait on run_gate to stop.
     pub stop_generation: Arc<std::sync::atomic::AtomicU64>,
-    pub engineering: Arc<ironplc_bridge::monitor::engineering::EngineeringService>,
+    /// Unlike an operator Stop, process shutdown rejects all future starts.
+    pub closing: tokio_util::sync::CancellationToken,
+    pub engineering: Arc<ia2_engine::monitor::engineering::EngineeringService>,
     /// How long `POST /api/run` waits for retired runs to finish tearing
     /// down before it refuses to start. A field so a test can shorten it.
     pub run_handover_timeout: Duration,
@@ -224,45 +166,29 @@ pub struct AppState {
     /// Dedicated broadcast channel for high-rate VarSnapshot frames so a slow
     /// SSE subscriber lagging on 10 Hz snapshots never drops low-frequency
     /// structural events (`Mutation`, `Started`, `Stopped`, `Error`, `AgentActivity`).
-    pub snapshot_event_tx: broadcast::Sender<(u64, axum::response::sse::Event)>,
-    /// Cached `(tasks_mtime, devices_dir_mtime, program_instances, device_names)`
-    /// per project so 1 Hz `/api/runtime/status` polls do not re-read and parse
-    /// `tasks.toml` and every `devices/*.toml` on every request.
-    pub status_meta_cache: StatusMetaCache,
+    pub snapshot_event_tx: broadcast::Sender<(u64, SnapshotFrame)>,
     pub demo_slave: DemoSlave,
-    /// The address the in-process demo Modbus slave is listening on
-    /// (e.g. "127.0.0.1:5502"). Empty string when the slave is disabled.
-    pub demo_modbus_addr: String,
+    /// Published only after binding. A failed listener must not
+    /// advertise another process's address as our demo.
+    demo_listener: Arc<OnceLock<(std::net::SocketAddr, tokio::task::JoinHandle<()>)>>,
     /// Currently-open `ssh -N -L` tunnels to edge boxes, keyed by
     /// `(project_name, edge_name)` so two projects with the same edge
     /// name don't fight over the tunnel. Lifecycle is owned by the
     /// server process — dropping an entry kills the child via
     /// `kill_on_drop`.
     pub attachments: Arc<AttachmentRegistry>,
-    /// Most recent `VarSnapshot` from the running bridge. Updated by the
+    /// Recent measured snapshots for reads and guarded waits. Updated by the
     /// SSE forwarder task; persists across stop so the Monitor pane (and
     /// debug agents) can read the last-known state after the program
     /// ends. Cleared on close-project.
-    pub last_snapshot: Arc<Mutex<Option<Arc<VarSnapshot>>>>,
+    pub last_snapshot: tokio::sync::watch::Sender<SnapshotWindow>,
     /// Held for reading during a project-scoped telemetry request or
     /// snapshot update. Switch under a write guard, including all caches.
     /// Never acquire the program slot while holding this guard.
-    pub telemetry_owner: Arc<parking_lot::RwLock<Option<String>>>,
-    /// Last bridge / runtime error surfaced to /api/runtime/status, or
-    /// `None` if the last run is clean. Set by the run handler's stream
-    /// forwarder when a run dies on a VM trap, a VM that failed to start,
-    /// or a scan-thread panic
-    /// (alongside the SSE `Error` + `Stopped` events); cleared by the
-    /// next /api/run.
-    pub last_error: Arc<Mutex<Option<String>>>,
+    pub telemetry_owner: Arc<parking_lot::RwLock<Option<RunOwner>>>,
     pub operation_controls: SharedOperations,
     pub retain_controls:
-        Arc<Mutex<std::collections::HashMap<String, Arc<ironplc_bridge::retain::RetainControl>>>>,
-    /// What the most-recent /api/run call asked the bridge to run.
-    /// Lets the IDE recover "running ad-hoc / running scheduled, which
-    /// PROGRAM(s)" after a page reload without an out-of-band channel.
-    /// Cleared on /api/stop and on close-project.
-    pub running_info: Arc<Mutex<Option<RunningInfo>>>,
+        Arc<Mutex<std::collections::HashMap<String, Arc<ia2_engine::retain::RetainControl>>>>,
     /// Heartbeat tracking for the "agent is in control" IDE overlay.
     /// Updated by `POST /api/agent/heartbeat`; aged out by the
     /// background watchdog task in main.rs.
@@ -280,11 +206,11 @@ pub struct AppState {
     /// ~2 h window). IDE-side runs are ephemeral, so no persistence —
     /// the edge runtime is the one that persists history to disk.
     /// Survives stop and same-project restarts. Cleared on owner change or close.
-    pub historian: Arc<ironplc_bridge::monitor::Historian>,
+    pub historian: Arc<ia2_engine::monitor::Historian>,
     /// Alarm engine rebuilt from `alarms.toml` on every /api/run;
     /// evaluated by the run forwarder on each snapshot. Survives stop
     /// so "what fired" outlives the run; cleared on close-project.
-    pub alarms: Arc<Mutex<ironplc_bridge::monitor::AlarmEngine>>,
+    pub alarms: Arc<Mutex<ia2_engine::monitor::AlarmEngine>>,
     /// Monotonic generation stamped on every launched run and bumped whenever
     /// runtime caches are wiped (e.g. on close-project), so a trailing snapshot
     /// from an old forwarder task cannot repopulate cleared caches.
@@ -298,6 +224,43 @@ pub struct AppState {
 /// Under the `cs` client's 30 s request timeout, which also covers compiling.
 pub const RUN_HANDOVER_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Identifies the live or last stopped run behind the observation caches.
+pub struct RunOwner {
+    pub project: String,
+    pub id: String,
+    pub last_error: Option<String>,
+    pub fault_trace: Option<Arc<ia2_engine::FaultTrace>>,
+    pub teardown: Option<RunTeardown>,
+}
+
+impl RunOwner {
+    pub fn new(project: String, run: &ProgramHandle) -> Self {
+        Self {
+            project,
+            id: run.run_id().to_owned(),
+            last_error: None,
+            fault_trace: None,
+            teardown: None,
+        }
+    }
+}
+
+/// Only exposed after the live slot has been released. The final receipt
+/// stays with this run until its project closes or a new run takes over.
+#[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct RunTeardown {
+    pub project: String,
+    pub pending: bool,
+    pub watchdog_tripped: bool,
+    pub latch_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub timer: Option<ia2_engine::TimerStatus>,
+    pub failsafe_status: Option<ia2_engine::FailsafeStatus>,
+    pub error: Option<String>,
+}
+
 /// Pairs the active `ProgramHandle` with the name of the project it
 /// belongs to. Stored together so `/api/runtime/status` can answer
 /// "what's running, and whose project does it belong to?" without an
@@ -305,6 +268,8 @@ pub const RUN_HANDOVER_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct RunningProgram {
     pub project_name: String,
     pub handle: ProgramHandle,
+    pub info: RunningInfo,
+    pub layout: project::RuntimeLayout,
 }
 
 /// Same shape the frontend uses, on the server side, so /api/runtime/status
@@ -313,7 +278,7 @@ pub struct RunningProgram {
 #[ts(export)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RunningInfo {
-    /// `compile_isolated_in_project_full` path: one PROGRAM from one
+    /// `compile_isolated` path: one PROGRAM from one
     /// .st file.
     Isolated { program: String, file_path: String },
     /// `compile_project_units` path: the tasks.toml schedule, or a
@@ -323,14 +288,35 @@ pub enum RunningInfo {
     Scheduled { programs: Vec<String> },
 }
 
-type SharedOperations = Arc<
-    Mutex<std::collections::HashMap<String, Arc<ironplc_bridge::monitor::operations::Operations>>>,
->;
+type SharedOperations =
+    Arc<Mutex<std::collections::HashMap<String, Arc<ia2_engine::monitor::operations::Operations>>>>;
 
 impl AppState {
+    pub async fn start_demo(&self, configured: &str) -> anyhow::Result<()> {
+        let addr = configured.parse::<std::net::SocketAddr>()?;
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let local = listener.local_addr()?;
+        let slave = self.demo_slave.clone();
+        self.demo_listener.get_or_init(|| {
+            let task = tokio::spawn(async move {
+                if let Err(e) = iomap_modbus::serve_demo_slave(listener, slave).await {
+                    tracing::error!(%e, addr = %local, "demo modbus slave exited");
+                }
+            });
+            (local, task)
+        });
+        Ok(())
+    }
+
+    pub fn demo_modbus_addr(&self) -> String {
+        self.demo_listener
+            .get()
+            .filter(|(_, task)| !task.is_finished())
+            .map(|(addr, _)| addr.to_string())
+            .unwrap_or_default()
+    }
+
     pub fn new(
-        demo_slave: DemoSlave,
-        demo_modbus_addr: String,
         library_dir: Option<std::path::PathBuf>,
         web_dist: Option<std::path::PathBuf>,
     ) -> Self {
@@ -338,73 +324,139 @@ impl AppState {
         // Telemetry is latest-only. Slow readers skip superseded frames.
         let (snapshot_event_tx, _) = broadcast::channel(1);
         Self {
+            checks: Arc::default(),
+            schedules: Arc::default(),
             start_time: Instant::now(),
             projects: Arc::new(Mutex::new(ProjectRegistry::default())),
             program: Arc::new(Mutex::new(None)),
             draining: Arc::new(Mutex::new(Vec::new())),
+            retired: Arc::default(),
             run_gate: Arc::new(tokio::sync::Mutex::new(())),
             engineering: Arc::default(),
             run_handover_timeout: RUN_HANDOVER_TIMEOUT,
             event_tx,
             snapshot_event_tx,
-            status_meta_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
-            demo_slave,
-            demo_modbus_addr,
+            demo_slave: DemoSlave::new(),
+            demo_listener: Arc::default(),
             attachments: AttachmentRegistry::new(),
-            last_snapshot: Arc::new(Mutex::new(None)),
+            last_snapshot: tokio::sync::watch::Sender::new(SnapshotWindow::default()),
             telemetry_owner: Arc::default(),
-            last_error: Arc::new(Mutex::new(None)),
             operation_controls: Arc::default(),
             retain_controls: Arc::new(Mutex::new(std::collections::HashMap::new())),
-            running_info: Arc::new(Mutex::new(None)),
             agent: Arc::new(Mutex::new(AgentActivityState::default())),
             library_dir,
             web_dist,
-            historian: Arc::new(ironplc_bridge::monitor::Historian::in_memory()),
-            alarms: Arc::new(Mutex::new(ironplc_bridge::monitor::AlarmEngine::default())),
+            historian: Arc::new(ia2_engine::monitor::Historian::in_memory()),
+            alarms: Arc::new(Mutex::new(ia2_engine::monitor::AlarmEngine::default())),
             stop_generation: Arc::default(),
+            closing: Default::default(),
             run_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
     /// Take a run out of service without losing track of its teardown.
     ///
-    /// Requesting a stop returns at once, but the scan thread then still runs
-    /// the failsafe pass, a grace period and each device's shutdown. The handle
-    /// stays in `draining` until that and any late reconnect cleanup have
-    /// finished, which is what `wait_until_drained` waits for.
-    /// Retiring the same run twice (a stop
-    /// racing the fault forwarder) is a no-op.
-    pub fn retire(&self, handle: ProgramHandle) {
-        {
-            let mut draining = self.draining.lock();
-            if draining.iter().any(|h| h.same_run(&handle)) {
+    /// Invalidate the publication epoch before releasing the slot. A
+    /// replacement cannot be admitted until this run has joined the drain.
+    pub fn stop_current(&self, slot: &mut Option<RunningProgram>) -> bool {
+        let Some(run) = slot.take() else { return false };
+        self.run_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        run.handle.stop();
+        // Signal the scan first. Then finish any in-flight monitor
+        // publication before telling guarded readers the run has ended.
+        let mut owner = self.telemetry_owner.write();
+        self.last_snapshot.send_modify(|_| {});
+        self.retire(run.handle, owner.as_mut());
+        true
+    }
+
+    pub fn begin_shutdown(&self) -> Vec<ProgramHandle> {
+        let mut slot = self.program.lock();
+        self.closing.cancel();
+        let mut pending = self.draining.lock().clone();
+        if let Some(run) = slot.as_ref() {
+            pending.push(run.handle.clone());
+        }
+        self.stop_current(&mut slot);
+        pending
+    }
+
+    /// Called with both the slot and telemetry write guard held. Mark
+    /// retirement once, before a start can observe an empty live slot.
+    pub fn retire(&self, handle: ProgramHandle, owner: Option<&mut RunOwner>) {
+        if let Some(owner) = owner.filter(|owner| owner.id == handle.run_id()) {
+            if owner.teardown.is_some() {
                 return;
             }
-            draining.push(handle.clone());
+            owner.teardown = Some(RunTeardown {
+                project: owner.project.clone(),
+                pending: true,
+                watchdog_tripped: handle.watchdog_tripped(),
+                latch_reason: handle.latch_reason(),
+                timer: handle.timer_status(),
+                failsafe_status: None,
+                error: None,
+            });
         }
+        self.draining.lock().push(handle.clone());
         let draining = self.draining.clone();
+        let retired = self.retired.clone();
+        let owner = self.telemetry_owner.clone();
+        let events = self.event_tx.clone();
         tokio::spawn(async move {
-            // Requests the stop (harmless if already requested) and returns
-            // once neither the scan nor a late reconnect can write again.
+            // Neither the scan nor a late reconnect may write again.
             handle.wait_for_teardown().await;
+            if let Some(current) = owner
+                .write()
+                .as_mut()
+                .filter(|run| run.id == handle.run_id())
+            {
+                let failure = handle.teardown_error();
+                current.fault_trace = handle.fault_trace();
+                current.teardown = Some(RunTeardown {
+                    project: current.project.clone(),
+                    pending: false,
+                    watchdog_tripped: handle.watchdog_tripped(),
+                    latch_reason: handle.latch_reason(),
+                    timer: handle.timer_status(),
+                    failsafe_status: handle.failsafe_status(),
+                    error: failure.clone(),
+                });
+                // The forwarder can already have reported the scan fault.
+                // Include a later cleanup failure once, even after Stop.
+                let message = match (handle.fault(), failure) {
+                    (Some(prior), Some(reason)) => Some(format!("{prior}. {reason}")),
+                    (None, Some(reason)) => Some(reason),
+                    (prior, None) => prior,
+                };
+                if let Some(new) = message.filter(|msg| Some(msg) != current.last_error.as_ref()) {
+                    current.last_error = Some(new.clone());
+                    let _ = events.send(AppEvent::Error(new));
+                }
+            }
             draining.lock().retain(|h| !h.same_run(&handle));
+            retired.notify_waiters();
         });
     }
 
     /// Wait until no retired run is still tearing down. `Err(n)`: `n` still
     /// were when `timeout` passed.
     pub async fn wait_until_drained(&self, timeout: Duration) -> Result<(), usize> {
-        let deadline = Instant::now() + timeout;
+        let deadline = tokio::time::Instant::now() + timeout;
         loop {
+            // Subscribe before checking so retirement cannot race the wait.
+            let changed = self.retired.notified();
             let busy = self.draining.lock().len();
             if busy == 0 {
                 return Ok(());
             }
-            if Instant::now() >= deadline {
-                return Err(busy);
+            if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                return match self.draining.lock().len() {
+                    0 => Ok(()),
+                    remaining => Err(remaining),
+                };
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -694,14 +746,6 @@ impl AppState {
     ) {
         let project = project.into();
         let topic = topic.into();
-        if topic == "tasks"
-            || topic == "devices"
-            || topic == "project"
-            || topic.starts_with("devices/")
-            || topic.starts_with("device:")
-        {
-            self.status_meta_cache.lock().remove(&project);
-        }
         let _ = self.event_tx.send(AppEvent::Mutation(MutationEvent {
             project,
             topic,
@@ -743,7 +787,7 @@ mod attribution_tests {
     use super::*;
 
     fn state() -> AppState {
-        AppState::new(DemoSlave::new(), "127.0.0.1:5502".into(), None, None)
+        AppState::new(None, None)
     }
 
     #[test]

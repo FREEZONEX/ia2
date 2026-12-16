@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react"
 import { Trash2, X } from "@/components/ui/icons"
+import { describeFbd } from "./shared/locations"
 import { DiagnosticsBanner } from "@/components/editor/DiagnosticsBanner"
 import { DiagramViewport } from "@/components/editor/shared/DiagramViewport"
 import { indexDiagnostics, type DiagnosticKey } from "@/components/editor/shared/diagnostics"
@@ -8,6 +9,7 @@ import { ReadonlyVariablePanel } from "@/components/editor/shared/ReadonlyVariab
 import {
   ParseErrorView,
   useProgramEditor,
+  type DiagramEditorProps,
   type ParseResult,
 } from "@/components/editor/shared/useProgramEditor"
 import {
@@ -22,7 +24,6 @@ import {
 import { onlineBool } from "@/lib/online-vars"
 import { cn } from "@/lib/utils"
 import type { CheckDiagnostic } from "@/types/generated/CheckDiagnostic"
-import type { FbdBlock } from "@/types/generated/FbdBlock"
 import type { FbdLocation } from "@/types/generated/FbdLocation"
 import type { FbdProgram } from "@/types/generated/FbdProgram"
 import { type LivePins, type SelectedWire, type WireDrag } from "./fbd/types"
@@ -47,16 +48,9 @@ export function FBDEditor({
   className,
   readOnly = false,
   path,
-}: {
-  value: string
-  onChange: (next: string) => void
-  className?: string
-  readOnly?: boolean
-  /** Store slug this buffer came from — keeps the project-aware check
-   *  from double-counting the on-disk copy. */
-  path?: string
-}) {
-  const { parsed, diagnostics, online, commit, externalRevision } =
+  reveal,
+}: DiagramEditorProps) {
+  const { parsed, diagnostics, checkNotice, online, commit, externalRevision } =
     useProgramEditor<FbdProgram>({
       value,
       onChange,
@@ -106,6 +100,13 @@ export function FBDEditor({
     setSelectedWire(null)
     setWireDrag(null)
   }, [externalRevision])
+
+  const jump = (loc?: FbdLocation | null) => {
+    if (!loc) return
+    setSelectedWire(null)
+    setSelectedBlockId(loc.kind === "block" ? loc.block_id : null)
+  }
+  useEffect(() => { jump(reveal?.fbd_location) }, [reveal])
 
   // Every hook runs before the parse-error return below.
   const layout = useMemo(
@@ -163,10 +164,12 @@ export function FBDEditor({
           commit(autoLayoutProgram(prog))
         }}
       />
+      {checkNotice}
       {diagnostics.length > 0 && (
         <DiagnosticsBanner
           diagnostics={diagnostics}
-          formatLocation={(d) => describeLocation(d.fbd_location, prog.blocks)}
+          formatLocation={(d) => describeFbd(d.fbd_location, prog.blocks)}
+          onJump={(d) => jump(d.fbd_location)}
         />
       )}
       <div className="flex min-h-0 flex-1 flex-col bg-background">
@@ -284,23 +287,6 @@ function fbdDiagnosticKey(d: CheckDiagnostic): DiagnosticKey {
   if (loc.kind === "block") return { element: loc.block_id }
   if (loc.kind === "variable") return { variable: loc.name }
   return null
-}
-
-function describeLocation(
-  loc: FbdLocation | null | undefined,
-  blocks: FbdBlock[],
-): string {
-  if (!loc) return "—"
-  switch (loc.kind) {
-    case "variable":
-      return `var ${loc.name}`
-    case "block": {
-      const b = blocks.find((bb) => bb.id === loc.block_id)
-      return b ? `block ${b.instance} (${b.fb_type})` : `block ${loc.block_id}`
-    }
-    case "output":
-      return `output ${loc.variable}`
-  }
 }
 
 function safeParse(source: string): ParseResult<FbdProgram> {

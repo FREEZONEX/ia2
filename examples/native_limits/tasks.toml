@@ -1,0 +1,14 @@
+[[tasks]]
+name = "cycle"
+interval_ms = 10
+priority = 1
+
+[[programs]]
+instance = "meter"
+program = "Measure"
+task = "cycle"
+
+[[programs]]
+instance = "check"
+program = "Calibrate"
+task = "cycle"

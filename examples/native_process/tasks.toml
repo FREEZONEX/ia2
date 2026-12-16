@@ -1,0 +1,9 @@
+[[tasks]]
+name = "cycle"
+interval_ms = 5
+priority = 1
+
+[[programs]]
+instance = "main"
+program = "Process256"
+task = "cycle"

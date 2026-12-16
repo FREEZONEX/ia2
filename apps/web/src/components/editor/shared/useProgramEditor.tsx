@@ -5,7 +5,7 @@
  * the language literal and their own `safeParse` / `serialize`:
  *
  *   - a `useMemo` that parses the JSON source into a typed program,
- *   - a 350 ms-debounced poll of the `check` endpoint for diagnostics,
+ *   - a project check for each settled, valid buffer,
  *   - the live values that belong to THIS program (`online`), and
  *   - a `commit(next)` that serialises and calls `onChange`.
  *
@@ -23,13 +23,23 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 
-import { checkProgram } from "@/lib/api"
+import { useProgramCheck, type ProgramCheck } from "./useProgramCheck"
 import { onlineScope, onlineVars, type OnlineVars } from "@/lib/online-vars"
 import { cn } from "@/lib/utils"
 import { useLastSnapshot } from "@/state/live-feed"
 import { useRuntime } from "@/state/runtime"
-import type { CheckDiagnostic } from "@/types/generated/CheckDiagnostic"
+import type { FaultFrame } from "@/types/generated/FaultFrame"
 import type { LdPouType } from "@/types/generated/LdPouType"
+
+export interface DiagramEditorProps {
+  value: string
+  onChange: (next: string) => void
+  className?: string
+  readOnly?: boolean
+  /** Store slug of the buffer, to exclude its saved copy from checks. */
+  path?: string
+  reveal?: Pick<FaultFrame, "ld_location" | "fbd_location" | "sfc_location"> | null
+}
 
 /** Result of an editor's `safeParse`: a typed program or a human error. */
 export type ParseResult<P> =
@@ -37,9 +47,8 @@ export type ParseResult<P> =
   | { kind: "error"; message: string }
 
 /** Everything the shell owns, handed back to the editor. */
-export interface ProgramEditorShell<P> {
+export interface ProgramEditorShell<P> extends ProgramCheck {
   parsed: ParseResult<P>
-  diagnostics: CheckDiagnostic[]
   /** This program's live values, or `null` when none are on the wire —
    *  nothing running, a different program running, a FUNCTION_BLOCK, or a
    *  program scheduled more than once. */
@@ -67,7 +76,7 @@ export function useProgramEditor<P extends { name: string; pou_type: LdPouType }
   const parsed = useMemo(() => parse(value), [value, parse])
 
   // Live runtime reads — drive each editor's online-mode overlay.
-  const { isRunning, running, tasks, projectEpoch } = useRuntime()
+  const { isRunning, running, tasks } = useRuntime()
   const lastSnapshot = useLastSnapshot(true)
   const program = parsed.kind === "ok" ? parsed.program : null
   const scope = useMemo(
@@ -84,37 +93,7 @@ export function useProgramEditor<P extends { name: string; pou_type: LdPouType }
   )
   const online = useMemo(() => onlineVars(lastSnapshot, scope), [lastSnapshot, scope])
 
-  // Diagnostics — 350 ms debounced poll of the HTTP `check` endpoint.
-  // ironplc's LSP doesn't speak graphical JSON, so we re-check whenever
-  // the source settles. Long enough to skip mid-typing keystrokes,
-  // short enough that the squiggle appears promptly.
-  const [diagnostics, setDiagnostics] = useState<CheckDiagnostic[]>([])
-  useEffect(() => {
-    if (parsed.kind === "error") {
-      // JSON itself broken — `check` would just bounce, and the editor
-      // already shows the parse error in-pane.
-      setDiagnostics([])
-      return
-    }
-    let cancelled = false
-    const handle = setTimeout(async () => {
-      try {
-        const next = await checkProgram(value, language, path)
-        if (!cancelled) setDiagnostics(next)
-      } catch (e) {
-        // Network errors aren't program errors — keep the last good
-        // snapshot; logging is enough.
-        if (!cancelled) console.warn(`${language} diagnostics fetch failed:`, e)
-      }
-    }, 350)
-    return () => {
-      cancelled = true
-      clearTimeout(handle)
-    }
-    // projectEpoch: a library import/remove can (un)resolve this POU's
-    // FB references without the buffer changing — re-check.
-  }, [value, parsed.kind, path, projectEpoch, language])
-
+  const check = useProgramCheck(parsed.kind === "ok" ? value : null, language, path)
   const lastCommittedRef = useRef<string | null>(null)
   const prevValueRef = useRef<string>(value)
   const [externalRevision, setExternalRevision] = useState(0)
@@ -139,7 +118,7 @@ export function useProgramEditor<P extends { name: string; pou_type: LdPouType }
     [readOnly, serialize, onChange],
   )
 
-  return { parsed, diagnostics, online, commit, externalRevision }
+  return { parsed, ...check, online, commit, externalRevision }
 }
 
 /** The parse-error fallback all three editors rendered identically

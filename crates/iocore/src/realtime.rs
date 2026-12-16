@@ -1,6 +1,43 @@
-//! Explicit Linux scheduling for dedicated cyclic threads, never the process.
+//! Monotonic deadline waits and explicit scheduling for dedicated cyclic threads.
 
 use std::{env, io, time::Instant};
+
+#[cfg(target_os = "macos")]
+mod darwin;
+#[cfg(target_os = "macos")]
+pub use darwin::{set_current_thread_precedence, DeadlineTimer, TimerWake};
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{DeadlineTimer, TimerWake};
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+mod unsupported {
+    use super::*;
+    pub enum DeadlineTimer {}
+    pub enum TimerWake {}
+
+    impl DeadlineTimer {
+        pub fn open() -> io::Result<(Self, TimerWake)> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "no native scan timer",
+            ))
+        }
+
+        pub fn wait(&mut self, _: Instant) -> io::Result<()> {
+            match *self {}
+        }
+    }
+
+    impl TimerWake {
+        pub fn wake(&self) -> io::Result<()> {
+            match *self {}
+        }
+    }
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub use unsupported::{DeadlineTimer, TimerWake};
 
 /// Set the calling thread's Linux timer slack to 1 ns (minimum coalescing).
 /// Does not require elevated privileges and leaves scheduler policy, nice
@@ -164,7 +201,10 @@ pub fn configured_priority(name: &str) -> io::Result<Option<i32>> {
     match env::var(name) {
         Ok(value) => parse_priority(name, &value).map(Some),
         Err(env::VarError::NotPresent) => Ok(None),
-        Err(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
+        Err(env::VarError::NotUnicode(_)) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{name} must be 1..=20"),
+        )),
     }
 }
 
@@ -187,8 +227,12 @@ pub fn parse_priority(name: &str, value: &str) -> io::Result<i32> {
         })
 }
 
-/// Apply and read back SCHED_RR on the calling thread. Call only after spawning
-/// auxiliary workers: newly created native threads can inherit this policy.
+// Linux UAPI <linux/sched.h>. Some libc targets omit SCHED_RESET_ON_FORK.
+// Do not promote any thread or process that a driver later starts.
+#[cfg(target_os = "linux")]
+const ROUND_ROBIN: libc::c_int = libc::SCHED_RR | 0x4000_0000;
+
+/// Apply and read back SCHED_RR plus reset-on-fork on the calling thread.
 /// An explicit request must fail closed if permissions or readback fail.
 pub fn set_current_thread_round_robin(priority: i32) -> io::Result<()> {
     if !(1..=20).contains(&priority) {
@@ -204,10 +248,10 @@ pub fn set_current_thread_round_robin(priority: i32) -> io::Result<()> {
         };
         // SAFETY: pid 0 selects the calling thread. The kernel ABI takes
         // this single integer, and the call only reads it.
-        if unsafe { libc::syscall(libc::SYS_sched_setscheduler, 0, libc::SCHED_RR, &params) } != 0 {
+        if unsafe { libc::syscall(libc::SYS_sched_setscheduler, 0, ROUND_ROBIN, &params) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        if linux_thread_policy()? != (libc::SCHED_RR, priority) {
+        if linux_thread_policy()? != (ROUND_ROBIN, priority) {
             return Err(io::Error::other("round-robin scheduling readback mismatch"));
         }
         Ok(())
@@ -337,7 +381,7 @@ mod tests {
             let before = policy();
             match set_current_thread_round_robin(9) {
                 Ok(()) => {
-                    assert_eq!(policy(), (libc::SCHED_RR, 9));
+                    assert_eq!(policy(), (ROUND_ROBIN, 9));
                     eprintln!("child SCHED_RR 9 readback verified");
                 }
                 Err(error) => {

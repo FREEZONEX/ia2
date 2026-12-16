@@ -29,7 +29,7 @@ import { ErrorBox } from "@/components/ui/error-box"
 import { Field } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { NumberCell } from "@/components/ui/number-cell"
-import { monitorWriteValue } from "./monitor-values"
+import { canWriteMonitorType, monitorWriteValue } from "./monitor-values"
 import { encodeForWrite } from "@/lib/write-encoding"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { PaneHeader } from "@/components/ui/pane-header"
@@ -84,7 +84,7 @@ export function EdgePane() {
         edge={currentEdge}
         attached={attached?.name === currentEdge.name}
         onSave={saveEdge}
-        onAttach={() => attachEdge(currentEdge.name)}
+        onAttach={() => attachEdge(currentEdge)}
         onDetach={detachEdge}
       />
     </main>
@@ -114,44 +114,62 @@ function Editor({
   const [deployLog, setDeployLog] = useState<DeployReport | null>(null)
   const [deployError, setDeployError] = useState<string | null>(null)
   const mountedRef = useRef(true)
-  const probeSeqRef = useRef(0)
+  const inFlight = useRef<AbortController | null>(null)
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
-      probeSeqRef.current++
+      inFlight.current?.abort()
     }
   }, [])
 
+  const probeNow = useCallback(async (interactive = true) => {
+    if (!interactive && inFlight.current) return
+    inFlight.current?.abort()
+    const request = new AbortController()
+    inFlight.current = request
+    if (interactive) setProbing(true)
+    try {
+      const next = await probeEdge(edge.name, request.signal)
+      if (!request.signal.aborted) setProbe(next)
+    } catch (e) {
+      if (request.signal.aborted) return
+      setProbe({
+        reachable: false,
+        scan_count: null,
+        uptime_secs: null,
+        runtime_version: null,
+        fieldbus_healthy: null,
+        unhealthy_devices: [],
+        watchdog_tripped: null,
+        latch_reason: null,
+        failsafe_status: null,
+        fault: null,
+        snapshot_tap: null,
+        supervision: null,
+        error: String(e),
+      })
+    } finally {
+      if (inFlight.current === request) {
+        inFlight.current = null
+        if (!request.signal.aborted) setProbing(false)
+      }
+    }
+  }, [edge.name])
+
+  // An attachment event or a notes edit can produce a fresh Edge object
+  // with the same target. Keep its probe until the endpoint itself changes.
   useEffect(() => {
     setProbe(null)
     setDeployLog(null)
     setDeployError(null)
-  }, [edge])
-
-  // Auto-probe on entry and every 10s with in-flight guard so slow SSH probes never stack.
-  const probeName = edge.name
-  const setProbeRef = useRef(setProbe)
-  setProbeRef.current = setProbe
-  useEffect(() => {
-    let cancelled = false
-    let timer: ReturnType<typeof setTimeout> | null = null
-    const tick = async () => {
-      if (cancelled) return
-      try {
-        const result = await probeEdge(probeName)
-        if (!cancelled) setProbeRef.current(result)
-      } catch {
-        /* ignore — backend may have moved between project loads */
-      }
-      if (!cancelled) timer = setTimeout(() => void tick(), 10_000)
-    }
-    void tick()
+    void probeNow()
+    const timer = setInterval(() => void probeNow(false), 10_000)
     return () => {
-      cancelled = true
-      if (timer !== null) clearTimeout(timer)
+      clearInterval(timer)
+      inFlight.current?.abort()
     }
-  }, [probeName])
+  }, [probeNow, edge.host, edge.ssh_port, edge.ssh_user, edge.runtime_port])
 
   const handleSave = useCallback(async () => {
     if (saving || !dirty) return
@@ -179,35 +197,6 @@ function Editor({
 
   const update = (patch: Partial<Edge>) => setDraft({ ...draft, ...patch })
 
-  const probeNow = async () => {
-    const seq = ++probeSeqRef.current
-    setProbing(true)
-    try {
-      const next = await probeEdge(edge.name)
-      if (!mountedRef.current || seq !== probeSeqRef.current) return
-      setProbe(next)
-    } catch (e) {
-      if (!mountedRef.current || seq !== probeSeqRef.current) return
-      setProbe({
-        reachable: false,
-        scan_count: null,
-        uptime_secs: null,
-        runtime_version: null,
-        fieldbus_healthy: null,
-        unhealthy_devices: [],
-        watchdog_tripped: null,
-        latch_reason: null,
-        failsafe_status: null,
-        fault: null,
-        snapshot_tap: null,
-        supervision: null,
-        error: String(e),
-      })
-    } finally {
-      if (mountedRef.current && seq === probeSeqRef.current) setProbing(false)
-    }
-  }
-
   const changeAttachment = async () => {
     if (attachmentPending) return
     setAttachmentPending(true)
@@ -230,7 +219,7 @@ function Editor({
     setDeployError(null)
     setDeployLog(null)
     try {
-      const report = await deployEdge(edge.name)
+      const report = await deployEdge(edge)
       if (!mountedRef.current) return
       setDeployLog(report)
       // Re-probe so the user sees the new uptime + scan count climb.
@@ -327,7 +316,7 @@ function Editor({
             Actions
           </div>
           <div className="flex flex-wrap gap-2">
-            <Button size="sm" variant="outline" onClick={probeNow} disabled={probing}>
+            <Button size="sm" variant="outline" onClick={() => void probeNow()} disabled={probing}>
               {probing ? (
                 <Loader2 className="mr-1.5 size-3 animate-spin" />
               ) : (
@@ -369,9 +358,9 @@ function Editor({
                 size="sm"
                 variant="outline"
                 onClick={() => void changeAttachment()}
-                disabled={probe?.reachable !== true || attachmentPending}
+                disabled={dirty || probe?.reachable !== true || attachmentPending}
                 title={
-                  probe?.reachable
+                  dirty ? "Save changes before attaching" : probe?.reachable
                     ? "Open SSH port-forward and stream live variables from the edge runtime"
                     : "Edge unreachable — probe first"
                 }
@@ -424,7 +413,7 @@ function Editor({
       <TabsContent value="logs" className="flex flex-col"><LogsPanel name={edge.name} /></TabsContent>
       <TabsContent value="discover" className="flex flex-col"><DiscoverPanel name={edge.name} /></TabsContent>
       <TabsContent value="system" className="flex flex-col"><SystemPanel name={edge.name} /></TabsContent>
-      <TabsContent value="debug" className="flex flex-col"><DebugPanel name={edge.name} /></TabsContent>
+      <TabsContent value="debug" className="flex flex-col"><DebugPanel key={edge.name} name={edge.name} /></TabsContent>
       </Tabs>
     </>
   )
@@ -716,19 +705,26 @@ function DebugPanel({ name }: { name: string }) {
   const { observation, observe } = useScanOverruns()
   const issuedPoll = useRef(0)
   const appliedPoll = useRef(0)
+  const currentRun = useRef<string | undefined>(undefined)
   const refresh = useCallback(async () => {
     const poll = ++issuedPoll.current
     try {
       const next = await fetchEdgeStatus(name)
       if (poll <= appliedPoll.current) return
       appliedPoll.current = poll
+      if (next.run_id !== currentRun.current) {
+        currentRun.current = next.run_id
+        setForceVar("")
+        setForceVal("")
+      }
       setStatus(next)
-      observe(next, `${name}/${next.runtime_id ?? next.project}`)
+      observe(next, `${name}/${next.run_id ?? next.runtime_id ?? next.project}`)
       setError(null)
     } catch (e) {
       if (poll <= appliedPoll.current) return
       appliedPoll.current = poll
       observe(null)
+      setStatus(null)
       setError(String(e))
     }
   }, [name, observe])
@@ -757,13 +753,17 @@ function DebugPanel({ name }: { name: string }) {
     }
   }, [])
 
+  const runId = status?.run_id
+  const disabled = busy || !runId
   const op = async (
     o: "pause" | "resume" | "step" | "force" | "unforce",
     body?: Record<string, unknown>,
   ) => {
+    if (!runId || busy) return
     setBusy(true)
     try {
-      await edgeRuntimeOp(name, o, body)
+      await edgeRuntimeOp(name, o, runId, body)
+      if (o === "force" && opMountedRef.current && runId === currentRun.current) setForceVal("")
       if (opMountedRef.current) await refresh()
     } catch (e) {
       if (opMountedRef.current) setError(String(e))
@@ -776,6 +776,9 @@ function DebugPanel({ name }: { name: string }) {
   const halted = mode === "paused" || mode === "step"
   const forced = new Set((status?.forces ?? []).map((f) => f.name))
   const vars = status?.last_snapshot?.vars ?? []
+  const sameRun = runId && runId === status?.last_snapshot?.run_id
+  const targets = sameRun ? vars.filter(v => canWriteMonitorType(v.type_name) && v.access !== "read_only" && !v.input?.stale) : []
+  const target = targets.find(v => v.name === forceVar)
 
   return (
     <div className="flex-1 space-y-4 overflow-auto p-4">
@@ -794,14 +797,19 @@ function DebugPanel({ name }: { name: string }) {
           scan {status ? status.scan_count.toLocaleString() : "—"}
         </span>
         <ScanOverruns observation={observation} />
+        {status?.deployment_version && (
+          <span className="truncate font-mono text-xs text-muted-foreground" title="Loaded version">
+            {status.deployment_version}
+          </span>
+        )}
         <div className="ml-auto flex gap-1.5">
           {halted ? (
-            <Button size="sm" variant="outline" disabled={busy} onClick={() => void op("resume")}>
+            <Button size="sm" variant="outline" disabled={disabled} onClick={() => void op("resume")}>
               <Play className="mr-1.5 size-3" />
               Resume
             </Button>
           ) : (
-            <Button size="sm" variant="outline" disabled={busy} onClick={() => void op("pause")}>
+            <Button size="sm" variant="outline" disabled={disabled} onClick={() => void op("pause")}>
               <Pause className="mr-1.5 size-3" />
               Pause
             </Button>
@@ -809,7 +817,7 @@ function DebugPanel({ name }: { name: string }) {
           <Button
             size="sm"
             variant="outline"
-            disabled={busy}
+            disabled={disabled}
             onClick={() => void op("step", { cycles: 1 })}
           >
             <StepForward className="mr-1.5 size-3" />
@@ -819,6 +827,10 @@ function DebugPanel({ name }: { name: string }) {
       </div>
 
       {error && <ErrorBox>{error}</ErrorBox>}
+      {status && !runId && <ErrorBox>Read only. This edge does not report a run ID.</ErrorBox>}
+      {runId && status?.last_snapshot && !sameRun && (
+        <ErrorBox>Waiting for a snapshot from the current run.</ErrorBox>
+      )}
 
       <div className="overflow-hidden rounded-md border border-border">
         <div className="min-w-0 overflow-x-auto">
@@ -853,7 +865,7 @@ function DebugPanel({ name }: { name: string }) {
                     {forced.has(v.name) && (
                       <button
                         title="Unforce"
-                        disabled={busy}
+                        disabled={disabled}
                         onClick={() => void op("unforce", { name: v.name })}
                         className="text-muted-foreground hover:text-foreground"
                       >
@@ -871,13 +883,13 @@ function DebugPanel({ name }: { name: string }) {
       <div className="flex flex-wrap items-end gap-2">
         <div className="min-w-48 flex-1 space-y-1.5">
           <Label className="text-xs text-muted-foreground">
-            Force a variable (BOOL / INT / REAL)
+            Force a variable
           </Label>
           <EnumSelect
             value={forceVar}
-            onValueChange={setForceVar}
+            onValueChange={(name) => { setForceVar(name); setForceVal("") }}
             placeholder="Select variable…"
-            options={vars.map((v) => ({
+            options={targets.map((v) => ({
               value: v.name,
               label: `${v.name} (${v.type_name})`,
             }))}
@@ -885,9 +897,10 @@ function DebugPanel({ name }: { name: string }) {
           />
         </div>
         <Input
-          className="h-9 w-32 font-mono"
+          disabled={disabled || !target}
+          className="h-9 w-52 font-mono"
           placeholder={
-            vars.find((v) => v.name === forceVar)?.type_name.toUpperCase() === "BOOL"
+            target?.type_name.toUpperCase() === "BOOL"
               ? "TRUE / FALSE"
               : "value"
           }
@@ -896,10 +909,10 @@ function DebugPanel({ name }: { name: string }) {
         />
         <Button
           size="sm"
-          disabled={busy || !forceVar || forceVal.trim() === ""}
+          disabled={disabled || !target || forceVal.trim() === ""}
           onClick={() => {
-            const target = vars.find((v) => v.name === forceVar)
-            const typeName = target?.type_name ?? "INT"
+            if (!target) return
+            const typeName = target.type_name
             try {
               const raw = forceVal.trim()
               const numeric =
@@ -913,9 +926,7 @@ function DebugPanel({ name }: { name: string }) {
                         })()
                   : monitorWriteValue(raw, typeName)
               const encoded = encodeForWrite(numeric, typeName)
-              void op("force", { name: forceVar, value: encoded }).then(() =>
-                setForceVal(""),
-              )
+              void op("force", { name: forceVar, value: encoded })
             } catch (e) {
               setError(String(e))
             }
@@ -1056,6 +1067,18 @@ function StatusGrid({ probe }: { probe: EdgeProbe }) {
         }
       />
       <Stat label="Runtime version" value={probe.runtime_version ?? "—"} />
+      {probe.snapshot_dropped != null && (
+        <Stat
+          label="Skipped snapshots"
+          value={Number(probe.snapshot_dropped).toLocaleString()}
+        />
+      )}
+      {probe.history_persist_dropped != null && (
+        <Stat
+          label="History rows lost on disk"
+          value={Number(probe.history_persist_dropped).toLocaleString()}
+        />
+      )}
       {!probe.reachable && probe.error && (
         <div className="col-span-full">
           <ErrorBox>{probe.error}</ErrorBox>

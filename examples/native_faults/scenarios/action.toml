@@ -1,0 +1,10 @@
+description = "Follow the caller of a failed calculation back to the chart action."
+
+[[steps]]
+expect = { var = "average", op = "eq", value = 24 }
+
+[[steps]]
+set = { var = "count", value = 0 }
+
+[[steps]]
+expect_fault = { contains = "DivideByZero" }

@@ -372,9 +372,7 @@ impl IoDevice for CanopenDevice {
 
     async fn shutdown(&mut self) -> Result<(), IoError> {
         self.inhibit_outputs();
-        if let Some(t) = self.io_task.take() {
-            t.abort();
-        }
+        iocore::abort_and_join(self.io_task.take(), "CANopen I/O task").await?;
         tracing::info!(device = %self.name, "canopen adapter stopped");
         Ok(())
     }

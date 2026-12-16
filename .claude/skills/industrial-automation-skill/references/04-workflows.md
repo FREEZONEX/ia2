@@ -75,7 +75,7 @@ cs project check ~/Documents/IA2/tank_ctrl
 
 ## C. Configure tasks.toml + run the full schedule
 
-`cs run` (no `--program`) runs the whole tasks.toml — every scheduled PROGRAM, each in its own container, round-robin on one scan thread. The only rejected shape is 2+ PROGRAMs that *also* share a `VAR_GLOBAL` (globals aren't shared across instances). See `01-mental-model.md` fact 2.
+`cs run` (no `--program`) runs the whole tasks.toml. Each scheduled PROGRAM has private state and its own period on a single scan thread. Use `VAR_GLOBAL CONSTANT` for fixed values across instances. Mutable globals require a single instance. See `01-mental-model.md` fact 2.
 
 ```bash
 cs --project tank_ctrl get tasks --etag-file tasks.etag --server "$SRV"
@@ -141,9 +141,9 @@ cs deploy field_pi --server "$SRV"                            # tar → ssh → 
 cs probe  field_pi --server "$SRV"                            # confirm the runtime came up and runs (✓, not ⚠)
 ```
 
-Deploy ships the project **and** the `ia2-runtime` binary — but only if a **Linux ELF** for the edge's arch is present in `target/` (the deploy guards against shipping a wrong-arch/host binary, e.g. a macOS build); otherwise it carries forward the runtime already on the box. So cross-compile `ia2-runtime` for the edge's arch yourself before a binary-bearing deploy — there's no CI building artifacts. The edge runs headless; RETAIN state lives in `<install_dir>/state/retain.json` on the box.
+Set `IA2_RUNTIME_BIN` on the server to choose an exact Linux executable. A bad override fails the deploy. Without one, IA2 looks for a sibling `ia2-runtime` and then an adjacent release build. With no ELF it carries forward the edge runtime. Build for the edge architecture and verify the artifact. Before a stop or version switch the installer compares native ELF class, byte order and machine to the target shell. This does not verify libraries or program identity. A disabled unit still running or queued blocks staging. RETAIN lives in `<install_dir>/state/retain.json` on the box.
 
-**Deploy fails closed** (`ok:false`, exit 1): a remote systemd restart that doesn't come back, a broken tar stream, or a missing `VERSION=` stamp all fail the deploy and print the remote log — it will not report success on a half-applied push. install_dir/systemd *drift* surfaces as a structured `warning` on an otherwise-successful deploy (the project shipped, but the box's layout isn't what the config expects — read it).
+**Check the deploy log.** A system stop or restart failure, a broken tar stream or a missing `VERSION=` stamp fails deployment (`ok:false`, exit 1). Use one system manager with noninteractive stop and restart access. Check for an inactive unit and no pending job after Stop. Exit 74 means unconfirmed teardown. The shipped unit uses `RestartPreventExitStatus=74`. Check installed settings, adapter results and the final RETAIN receipt before manual recovery. A restart refusal requires a confirmed stop before file rollback. If cancellation fails, the installer clears its own selection and keeps both versions. Inspect the service, files and plant state before manual recovery. A mismatch between install_dir and systemd appears as a structured `warning` on an otherwise successful deployment.
 
 ---
 

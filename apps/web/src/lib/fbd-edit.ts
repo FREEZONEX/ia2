@@ -86,7 +86,7 @@ export function addBlock(
  * Remove a block by id. Any wire that pointed AT the removed block
  * (as a source via `Block { block_id }`) is rewritten to a default
  * literal — the alternative would be silently breaking those bindings
- * and emitting a confusing diagnostic from ironplc.
+ * and emitting a confusing diagnostic from ia2-st.
  *
  * Output bindings sourced from the removed block are likewise dropped.
  */

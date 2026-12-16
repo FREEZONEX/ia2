@@ -15,24 +15,27 @@ name = "cs"
 path = "src/main.rs"
 
 [dependencies]
-clap = { version = "4", features = ["derive"] }
+clap.workspace = true
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 percent-encoding.workspace = true
 anyhow = { workspace = true }
-# Sync HTTP client for the runtime debug subcommands. ureq is the
-# smallest mainstream option that doesn't drag tokio into the CLI's
-# dependency closure; the CLI is already mostly synchronous and we
-# only need request-response semantics.
-ureq = { version = "2", default-features = false, features = ["json"] }
+# Share the server's HTTP stack. One deadline covers DNS through the full
+# body; the transport never replays a submitted command.
+hyper = { version = "1", features = ["http1", "client"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+http-body-util = "0.1"
+tokio.workspace = true
 # Scenario files for `cs sim run` are TOML — same format as the rest
 # of the project's config surface.
 toml = { workspace = true }
 
-ironplc-bridge = { path = "../ironplc-bridge" }
+ia2-engine = { path = "../engine" }
 project = { path = "../project" }
 
 [dev-dependencies]
+# Independent HTTP reader used by the CLI integration fixtures.
+ureq = { version = "2", default-features = false, features = ["json"] }
 assert_cmd = "2"
 predicates = "3"
 tempfile = "3"

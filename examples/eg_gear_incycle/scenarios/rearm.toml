@@ -1,0 +1,40 @@
+description = "A reverse travel trip stays latched until the simulated gear sees disengage"
+
+# This project uses only the in-memory bus and its virtual master.
+# Cross the negative travel limit. Increasing the limit cannot reset a trip.
+[[steps]]
+set = { var = "ratio_num", value = 1.0 }
+[[steps]]
+set = { var = "ratio_den", value = 1.0 }
+[[steps]]
+set = { var = "ratio_step", value = 1.0 }
+[[steps]]
+set = { var = "max_travel", value = 20.0 }
+[[steps]]
+set = { var = "master_vel", value = -2.0 }
+[[steps]]
+set = { var = "engage", value = true }
+[[steps]]
+expect = { var = "g_trip_fb", op = "is_true", within_ms = 1000 }
+[[steps]]
+expect = { var = "g_engaged_fb", op = "is_false", within_ms = 100 }
+[[steps]]
+set = { var = "max_travel", value = 500.0 }
+[[steps]]
+set = { var = "master_vel", value = 0.0 }
+[[steps]]
+expect_never = { var = "g_engaged_fb", op = "is_true", during_ms = 200 }
+[[steps]]
+expect = { var = "g_trip_fb", op = "is_true", within_ms = 100 }
+[[steps]]
+set = { var = "engage", value = false }
+[[steps]]
+expect = { var = "g_trip_fb", op = "is_false", within_ms = 1000 }
+[[steps]]
+set = { var = "engage", value = true }
+[[steps]]
+expect = { var = "g_engaged_fb", op = "is_true", within_ms = 1000 }
+[[steps]]
+set = { var = "engage", value = false }
+[[steps]]
+expect = { var = "g_engaged_fb", op = "is_false", within_ms = 1000 }

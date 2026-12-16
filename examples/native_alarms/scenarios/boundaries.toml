@@ -1,0 +1,79 @@
+description = "Distinguish adjacent 64-bit counts, keep return thresholds exact and time a steady high input."
+
+[[steps]]
+expect_alarm = { id = "high", active = true }
+
+[[steps]]
+expect_alarm = { id = "low", active = true }
+
+[[steps]]
+expect_alarm = { id = "high_inclusive", active = true }
+
+[[steps]]
+expect_alarm = { id = "rollover", active = true }
+
+[[steps]]
+expect_alarm = { id = "sustained", active = true, within_ms = 2000 }
+
+[[steps]]
+set = { var = "total", value = 9007199254740992 }
+
+[[steps]]
+expect_alarm = { id = "high_inclusive", active = true }
+
+[[steps]]
+expect_alarm = { id = "sustained", active = false }
+
+[[steps]]
+set = { var = "total", value = 9007199254740991 }
+
+[[steps]]
+expect_alarm = { id = "high", active = true }
+
+[[steps]]
+expect_alarm = { id = "high_inclusive", active = false }
+
+[[steps]]
+set = { var = "total", value = 9007199254740990 }
+
+[[steps]]
+expect_alarm = { id = "high", active = false }
+
+[[steps]]
+set = { var = "offset", value = -9007199254740992 }
+
+[[steps]]
+expect_alarm = { id = "low", active = true }
+
+[[steps]]
+set = { var = "offset", value = -9007199254740991 }
+
+[[steps]]
+expect_alarm = { id = "low", active = false }
+
+[[steps]]
+set = { var = "lot", value = "18446744073709551614" }
+
+[[steps]]
+expect_alarm = { id = "rollover", active = false }
+
+[[steps]]
+set = { var = "total", value = 9007199254740992 }
+
+[[steps]]
+expect_alarm = { id = "high", active = false }
+
+[[steps]]
+expect_alarm = { id = "high_inclusive", active = false }
+
+[[steps]]
+set = { var = "total", value = 9007199254740993 }
+
+[[steps]]
+expect_alarm = { id = "high", active = true }
+
+[[steps]]
+expect_alarm = { id = "empty", active = false }
+
+[[steps]]
+expect_alarm = { id = "sustained", active = true, within_ms = 2000 }

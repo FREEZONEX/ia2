@@ -1,6 +1,6 @@
 # process-control — IEC 61131-3 ST process-control FB library
 
-Common process-control function blocks for IA2 (the vendored ironplc dialect),
+Common process-control function blocks for the IA2 Structured Text compiler,
 all pure ST with no standard-FB dependencies (timing is always done by manually
 accumulating `dt_s`, so it is offline-testable and portable across dialects).
 The whole library passes `cs check pous/*.st` (all files checked together, so the
@@ -95,82 +95,28 @@ demo's cross-file FB references resolve) and a full `cs project check` compile
   resolves the FB types across all the files in one pass. To reuse the demo in a real
   project, copy `demo_main.st` along with the `fb_*.st` files it instantiates.
 
-### Validation commands (as-delivered observed results)
+### Local validation
 
-```text
-$ target/release/cs check library/process-control/pous/*.st
-✓ 45 files clean        # exit code 0
+Check the library and its callers together. The offline gate copies them
+into a temporary project and executes `scenarios/demo-level.toml` on the
+local runtime. The scenario exercises the level loop and its diagnostics.
+It does not exercise every operating mode of every block.
 
-# cross-file + codegen full validation (temporary project of all 45 pous files:
-# 44 FBs + demo_main, which instantiates 28 of them -- validates the whole library
-# + demo in one pass)
-$ target/release/cs project check /tmp/libcheck-p2
-✓ project libcheck_p2 compiles cleanly
+```bash
+target/release/cs check library/process-control/pous/*.st
+python3 -B scripts/ia2_local.py release
 ```
 
-## Dialect gotchas hit (vendored ironplc / cs)
+### IA2 language notes
 
-1. **`cs check` resolves types across every file passed in one invocation; a file
-   checked on its own sees only its own declarations.** When a PROGRAM instantiates an
-   FB declared in another file, checking that file alone reports `P2008 Cannot
-   determine kind of type identifier` + `P4012 invocation is not a variable in scope`;
-   passing the interdependent set together (`cs check pous/*.st`) resolves the
-   references and the check passes. A project-level compile (`cs project check <dir>`,
-   offline, no server needed) resolves across the whole project the same way and also
-   runs codegen. This is why the demo is checked with `cs check pous/*.st` rather than
-   on its own.
-2. **`dt` / `DT` is a reserved word** (the DATE_AND_TIME type); using it as a variable
-   name is an immediate P0002 syntax error. This library uniformly uses `dt_s`,
-   `td_s`, `ti_s`.
-3. **Duplicate FUNCTION_BLOCK declarations are tolerated under a project compile**
-   (observed: the same FB, same name and body, appearing in two files, passes
-   `cs project check` with no duplicate-declaration error). The library keeps a single
-   declaration per FB; the tolerance is only worth knowing if you vendor a block a
-   project already defines elsewhere, since the compiler then won't flag the clash.
-4. **`MAX()` / `ABS()` / `SQRT()` are observed usable** (both the static check and the
-   project-compile codegen pass; SQRT is actually used by `FB_SQRT_FLOW`). For
-   portability this library still implements MAX/ABS with inline `IF` (e.g. the
-   divide-by-zero floor in `FB_SCALE`), not relying on the built-in function table.
-5. **The following are all verified usable** (probed one by one before writing the
-   library): non-ASCII UTF-8 in `(* ... *)` comments and characters like the arrow and
-   greater-or-equal sign, scientific-notation
-   literals (`1.0E-6`), negative-literal initial values, early `RETURN` inside an FB
-   body, `VAR_INPUT` defaults (`kp : REAL := 1.0;`, including default-TRUE ones such as
-   `enable1 : BOOL := TRUE`), multi-line named-parameter calls, expressions directly as
-   arguments (`c4 := fault_a AND fault_b`, `ff := gas_flow * 0.01`), one instance's
-   output directly as another call's argument (`permissive1 := mot.out_run`),
-   `CASE ... OF 1, 2: ... ELSE ... END_CASE`,
-   `WHILE ... DO ... END_WHILE` (both static check and project codegen pass, probe-verified;
-   `FB_DEADTIME8` uses it as a bounded catch-up shift loop, <=8 iterations/scan to keep
-   scan determinism), identifiers like
-   `enable/reset/auto/direct/total/state/out/q` not colliding with reserved words, and
-   a project with multiple PROGRAMs and multiple tasks.toml `[[programs]]` entries bound
-   to one task. Counter-example: an IF/ELSIF branch body cannot contain only a comment
-   with no statement (an empty statement list is a P0002 syntax error).
-6. **General dialect rules** (inherited from the IA2 skill docs, followed by this
-   library): use `AND/OR/NOT` for booleans, not `&&/||/!`; end every statement with `;`
-   (including the last one before `END_IF`); do not write CONFIGURATION/TASK in POU
-   files (synthesized from tasks.toml); prefer manual `dt_s` accumulation for timing
-   over TON/TP instances (testable, portable -- this library's zero standard-FB
-   dependency stems from this).
-7. **An ARRAY in FUNCTION_BLOCK scope cannot be codegen'd (and `cs check` does not catch
-   it).** `ARRAY[1..8] OF REAL` in an FB's VAR / VAR_INPUT **passes the static check**
-   (including variable-index reads/writes), but the project compile reports
-   `P9999 Capability is not implemented` at the codegen stage
-   (`compile_array.rs#L156`: `array_vars` only registers PROGRAM-scope variables).
-   PROGRAM-scope arrays are fully usable (element reads/writes, variable indices, and
-   `:= [..]` literal initialization all pass codegen); passing a whole array as an
-   argument to an FB is naturally also unusable. This is why `FB_CHAR` uses scalar
-   point pairs x1..x8/y1..y8 instead of an array. Lesson: **passing `cs check` is not
-   passing codegen** -- always probe new syntax all the way through with
-   `cs project check`.
-8. **An FB instance's output member cannot be the leftmost operand of an IF/ELSIF
-   condition (and `cs check` does not catch it).** `IF inst.q THEN`, `IF NOT inst.q
-   THEN`, `IF (inst.q) THEN`, `IF inst.r > 0.5 THEN` all pass the static check, but the
-   project-compile codegen reports P9999 (`compile_expr.rs#L36`: the condition type is
-   taken from the leftmost operand's resolved_type, and a structured variable lacks that
-   annotation). `IF b AND inst.q THEN` (the member not leftmost), the right-hand value
-   `x := inst.q`, the right-hand expression `x := inst.q AND b`, and the call argument
-   `good := NOT inst.q` are all usable. The idiom (used throughout the demo): copy the
-   FB output into a local variable first, then use the local in the condition. Observed
-   on 0.3.0.
+- Keep exactly one definition of each FB. A duplicate name, even with
+  different casing, fails the build. A file checked alone cannot resolve
+  declarations from other files.
+- `DT` is the DATE_AND_TIME type. Use `dt_s` for the task interval in
+  seconds. These blocks implement their own time accumulation. Nested
+  FBs and timers are also supported by the compiler.
+- `FB_CHAR` keeps eight scalar point pairs as its public interface. The
+  compiler also accepts typed arrays and read-only `VAR_IN_OUT CONSTANT`
+  references. See [the array example](../../examples/native_data).
+- Use `tasks.toml` for periods and instances. See the
+  [compiler and execution limits](../../docs/adr/0003-native-engine.md).

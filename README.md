@@ -2,10 +2,12 @@
 
 A simple, agent-first IDE + runtime for IEC 61131-3 PLC programming.
 
-> Positioned against Codesys / TwinCAT / Step 7 — same standard,
-> 1/50 the complexity. **Agents (Claude Code, Codex, Cursor) are
-> first-class users alongside humans.** Every feature reachable via
-> GUI is also reachable via the `cs` CLI and the HTTP API.
+IA2 compiles Structured Text locally in Rust. The IDE server, `cs` and
+headless runtime use the same compiler and execution engine. Each scheduled
+PROGRAM has its own state. The host controls cadence, pause, step, I/O and
+recovery. See the [engine design and limits](docs/adr/0003-native-engine.md),
+[local validation guide](docs/local-regression.md) and
+[measured results and regressions](docs/benchmarks/native.md).
 
 https://github.com/user-attachments/assets/e363937c-cf95-4b37-971d-4bcc532c960f
 
@@ -29,14 +31,17 @@ That's the [vercel-labs/skills](https://github.com/vercel-labs/skills) installer
 
 ### The binaries — `cs` + `ia2-server`
 
-The skill drives a small Rust CLI and a local server. Route **A** builds them for you; on route **B** (or to do it by hand) build once — needs the Rust toolchain ([rustup.rs](https://rustup.rs)):
+The skill drives a small Rust CLI and a local server. Both routes need
+[Rust](https://rustup.rs) 1.95 or newer. Route **A** builds the binaries
+for you. For route **B**, build them once from the checkout.
 
 ```bash
-git clone --recursive https://github.com/supcon-international/ia2
+git clone https://github.com/supcon-international/ia2
 cd ia2 && ./scripts/install-skill.sh
 ```
 
-`scripts/install-skill.sh` builds `cs` + `ia2-server` (plus its `lsp-launcher` sidecar for editor language support) into `~/.local/bin` (it also installs the skill, so it doubles as a no-`npx`, do-everything one-shot). Then:
+`scripts/install-skill.sh` builds `cs`, `ia2-server` and the native ST language service `lsp-launcher` using `Cargo.lock`. It installs them together in `~/.local/bin` and installs the skill and function block library.
+For Web development, [generate the TypeScript bindings](#run-the-ide) from the Rust workspace as a separate step.
 
 Already have a clone and only want local agent discovery, with no build or network access? Run `./scripts/install-skill.sh --skill-only`. It copies the complete skill and creates the Codex-native `~/.agents/skills/industrial-automation-skill` discovery link without touching binaries or hardware.
 
@@ -58,13 +63,64 @@ for commands. [HTTP contract](docs/api.md#shared-operator-operations)
 
 ## Quickstart
 
+### Verify the backend without hardware
+
+From a regular checkout on macOS or Linux with Python 3 and Rust 1.95 or newer,
+run the following commands. The compiler, VM, standard function blocks and
+editor service all ship in this checkout.
+
+```bash
+cargo fetch --locked
+python3 scripts/offline-regression.py --suite native
+```
+
+The gate builds the release binaries and checks temporary copies of the
+[ST examples](examples/native_st), [arrays and structures](examples/native_data),
+[bulk copies, reductions and channel calibration](examples/native_bulk), [timers and counters](examples/native_blocks),
+[date calculations](examples/native_calendar), [selection and loops](examples/native_selection),
+[block arrays](examples/native_channels), [256-channel cyclic processing](examples/native_process),
+[alarm precision](examples/native_alarms), [fault locations](examples/native_faults),
+[text operations](examples/native_strings), [indexed references](examples/native_refs),
+[retained FB state](examples/native_retain), [recipe recovery](examples/native_recipes),
+[instance selection](examples/native_instances), [shared task timing](examples/native_tasks),
+[write receipts](examples/native_writes)
+and the [process library](library/process-control). It uses private loopback
+listeners, an empty project registry and no field devices.
+
+`cs check` validates local sources together. `P9002` indicates incomplete
+analysis after earlier errors or a compiler limit. Correct the first
+errors and repeat the check before running the project.
+
+### Reproduce a scan from a checkout
+
+With a built `cs`, run the same virtual clock as the IDE directly from
+disk. These commands open no server or device.
+
+```bash
+target/release/cs sim run examples/native_writes/scenarios/pulse.toml --virtual \
+  --project-dir examples/native_writes --watch left.Running,right.Tick --trace pulse.jsonl
+target/release/cs sim run examples/native_faults/scenarios/diagrams.toml --virtual \
+  --project-dir examples/native_faults --watch accepted,windowCount
+```
+
+The first recording spans 81 timestamps. An empty cell means the slower
+task did not run at that instant. The second scenario expects a divide by
+zero and traces it through ST, SFC, FBD and LD. Its fault report shows
+the actual operation `DINT#120 / DINT#0`, while the last recorded
+`windowCount` is still 4. Choose a regular trace
+file separate from the scenario. On either clock, `cs sim run --json` lists
+any input limits applied by write governance in `clamps`.
+For a live local run, follow the frames in Monitor or read `cs runtime status --json`.
+The editor checks the source revision before navigating.
+
 ### Run the IDE
 
 ```bash
 # one-time
 . "$HOME/.cargo/env"
-pnpm install
-cargo test -p server   # populates apps/web/src/types/generated/
+cargo fetch --locked
+pnpm install --frozen-lockfile
+cargo test --locked --workspace --lib --bins export_bindings_
 
 # dev mode — two terminals
 pnpm --filter @cs/web dev      # → http://localhost:3000
@@ -78,7 +134,7 @@ cargo run -p server --release -- --static-dir apps/web/dist
 ### Drive it from the CLI
 
 ```bash
-cargo build -p ia2-cli
+cargo build --locked -p ia2-cli
 alias cs=./target/debug/cs
 
 # the mental model is bash-sized: 4 resource verbs + an API escape hatch
@@ -88,7 +144,8 @@ cs get devices/plc1 --etag-file plc1.etag > cfg.json   # preserve this read's ve
 # edit cfg.json, then replace only the version just read:
 cs set devices/plc1 --from cfg.json --if-match @plc1.etag
 cs rm  hmi/overview                     # delete
-cs api POST /api/edges/pi/attach        # anything else in docs/api.md — full parity
+cs get edges/pi --etag-file pi.etag
+cs api POST /api/edges/pi/attach --if-match @pi.etag  # reject a changed target
 
 # author + validate (offline where possible)
 cs check pous/safe_start.ld.json        # validate any language; `cs check P0002` explains a code
@@ -109,14 +166,32 @@ cs set alarms --from alarms.json --if-match @alarms.etag
 cs run                                  # schedule everything in tasks.toml
 # Waits for the previous run's device cleanup, including late reconnects.
 # A 409 after 10 s starts nothing; retry after cleanup finishes.
+cs sim run scenarios/pulse.toml --virtual --json  # logical clock, e.g. examples/native_writes
+# This cold run uses a private VM per instance. It leaves the live run alone.
+# In examples/eg_gear_incycle, keep the explicit _sim NIC.
+cs sim run scenarios/rearm.toml --virtual --json  # 116 gear updates at 2 ms
+# Use the default clock for physical I/O, scan_sync, RETAIN and watchdogs.
 cs sim run scenarios/fill.toml          # PROVE behaviour against the sim device layer — CI-ready
+# Use a matching server. Run IDs guard live commands and cleanup.
+# Integer assertions retain 64-bit precision. Quote a ULINT above 2^63-1.
+# A momentary command can use set = { var = "start", value = true, pulse_ms = 500 }.
 # Terminal-fault scenarios use expect_fault = { contains = "...", within_ms = 5000 }.
 # See examples/execution_budget for an ST infinite-loop regression.
 cs runtime status                       # compare running_project with the selected project
+cs get runtime/status                   # configuration_source=running shows the launch plan
+cs get runtime/timing                   # per-instance start delay, duration percentiles and deadline misses
+cs get edges/field_pi/timing            # same measurements for a configured edge
 cs runtime snapshot --vars level,pump   # live values
-cs runtime force pump_pct 50.0          # type-aware: REAL bit-packed, BOOL as 0/1
+cs runtime force pump_pct 50.0          # live type determines encoding
+cs runtime write parts 9007199254740993 # exact for a ULINT, even above 2^53
+cs runtime write settle LT#1250000ns    # matching typed scalar, here LTIME
+cs runtime write gain LREAL#0.5         # decimal point needs digits on both sides
+# For --edge NAME use matching IDE and edge builds. Writes and forces
+# carry the run ID observed with the target type. Review any 409 before retrying.
 cs get runtime/alarms && cs runtime ack level_high
-cs get runtime/history --query vars=level   # 1 Hz historian, ~2 h window
+cs get runtime/history --query vars=level   # 1 Hz, up to 7,200 points per tag
+cs get runtime/history/previous --query vars=level   # last sampled run of this project
+cs get edges/field_pi/history/previous --query vars=level   # previous edge run
 cs stop                                 # global local stop, also cancels pending starts
 
 # ship it
@@ -136,7 +211,22 @@ For commissioning, save the device, probe the target and import selected
 points before mapping them.
 Use **Monitor → Timing** to compare actual scan rate, missed deadlines and
 bus round trips. The last frame after Stop is historical. Verify device
-outputs separately.
+outputs separately. `cs stop` returns on request. Match `run_id` in
+`cs runtime status --json` and inspect `teardown.pending`,
+`teardown.error` and `teardown.failsafe_status` for the final result.
+By default `cs sim run` also checks device cleanup before reporting success.
+An unexpected output inhibit fails the scenario even if the VM keeps
+scanning. After Stop check `teardown.watchdog_tripped` and `teardown.latch_reason`.
+If five consecutive deadlines triggered it, `teardown.timer.watchdog` preserves
+each start delay and execution duration. Linux inherits scheduling by default.
+When explicitly requested, `cs runtime status` shows the timer thread's
+verified `SCHED_RR` priority. On macOS the [scan thread](docs/edge-deploy.md#experimental-scan-diagnostics-offline-preparation)
+requests higher relative importance under ordinary time sharing. Set
+`IA2_MACOS_SCAN_PRECEDENCE=0` before launching IA2 to inherit the launcher policy.
+`expect_never` checks consecutive published samples and fails on a gap.
+Use `--trace run.jsonl` to inspect the sequence and each observed value.
+Both panels accept [incremental monitoring](docs/api.md#incremental-event-streams)
+and recover from a complete sample after reconnecting.
 
 Every command's `--help` explains when to call it and
 what to call next — written for agent readers.
@@ -148,9 +238,10 @@ An adapter acknowledgement does not confirm wire delivery or physical outputs.
 
 Existing documents require the ETag from the original read, or explicit
 `cs set --force` for an intentional full replacement. A stale version gets
-HTTP 412 / CLI exit 2: re-read and reapply your edit, without discarding the
-other writer's changes. New named resources need no flag. Raw `cs api`
-whole-document PUTs are unconditional unless a precondition is sent.
+HTTP 412 / CLI exit 2. Re-read and reapply your edits. A second server
+editing the same project can get HTTP 503 during a write. Read the current
+version before retrying. New named resources need no flag. See the
+[document version contract](docs/api.md#document-versions-and-concurrent-edits).
 
 Capture the screen version with `cs get hmi/overview --etag-file overview.etag`
 before authoring layout operations. Submit your edits with
@@ -186,7 +277,7 @@ to read the capture status over the edge's loopback monitor connection.
 
 JSON for graphical languages (not PLCopen XML) so agents and
 `git diff` can read it. LD / FBD / SFC are transpiled to ST before
-reaching ironplc; the intermediate ST is observable via
+compilation by `ia2-st`. Inspect the generated source with
 `cs transpile foo.ld.json`. `alarms.toml` declares alarm conditions
 (limit + deadband + delay + severity) that the runtime's alarm engine
 evaluates — with an ISA-18.2-shaped ack/journal lifecycle — and
@@ -200,7 +291,11 @@ for Linux edge boxes. Install the systemd unit (`infra/ia2.service`);
 its `INSTALL_DIR` is the single source of truth for where the runtime
 and project live, and the edge's `install_dir` must match it (`cs
 deploy` warns on drift). `cs deploy <edge>` then tars the project over
-SSH, swaps the `current` symlink atomically, and restarts the unit.
+SSH. For an enabled system unit, Deploy stops it, swaps `current`
+atomically and restarts it. Grant noninteractive access to both
+`systemctl stop ia2` and `systemctl restart ia2` on that host. The
+[handover and recovery rules](docs/edge-deploy.md#rollback) cover failed
+starts, lost connections and earlier service files.
 
 The server reaches a deployed runtime over `ssh + curl` to its HTTP
 monitor: it tries the configured `runtime_port`, then falls back to
@@ -237,8 +332,7 @@ syntax). Either way it teaches the agent
 the whole `cs` workflow: the meta-primitive mental model (`ls/get/set/rm` + `api`),
 the mandatory `cs agent run` session pattern, end-to-end recipes
 including scenario simulation and alarms/history, the exact
-device/iomap/tasks/alarms JSON shapes, IEC 61131-3 quirks ironplc
-actually accepts, and a troubleshooting table. It also carries three
+device/iomap/tasks/alarms JSON shapes, supported ST syntax and limits, and a troubleshooting table. It also carries three
 checklists: `first-contact` (find the local server port, see what's
 open), `offline-readiness` (separate simulation proof from bench
 evidence), and `handoff` (compile clean, release forces, report state)
@@ -255,8 +349,7 @@ The [Tier0 control bridge reference](examples/tier0-control/README.md) demonstra
 
 ## License
 
-IA2 is licensed under [Apache-2.0](LICENSE). Vendored IronPLC carries its own
-[MIT license](vendor/ironplc/LICENSE); other dependencies retain their respective licenses.
+IA2 is licensed under [Apache-2.0](LICENSE). Third-party dependencies retain their respective licenses.
 
 
 ### Live SDO upload (read only)
@@ -289,8 +382,10 @@ the bounded sequence diagnostics with `cs get runtime/status`.
 
 RETAIN storage and recovery: [identity, compatible layouts, migration and loss
 budgets](docs/retain-recovery.md). Inspect a declared persistent run through
-`cs get runtime/retain` and `cs get runtime/retain/checkpoint`; the same result is
-visible in the Monitor and edge panel. Legacy files require an explicit,
+`cs get runtime/retain` and `cs get runtime/retain/checkpoint`. The latter
+exports the exact file, decoded state and receipt as validated JSON. Fixed
+arrays and structures use one key per supported scalar field or element.
+The Monitor and edge panel show recovery and storage health. Legacy files require an explicit,
 source-preserving transition to schema 3.
 
 ### Inspect the engineering state

@@ -1,11 +1,8 @@
 /**
  * Shared diagnostics banner for LD / FBD / SFC editors.
  *
- * Replaces the three near-identical local banners that each editor used
- * to define. Renders one row per diagnostic with the message + the
- * graphical-source location; each row expands on demand to show the
- * full context / related / RST explanation that ironplc ships with
- * every problem code.
+ * A row expands to show compiler context, related ranges and the
+ * explanation for the diagnostic code.
  *
  * Each editor passes a `formatLocation` that knows how to describe
  * its own `*_location` field — that way this component stays
@@ -72,10 +69,10 @@ function Row({
 }) {
   const [expanded, setExpanded] = useState(false)
   // We have something more to show if ANY of the thick fields is
-  // populated — context lines, related labels, or the embedded RST
+  // populated — context lines, related labels, or the compiler
   // explanation.
   const hasMore =
-    d.context.length > 0 || d.related.length > 0 || d.explanation !== null
+    d.context.length > 0 || d.related.length > 0 || d.explanation != null
   return (
     <li>
       <div className="flex items-start gap-2 px-3 py-1">
@@ -128,9 +125,6 @@ function Row({
 function Detail({ d }: { d: CheckDiagnostic }) {
   return (
     <div className="border-t border-destructive/15 bg-destructive/[0.04] px-3 py-2 text-[13px]">
-      {/* Context entries: short structured fragments like
-          `variable=ghost`. ironplc emits these via Diagnostic.described
-          (one fragment per call to `with_context*`). */}
       {d.context.length > 0 && (
         <ul className="mb-2 space-y-0.5">
           {d.context.map((c, i) => (
@@ -157,9 +151,6 @@ function Detail({ d }: { d: CheckDiagnostic }) {
           ))}
         </ul>
       )}
-      {/* The embedded RST page. Collapsed by default — agents see
-          this in the JSON payload directly; humans expand the
-          `<details>` when they want the full prose. */}
       {d.explanation && (
         <details className="mt-1">
           <summary className="cursor-pointer text-muted-foreground hover:text-foreground">

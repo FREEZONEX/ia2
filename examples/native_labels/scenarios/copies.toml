@@ -1,0 +1,85 @@
+description = "Copy a label, change both sides, call a function twice and check independent storage."
+
+[[steps]]
+expect = { var = "copiesOk", op = "is_true" }
+
+[[steps]]
+expect = { var = "swapped", op = "is_true" }
+
+[[steps]]
+expect = { var = "textOk", op = "is_true" }
+
+[[steps]]
+expect = { var = "callsOk", op = "is_true" }
+
+[[steps]]
+expect = { var = "selectedOk", op = "is_true" }
+
+[[steps]]
+expect = { var = "resetOk", op = "is_true" }
+
+[[steps]]
+expect = { var = "batch", op = "eq", value = 19 }
+
+[[steps]]
+expect = { var = "firstLength", op = "eq", value = 4 }
+
+[[steps]]
+set = { var = "alt", value = true }
+
+[[steps]]
+set = { var = "id", value = 0 }
+
+[[steps]]
+expect = { var = "copiesOk", op = "is_true" }
+
+[[steps]]
+expect = { var = "swapped", op = "is_true" }
+
+[[steps]]
+expect = { var = "textOk", op = "is_true" }
+
+[[steps]]
+expect = { var = "callsOk", op = "is_true" }
+
+[[steps]]
+expect = { var = "selectedOk", op = "is_true" }
+
+[[steps]]
+expect = { var = "resetOk", op = "is_true" }
+
+[[steps]]
+expect = { var = "batch", op = "eq", value = 19 }
+
+[[steps]]
+expect = { var = "firstLength", op = "eq", value = 1 }
+
+[[steps]]
+set = { var = "next", value = -1 }
+
+[[steps]]
+set = { var = "id", value = 1 }
+
+[[steps]]
+expect = { var = "copiesOk", op = "is_true" }
+
+[[steps]]
+expect = { var = "swapped", op = "is_true" }
+
+[[steps]]
+expect = { var = "textOk", op = "is_true" }
+
+[[steps]]
+expect = { var = "callsOk", op = "is_true" }
+
+[[steps]]
+expect = { var = "selectedOk", op = "is_true" }
+
+[[steps]]
+expect = { var = "resetOk", op = "is_true" }
+
+[[steps]]
+expect = { var = "batch", op = "eq", value = 38 }
+
+[[steps]]
+expect = { var = "firstLength", op = "eq", value = 1 }

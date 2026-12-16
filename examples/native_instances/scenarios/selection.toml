@@ -1,0 +1,25 @@
+description = "The instance selected by the rule owns both the write and its readback."
+
+[[steps]]
+set = { var = "MÜHLE_ΟΣ.VALUE", value = 120 }
+
+[[steps]]
+expect = { var = "mühle_ος.value", op = "eq", value = 17 }
+
+[[steps]]
+expect = { var = "mühle_οσ.Value", op = "eq", value = 0 }
+
+[[steps]]
+expect = { var = "MÜHLE_ΟΣ.mirrored", op = "eq", value = 17 }
+
+[[steps]]
+set = { var = "mühle_ος.value", value = 11 }
+
+[[steps]]
+expect = { var = "MÜHLE_ΟΣ.VALUE", op = "eq", value = 11 }
+
+[[steps]]
+expect = { var = "MIRRORED", op = "eq", value = 11 }
+
+[[steps]]
+expect = { var = "mühle_οσ.Value", op = "eq", value = 0 }

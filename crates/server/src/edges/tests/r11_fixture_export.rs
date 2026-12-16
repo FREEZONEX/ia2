@@ -1,10 +1,9 @@
 //! Export the real deploy generator for an offline systemd experiment.
 
 use super::*;
-use sha2::{Digest, Sha256};
 
 fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    project::ContentHash::new(bytes).hex()
 }
 
 #[test]
@@ -21,9 +20,12 @@ fn export_production_deploy_template() {
         Some("r11-runtime"),
         None,
     );
+    let trailer = script.trailer;
+    let script = script.command;
     assert_eq!(script.matches("__R11_INSTALL_ROOT__").count(), 1);
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let source = std::fs::read(root.join("crates/server/src/edges.rs")).unwrap();
+    let entry = std::fs::read(root.join("crates/server/src/edges.rs")).unwrap();
+    let source = std::fs::read(root.join("crates/server/src/edges/deploy.rs")).unwrap();
     let service = std::fs::read(root.join("infra/ia2.service")).unwrap();
     let git = |args: &[&str]| {
         let result = std::process::Command::new("git")
@@ -39,8 +41,10 @@ fn export_production_deploy_template() {
         "source_commit": git(&["rev-parse", "HEAD"]),
         "source_dirty": !git(&["status", "--porcelain"]).is_empty(),
         "production_unit_alias": EDGE_UNIT,
+        "transfer_trailer": trailer,
         "install_placeholder": "__R11_INSTALL_ROOT__",
-        "edges_rs_sha256": digest(&source),
+        "edges_rs_sha256": digest(&entry),
+        "deploy_rs_sha256": digest(&source),
         "service_sha256": digest(&service),
         "deploy_template_sha256": digest(script.as_bytes()),
         "evidence": "OFFLINE_EXPORT_ONLY",

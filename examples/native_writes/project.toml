@@ -1,0 +1,90 @@
+name = "native_writes"
+version = "0.1"
+
+[governance]
+write_mode = "allowlist"
+
+[[governance.rules]]
+variable = "Narrow"
+
+[[governance.rules]]
+variable = "Enabled"
+
+[[governance.rules]]
+variable = "Count"
+min = 0.0
+max = 4294967295.0
+
+[[governance.rules]]
+variable = "Capped"
+min = 0.0
+max = 3000000000.0
+
+[[governance.rules]]
+variable = "Gain"
+
+[[governance.rules]]
+variable = "Fixed"
+
+[[governance.rules]]
+variable = "FullWidth"
+
+[[governance.rules]]
+variable = "Outside"
+
+[[governance.rules]]
+variable = "Low"
+
+[[governance.rules]]
+variable = "WideFlags"
+
+[[governance.rules]]
+variable = "Delay"
+
+[[governance.rules]]
+variable = "DayMark"
+
+[[governance.rules]]
+variable = "DayTime"
+
+[[governance.rules]]
+variable = "ClockMark"
+
+[[governance.rules]]
+variable = "Sample"
+min = -2.0
+max = 2.0
+
+[[governance.rules]]
+variable = "Guarded"
+min = 0.0
+max = 9007199254740992.0
+
+[[governance.rules]]
+variable = "ExactCeiling"
+max = 9007199254740995
+
+[[governance.rules]]
+variable = "LotId"
+min = 9007199254740993
+max = "18446744073709551614"
+
+[[governance.rules]]
+variable = "SignedPoint"
+min = -9007199254740995
+max = -9007199254740993
+
+[[governance.rules]]
+variable = "FloatLimit"
+min = 9007199254740993
+max = 9007199254740995
+
+[[governance.rules]]
+variable = "NoFloat"
+min = 9007199254740993
+max = 9007199254740993
+
+[[governance.rules]]
+variable = "RealLimit"
+min = -1.0
+max = 1.0

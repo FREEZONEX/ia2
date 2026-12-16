@@ -1,0 +1,34 @@
+[[tasks]]
+name = "cycle"
+interval_ms = 10
+priority = 1
+
+[[programs]]
+instance = "main"
+program = "Main"
+task = "cycle"
+
+[[programs]]
+instance = "capture"
+program = "Capture"
+task = "cycle"
+
+[[programs]]
+instance = "bank"
+program = "ChannelBank"
+task = "cycle"
+
+[[programs]]
+instance = "calibration"
+program = "Calibrate"
+task = "cycle"
+
+[[programs]]
+instance = "filter"
+program = "BankFilter"
+task = "cycle"
+
+[[programs]]
+instance = "rack"
+program = "Interleave"
+task = "cycle"

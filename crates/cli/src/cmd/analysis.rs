@@ -1,11 +1,9 @@
-//! Offline, bridge-direct subcommands — `check`, `transpile`, `explain`,
-//! `symbols`. These never touch the HTTP server; they call the ironplc
-//! bridge and the project store directly.
+//! Offline source analysis uses the same compiler and project store as the server.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use ironplc_bridge::CheckDiagnostic;
+use ia2_engine::CheckDiagnostic;
 use project::PouLanguage;
 
 pub(crate) fn cmd_check(files: &[PathBuf], json: bool, explain: bool) -> Result<i32> {
@@ -13,14 +11,21 @@ pub(crate) fn cmd_check(files: &[PathBuf], json: bool, explain: bool) -> Result<
     // others as declaration context, so `cs check pous/*.st` resolves
     // FUNCTION_BLOCKs declared in sibling files exactly like a project
     // compile would. A single file behaves as before (empty context).
+    let mut reader = project::SourceReader::default();
     let mut inputs = Vec::with_capacity(files.len());
     for file in files {
         let language = language_for_path(file)?;
-        let source =
-            std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+        // An explicit CLI argument may be a symlink. Project-internal
+        // reads, in contrast, never follow replacement links.
+        let target = file
+            .canonicalize()
+            .with_context(|| format!("resolving {}", file.display()))?;
+        let source = reader
+            .read(&target)
+            .with_context(|| format!("reading {}", file.display()))?;
         inputs.push((file.display().to_string(), source, language));
     }
-    let per_file = ironplc_bridge::check_sources_together(&inputs);
+    let per_file = ia2_engine::check_sources_together(&inputs);
 
     let mut all: Vec<FileDiagnostics> = Vec::with_capacity(files.len());
     let mut any_errors = false;
@@ -42,7 +47,7 @@ pub(crate) fn cmd_check(files: &[PathBuf], json: bool, explain: bool) -> Result<
                 "diagnostics": &f.diagnostics,
             })).collect::<Vec<_>>(),
         });
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        crate::http::print_json(&value)?;
     } else {
         for f in &all {
             print_diagnostics_human(&f.file, &f.diagnostics, explain);
@@ -79,25 +84,16 @@ fn print_diagnostics_human(file: &Path, diags: &[CheckDiagnostic], explain: bool
     }
     let f = file.display();
     for d in diags {
-        // Exactly one of ld / fbd / sfc location is populated for
-        // graphical POUs; all are None for ST. Order doesn't matter —
-        // they're mutually exclusive by construction.
-        let loc_hint = if let Some(loc) = &d.ld_location {
-            format!(" [{}]", describe_ld_location(loc))
-        } else if let Some(loc) = &d.fbd_location {
-            format!(" [{}]", describe_fbd_location(loc))
-        } else if let Some(loc) = &d.sfc_location {
-            format!(" [{}]", describe_sfc_location(loc))
-        } else {
-            String::new()
-        };
+        let loc_hint = diagram_hint(
+            d.ld_location.as_ref(),
+            d.fbd_location.as_ref(),
+            d.sfc_location.as_ref(),
+        );
         eprintln!(
             "{f}:{}:{}: {} {}{loc_hint}: {}",
             d.start_line, d.start_column, d.severity, d.code, d.message,
         );
-        // Context lines under the primary message, indented. These
-        // are ironplc's `described` entries — almost always one short
-        // structured fragment like `variable=foo` or `type=BOOL`.
+        // Keep context such as `variable=foo` separate from the message.
         for c in &d.context {
             eprintln!("    {c}");
         }
@@ -126,8 +122,20 @@ fn print_diagnostics_human(file: &Path, diags: &[CheckDiagnostic], explain: bool
     }
 }
 
-fn describe_ld_location(loc: &ironplc_bridge::LdLocation) -> String {
-    use ironplc_bridge::LdLocation::*;
+pub(super) fn diagram_hint(
+    ld: Option<&ia2_engine::LdLocation>,
+    fbd: Option<&ia2_engine::FbdLocation>,
+    sfc: Option<&ia2_engine::SfcLocation>,
+) -> String {
+    ld.map(describe_ld_location)
+        .or_else(|| fbd.map(describe_fbd_location))
+        .or_else(|| sfc.map(describe_sfc_location))
+        .map(|hint| format!(" [{hint}]"))
+        .unwrap_or_default()
+}
+
+fn describe_ld_location(loc: &ia2_engine::LdLocation) -> String {
+    use ia2_engine::LdLocation::*;
     match loc {
         Variable { name } => format!("var {name}"),
         Rung { rung_id } => format!("rung {rung_id}"),
@@ -139,8 +147,8 @@ fn describe_ld_location(loc: &ironplc_bridge::LdLocation) -> String {
     }
 }
 
-fn describe_fbd_location(loc: &ironplc_bridge::FbdLocation) -> String {
-    use ironplc_bridge::FbdLocation::*;
+fn describe_fbd_location(loc: &ia2_engine::FbdLocation) -> String {
+    use ia2_engine::FbdLocation::*;
     match loc {
         Variable { name } => format!("var {name}"),
         Block { block_id } => format!("block {block_id}"),
@@ -148,8 +156,8 @@ fn describe_fbd_location(loc: &ironplc_bridge::FbdLocation) -> String {
     }
 }
 
-fn describe_sfc_location(loc: &ironplc_bridge::SfcLocation) -> String {
-    use ironplc_bridge::SfcLocation::*;
+fn describe_sfc_location(loc: &ia2_engine::SfcLocation) -> String {
+    use ia2_engine::SfcLocation::*;
     match loc {
         Variable { name } => format!("var {name}"),
         Step { name } => format!("step {name}"),
@@ -177,7 +185,7 @@ pub(crate) fn cmd_transpile(file: &Path, with_map: bool) -> Result<i32> {
         PouLanguage::Ld => {
             let prog: project::LdProgram = serde_json::from_str(&source)
                 .with_context(|| format!("parsing LD JSON in {}", file.display()))?;
-            let (st, map) = ironplc_bridge::transpile_ld_to_st_with_map(&prog)
+            let (st, map) = ia2_engine::transpile_ld_to_st_with_map(&prog)
                 .with_context(|| format!("transpiling {}", file.display()))?;
             if with_map {
                 // Serialise the map alongside the ST — JSON output, one
@@ -187,7 +195,7 @@ pub(crate) fn cmd_transpile(file: &Path, with_map: bool) -> Result<i32> {
                     "st": st,
                     "source_map": map.lines,
                 });
-                println!("{}", serde_json::to_string_pretty(&payload)?);
+                crate::http::print_json(&payload)?;
             } else {
                 print!("{st}");
             }
@@ -196,14 +204,14 @@ pub(crate) fn cmd_transpile(file: &Path, with_map: bool) -> Result<i32> {
         PouLanguage::Fbd => {
             let prog: project::FbdProgram = serde_json::from_str(&source)
                 .with_context(|| format!("parsing FBD JSON in {}", file.display()))?;
-            let (st, map) = ironplc_bridge::transpile_fbd_to_st_with_map(&prog)
+            let (st, map) = ia2_engine::transpile_fbd_to_st_with_map(&prog)
                 .with_context(|| format!("transpiling {}", file.display()))?;
             if with_map {
                 let payload = serde_json::json!({
                     "st": st,
                     "source_map": map.lines,
                 });
-                println!("{}", serde_json::to_string_pretty(&payload)?);
+                crate::http::print_json(&payload)?;
             } else {
                 print!("{st}");
             }
@@ -212,14 +220,14 @@ pub(crate) fn cmd_transpile(file: &Path, with_map: bool) -> Result<i32> {
         PouLanguage::Sfc => {
             let prog: project::SfcProgram = serde_json::from_str(&source)
                 .with_context(|| format!("parsing SFC JSON in {}", file.display()))?;
-            let (st, map) = ironplc_bridge::transpile_sfc_to_st_with_map(&prog)
+            let (st, map) = ia2_engine::transpile_sfc_to_st_with_map(&prog)
                 .with_context(|| format!("transpiling {}", file.display()))?;
             if with_map {
                 let payload = serde_json::json!({
                     "st": st,
                     "source_map": map.lines,
                 });
-                println!("{}", serde_json::to_string_pretty(&payload)?);
+                crate::http::print_json(&payload)?;
             } else {
                 print!("{st}");
             }
@@ -229,20 +237,13 @@ pub(crate) fn cmd_transpile(file: &Path, with_map: bool) -> Result<i32> {
 }
 
 pub(crate) fn cmd_explain(code: &str) -> Result<i32> {
-    match ironplc_bridge::lookup_problem_doc(code) {
-        Some((rst, title)) => {
-            // Print the title line first so a quick `cs check P4007`
-            // tells you what the code is for without scanning the body.
-            // The full RST follows verbatim — agents and humans can
-            // both read it. (rST format is text-friendly so we don't
-            // try to render it.)
-            println!("{code} — {title}");
-            println!();
-            print!("{rst}");
+    match ia2_engine::lookup_problem_doc(code) {
+        Some((body, title)) => {
+            println!("{code} — {title}\n\n{body}");
             Ok(0)
         }
         None => {
-            eprintln!("error: no documentation for `{code}` — not in ironplc's problem registry");
+            eprintln!("error: no documentation for `{code}` — not in ia2-st's problem registry");
             Ok(1)
         }
     }
@@ -252,12 +253,12 @@ pub(crate) fn cmd_symbols(file: &Path, name_filter: Option<&str>, json: bool) ->
     let language = language_for_path(file)?;
     let source =
         std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
-    let mut syms = ironplc_bridge::extract_symbols(&source, language);
+    let mut syms = ia2_engine::extract_symbols(&source, language);
     if let Some(needle) = name_filter {
         syms.retain(|s| s.name.contains(needle));
     }
     if json {
-        println!("{}", serde_json::to_string_pretty(&syms)?);
+        crate::http::print_json(&syms)?;
     } else {
         // Tabular: aligned `direction  name : type_name`. Direction
         // pads to the widest width so columns line up.

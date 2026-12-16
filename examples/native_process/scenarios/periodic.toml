@@ -1,0 +1,10 @@
+description = "Verify the first frame and the running checksum through 256 scans of scaling and hysteresis."
+
+[[steps]]
+expect = { var = "firstCode", op = "eq", value = 35640 }
+
+[[steps]]
+expect = { var = "markCode", op = "eq", value = 285568, within_ms = 5000 }
+
+[[steps]]
+expect = { var = "scanNo", op = "gt", value = 256 }

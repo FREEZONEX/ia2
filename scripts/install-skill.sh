@@ -3,8 +3,8 @@
 # install-skill.sh — set up IA2 for a coding agent (Claude Code, Codex, …).
 #
 # Builds the `cs` CLI + `ia2-server` + its `lsp-launcher` sidecar, installs
-# them on your PATH, and drops
-# the `industrial-automation-skill` into ~/.claude/skills/ (canonical copy,
+# them on your PATH, and copies the `industrial-automation-skill` into
+# ~/.claude/skills/ (canonical copy,
 # auto-loaded by Claude Code) plus a symlink at ~/.agents/skills/ — the
 # Agent Skills standard path scanned by Codex, Kimi Code, Cursor, Gemini
 # CLI and friends — so whichever agent you run can author / compile /
@@ -18,8 +18,12 @@
 # This is the DEV-MACHINE installer. (For provisioning a Linux edge box, see
 # infra/install.sh — different thing.)
 #
-# Usage — run from a clone of the IA2 repo:
-#     git clone --recursive https://github.com/supcon-international/ia2
+# The IA2 compiler and VM ship in crates/st. A regular checkout and
+# the dependencies pinned by Cargo.lock suffice for the Rust build.
+# Web developers also generate TypeScript bindings from the entire
+# workspace as described in the README under "Run the IDE".
+# Usage from a clone of the IA2 repo
+#     git clone https://github.com/supcon-international/ia2
 #     cd ia2 && ./scripts/install-skill.sh
 # Or install only the skill (no build, network, or hardware required):
 #     ./scripts/install-skill.sh --skill-only
@@ -58,7 +62,7 @@ usage() {
 Usage: ./scripts/install-skill.sh [--skill-only]
 
   --skill-only  Install the IA2 agent skill and Codex discovery link only.
-                Skips Cargo, submodules, binaries, and the FB library.
+                Skips Cargo, binaries, and the FB library.
 EOF
 }
 
@@ -108,28 +112,21 @@ if [ "$SKILL_ONLY" = "false" ]; then
     fi
   fi
 
-  # The vendored ironplc compiler is a git submodule; the build needs it.
-  # An un-checked-out submodule is an empty directory.
-  if [ -z "$(ls -A "$REPO_ROOT/vendor/ironplc" 2>/dev/null)" ]; then
-    say "fetching the vendored ironplc submodule"
-    git -C "$REPO_ROOT" submodule update --init --recursive \
-      || die "git submodule update failed (needed for vendor/ironplc)."
-  fi
-
   # ---- build ------------------------------------------------------------
   say "building cs + ia2-server + lsp-launcher (release) — the first build can take a few minutes"
-  cargo build --release -p ia2-cli -p server -p lsp-launcher
+  target_dir="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+  cargo build --locked --release --target-dir "$target_dir" -p ia2-cli -p server -p lsp-launcher
 
   # ---- install binaries -------------------------------------------------
   say "installing binaries → $BIN_DIR"
   mkdir -p "$BIN_DIR"
-  install -m 0755 "$REPO_ROOT/target/release/cs"     "$BIN_DIR/cs"
-  install -m 0755 "$REPO_ROOT/target/release/server" "$BIN_DIR/ia2-server"
+  install -m 0755 "$target_dir/release/cs"     "$BIN_DIR/cs"
+  install -m 0755 "$target_dir/release/server" "$BIN_DIR/ia2-server"
   # ia2-server spawns this per editor WebSocket to run the Monaco LSP
   # bridge; it looks for the binary NEXT TO ITSELF, so it must be
   # installed alongside — without it every editor LSP connection dies
   # at spawn.
-  install -m 0755 "$REPO_ROOT/target/release/lsp-launcher" "$BIN_DIR/lsp-launcher"
+  install -m 0755 "$target_dir/release/lsp-launcher" "$BIN_DIR/lsp-launcher"
 fi
 
 # ---- install skill ------------------------------------------------------

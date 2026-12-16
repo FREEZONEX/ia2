@@ -1,5 +1,12 @@
 # LD / FBD / CFC / SFC support — design record
 
+Current compiler note (2026-12-13). This design record includes the
+original compiler evaluation. The live implementations are now in
+`crates/engine/src/{ld,fbd,sfc}_transpile.rs` and `crates/st/src/blocks.rs`.
+See [ADR-0003](../docs/adr/0003-native-engine.md) for the current language
+and scheduling contracts. The paths to the former compiler below describe
+the historical comparison.
+
 **Status**: implemented and shipped. The store accepts `.ld.json` /
 `.fbd.json` / `.sfc.json`, each language transpiles to ST through its own
 front-end, and the IDE renders and edits all three (see the phased-rollout

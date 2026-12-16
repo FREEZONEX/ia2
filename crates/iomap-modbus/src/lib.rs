@@ -8,4 +8,4 @@ pub use client::{
     probe_modbus, ModbusDevice, ModbusProbeChannelResult, ModbusProbeDecodings, ModbusProbeRequest,
     ModbusProbeResult,
 };
-pub use slave::{run_demo_slave, DemoSlave};
+pub use slave::{run_demo_slave, serve_demo_slave, DemoSlave};

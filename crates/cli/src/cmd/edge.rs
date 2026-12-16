@@ -10,19 +10,25 @@ use crate::http::{url_encode, Body, Client};
 mod deploy_verdict;
 use deploy_verdict::deploy_verdict;
 
-pub(crate) fn cmd_deploy(client: &Client, name: &str, json: bool) -> Result<i32> {
+pub(crate) fn cmd_deploy(
+    client: &Client,
+    name: &str,
+    json: bool,
+    if_match: Option<&str>,
+) -> Result<i32> {
     // The server's /api/edges/{name}/deploy route owns the SSH+tar
     // dance. Bigger timeout than the default (30 s) because the
     // tar+ssh round-trip can take minutes on a slow link.
-    let value = client.request(
+    let value = client.request_matched(
         "POST",
         &format!("/api/edges/{}/deploy", url_encode(name)),
         Body::Json(&serde_json::json!({})),
         Some(std::time::Duration::from_secs(600)),
+        if_match,
     )?;
 
     if json {
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        crate::http::print_json(&value)?;
     } else {
         // Human-readable: the streamed deploy log, then the verdict.
         let log = value.get("log").and_then(|v| v.as_str()).unwrap_or("");
@@ -46,7 +52,7 @@ pub(crate) fn cmd_probe(client: &Client, name: &str, json: bool) -> Result<i32> 
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     if json {
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        crate::http::print_json(&value)?;
     } else if reachable {
         for line in reachable_report(name, &value) {
             println!("{line}");
@@ -147,6 +153,9 @@ fn reachable_report(name: &str, value: &serde_json::Value) -> Vec<String> {
                 .into(),
         });
     }
+    if let Some(detail) = super::runtime::watchdog_detail(&value["timer"]) {
+        lines.push(format!("  {detail}"));
+    }
     if latched || failsafe.is_some() {
         lines.extend(failsafe_lines(failsafe));
     }
@@ -191,7 +200,7 @@ fn reachable_report(name: &str, value: &serde_json::Value) -> Vec<String> {
 }
 
 /// Adapter acknowledgement is narrower than a frame or physical output state.
-fn failsafe_lines(report: Option<&serde_json::Value>) -> Vec<String> {
+pub(super) fn failsafe_lines(report: Option<&serde_json::Value>) -> Vec<String> {
     let Some(report) = report else {
         return vec![
             "  FAILSAFE UNCONFIRMED — acknowledgement unavailable; output state is unknown".into(),

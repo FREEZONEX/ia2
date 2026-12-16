@@ -56,7 +56,7 @@ beforeEach(() => {
   vi.mocked(api.fetchIomap).mockResolvedValue(tree.iomap)
   vi.mocked(api.fetchPou).mockImplementation(async () => pou(disk))
   vi.mocked(api.savePou).mockImplementation(async (_path, source) => { disk = source; return { ok: true } })
-  vi.mocked(api.runProgram).mockResolvedValue({ ok: true })
+  vi.mocked(api.runProgram).mockResolvedValue({ ok: true, run_id: "original" })
   vi.mocked(api.fetchProjects).mockResolvedValue([])
   vi.mocked(api.fetchRuntimeStatus).mockResolvedValue({
     running: false, project: "Current", program_instances: [], devices: [], device_health: [],

@@ -1,0 +1,13 @@
+description = "Both programs continue in the same task after a single late release."
+
+[[steps]]
+inject = { scan_stall_ms = 17, scans = 1 }
+
+[[steps]]
+expect = { var = "source.frames", op = "ge", value = 20, within_ms = 4000 }
+
+[[steps]]
+expect = { var = "encoder.frames", op = "ge", value = 20, within_ms = 4000 }
+
+[[steps]]
+expect_watchdog = { tripped = false, during_ms = 300 }

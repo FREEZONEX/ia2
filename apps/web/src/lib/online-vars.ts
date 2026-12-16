@@ -11,7 +11,7 @@
  *   - with several programs scheduled, every shared name was missing — and
  *     a missing BOOL read as FALSE, so an NC contact on a pressed e-stop
  *     showed as closed and its rung as live;
- *   - FB outputs (`t.Q`) are never in the snapshot (the container exposes
+ *   - FB outputs (`t.Q`) are never in the snapshot (the snapshot exposes
  *     the instance, not its fields), so every rung or FBD wire driven by a
  *     timer, counter or edge detector showed as dead, permanently.
  *
@@ -20,6 +20,8 @@
  * never FALSE or 0.
  */
 
+import { snapshotVariable } from "./snapshot-variable"
+import { parseVarValue } from "./var-history"
 import type { RunningInfo } from "@/state/runtime"
 import type { LdPouType } from "@/types/generated/LdPouType"
 import type { Tasks } from "@/types/generated/Tasks"
@@ -66,39 +68,27 @@ export type OnlineVars = (name: string) => VarValue | undefined
 
 export function onlineVars(snapshot: VarSnapshot | null, scope: OnlineScope | null): OnlineVars | null {
   if (!snapshot || !scope) return null
-  const byName = new Map<string, VarValue>()
-  for (const v of snapshot.vars) byName.set(v.name.toLowerCase(), v)
-  const prefix = scope.instance ? `${scope.instance.toLowerCase()}.` : null
+  const prefix = scope.instance ? `${scope.instance}.` : ""
   return (name) => {
-    const key = name.toLowerCase()
-    // A name this POU declares is either qualified with its instance (when
-    // another program shares it) or bare (when it is unique — and therefore
-    // this program's).
-    const found = (prefix ? byName.get(prefix + key) : undefined) ?? byName.get(key)
-    return found?.input?.stale ? undefined : found
+    const found = snapshotVariable(snapshot, prefix + name)
+    return !found || found.input?.stale ? undefined : found
   }
 }
 
 export function onlineBool(vars: OnlineVars, name: string): boolean | null {
   const v = vars(name)
   if (!v || v.type_name !== "BOOL") return null
-  return v.value === "TRUE"
+  const n = parseVarValue(v)
+  return n === 1 ? true : n === 0 ? false : null
 }
 
-/** Numeric reading of a live value. The bridge ships every numeric / time
- *  type as text (`3.14`, `42`, `T#100ms`); best effort, `null` when there
- *  is no number to read. */
 export function onlineNumber(vars: OnlineVars, name: string): number | null {
   const v = vars(name)
-  if (!v) return null
-  const m = v.value.match(/-?\d+(?:\.\d+)?/)
-  if (!m) return null
-  const n = parseFloat(m[0])
-  return Number.isFinite(n) ? n : null
+  return v ? parseVarValue(v) : null
 }
 
 /** How the snapshot shows the value the runtime stores for `text` in a
- *  variable of type `typeName`, as ironplc's `VariableRenderer` prints it:
+ *  variable of type `typeName`, using IA2's IEC escapes.
  *  a STRING is single-quoted Latin-1 bytes, a WSTRING double-quoted UTF-16
  *  code units; printable ASCII passes through and everything else is
  *  `$`-escaped. So `café` in a STRING arrives as `'caf$E9'` and `加料` in a

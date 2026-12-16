@@ -3,6 +3,7 @@
 import { Plus, Trash2, X } from "@/components/ui/icons"
 import { useEffect, useMemo, useState } from "react"
 
+import { describeSfc } from "./shared/locations"
 import { DiagnosticsBanner } from "@/components/editor/DiagnosticsBanner"
 import { ActionBtn, DetailLabel, Separator } from "@/components/editor/shared/DetailBar"
 import { DiagramViewport } from "@/components/editor/shared/DiagramViewport"
@@ -15,6 +16,7 @@ import { ReadonlyVariablePanel } from "@/components/editor/shared/ReadonlyVariab
 import {
   ParseErrorView,
   useProgramEditor,
+  type DiagramEditorProps,
   type ParseResult,
 } from "@/components/editor/shared/useProgramEditor"
 import { SfcCanvas, type SfcSelection } from "@/components/editor/sfc/SfcCanvas"
@@ -79,16 +81,9 @@ export function SFCEditor({
   className,
   readOnly = false,
   path,
-}: {
-  value: string
-  onChange: (next: string) => void
-  className?: string
-  readOnly?: boolean
-  /** Store slug this buffer came from — keeps the project-aware check
-   *  from double-counting the on-disk copy. */
-  path?: string
-}) {
-  const { parsed, diagnostics, online, commit, externalRevision } =
+  reveal,
+}: DiagramEditorProps) {
+  const { parsed, diagnostics, checkNotice, online, commit, externalRevision } =
     useProgramEditor<SfcProgram>({
       value,
       onChange,
@@ -119,6 +114,11 @@ export function SFCEditor({
   // Drop selection only on external source changes (revert, POU switch),
   // preserving selection across our own step/action/transition edits.
   useEffect(() => setSel(null), [externalRevision])
+  const jump = (loc?: SfcLocation | null) => {
+    if (!loc || loc.kind === "variable") return
+    setSel(loc.kind === "action" ? { kind: "action", step: loc.step, index: loc.action_index } : loc)
+  }
+  useEffect(() => { jump(reveal?.sfc_location) }, [reveal])
 
   // Every hook runs before the parse-error return below. Hooks after an
   // early return change the hook count whenever the source flips between
@@ -198,10 +198,12 @@ export function SFCEditor({
           setSel({ kind: "transition", index: next.transitions.length - 1 })
         }}
       />
+      {checkNotice}
       {diagnostics.length > 0 && (
         <DiagnosticsBanner
           diagnostics={diagnostics}
-          formatLocation={(d) => describeLocation(d.sfc_location)}
+          formatLocation={(d) => describeSfc(d.sfc_location)}
+          onJump={(d) => jump(d.sfc_location)}
         />
       )}
       <div className="flex min-h-0 flex-1 flex-col bg-background">
@@ -753,23 +755,6 @@ function sfcDiagnosticKey(d: CheckDiagnostic): DiagnosticKey {
   return null
 }
 
-function describeLocation(loc: SfcLocation | null | undefined): string {
-  if (!loc) return "—"
-  switch (loc.kind) {
-    case "variable":
-      return `var ${loc.name}`
-    case "step":
-      return `step ${loc.name}`
-    case "action":
-      return `step ${loc.step} · action ${loc.action_index}`
-    case "transition":
-      return `transition #${loc.index}`
-  }
-}
-
-// (DiagnosticsBanner moved to ./DiagnosticsBanner.tsx — shared with
-//  LDEditor and FBDEditor. We keep describeLocation here because the
-//  formatter is SFC-specific.)
 
 // =================================================================
 //   Helpers

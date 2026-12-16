@@ -1,0 +1,19 @@
+description = "A timed enable belongs to one station. Its reset leaves the slower station idle."
+
+[[steps]]
+set = { var = "left.Narrow", value = 6 }
+
+[[steps]]
+set = { var = "right.Narrow", value = 6 }
+
+[[steps]]
+set = { var = "left.Enabled", value = true, pulse_ms = 800 }
+
+[[steps]]
+expect = { var = "left.Running", op = "is_true" }
+
+[[steps]]
+expect_never = { var = "right.Running", op = "is_true", during_ms = 200 }
+
+[[steps]]
+expect = { var = "left.Running", op = "is_false", within_ms = 2000 }

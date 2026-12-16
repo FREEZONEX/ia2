@@ -1,0 +1,10 @@
+description = "A bad row must retire the VM before a partial label can be observed."
+
+[[steps]]
+expect = { var = "resetOk", op = "is_true" }
+
+[[steps]]
+set = { var = "id", value = 2 }
+
+[[steps]]
+expect_fault = { contains = "ArrayBounds", within_ms = 2000 }

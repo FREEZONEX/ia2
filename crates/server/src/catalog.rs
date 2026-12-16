@@ -76,7 +76,7 @@ pub fn scan(library_dir: Option<&Path>) -> Vec<CatalogEntry> {
         if path.extension().and_then(|e| e.to_str()) != Some("toml") || stem.starts_with('.') {
             continue;
         }
-        let Ok(text) = fs::read_to_string(&path) else {
+        let Ok(text) = project::SourceReader::default().read(&path) else {
             continue;
         };
         match toml::from_str::<CatalogEntry>(&text) {

@@ -15,7 +15,7 @@
 import { createContext, useContext } from "react"
 
 import type { AlarmState } from "@/types/generated/AlarmState"
-import type { HistoryResponse } from "@/types/generated/HistoryResponse"
+import type { HistoryReader } from "@/lib/var-history"
 import type { HmiDoc } from "@/types/generated/HmiDoc"
 import type { RuntimeMode } from "@/types/generated/RuntimeMode"
 
@@ -83,6 +83,7 @@ export type HmiHost = {
     value: number,
     typeName: string,
     pulseMs?: number,
+    runId?: string,
   ): Promise<string | null>
   /** Navigate to another screen (a `nav` action). */
   nav(target: string): void
@@ -90,11 +91,11 @@ export type HmiHost = {
   runtimeState(): Promise<HmiRuntimeState>
   /** Stored history for `vars` at `stepMs` buckets — seeds trend/
    *  sparkline ring buffers on mount so a reload keeps the trace. */
-  history(vars: string[], stepMs: number): Promise<HistoryResponse>
+  history: HistoryReader
   /** Current alarm states, sorted standing-first (alarmlist node). */
-  alarms(): Promise<AlarmState[]>
+  alarms(runId?: string): Promise<AlarmState[]>
   /** Acknowledge one alarm; resolves to its updated state. */
-  ackAlarm(id: string): Promise<AlarmState>
+  ackAlarm(id: string, runId?: string): Promise<AlarmState>
 }
 
 const HmiHostContext = createContext<HmiHost | null>(null)

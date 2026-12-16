@@ -12,7 +12,7 @@ import {
 } from "react"
 import type { AppEvent } from "@/types/generated/AppEvent"
 import type { MutationEvent } from "@/types/generated/MutationEvent"
-import type { CheckDiagnostic } from "@/types/generated/CheckDiagnostic"
+import type { FaultFrame } from "@/types/generated/FaultFrame"
 import type { Device } from "@/types/generated/Device"
 import type { Edge } from "@/types/generated/Edge"
 import type { IoMap } from "@/types/generated/IoMap"
@@ -25,7 +25,7 @@ import type { ProjectTree } from "@/types/generated/ProjectTree"
 import type { RunningInfo as WireRunningInfo } from "@/types/generated/RunningInfo"
 import type { Protocol } from "@/types/generated/Protocol"
 import type { Tasks } from "@/types/generated/Tasks"
-import type { VarSnapshot } from "@/types/generated/VarSnapshot"
+import { SnapshotStream } from "@/state/snapshot-stream"
 import { agentActivityStore } from "@/state/agent-activity"
 import { hmiLiveStore } from "@/state/hmi-live"
 import { liveFeedStore } from "@/state/live-feed"
@@ -33,7 +33,6 @@ import { buildProjectFbDefs, setProjectFbs, type FbPin } from "@/lib/ld-fbs"
 import { invalidationBus, Topic } from "@/state/invalidation"
 import {
   attachEdge as apiAttachEdge,
-  checkProgram,
   closeProject as apiCloseProject,
   currentProject,
   createDevice as apiCreateDevice,
@@ -48,7 +47,9 @@ import {
   deletePou as apiDeletePou,
   detachEdge as apiDetachEdge,
   DocumentConflictError,
+  documentVersion,
   eventsUrl,
+  fetchAttachment,
   fetchDevice,
   fetchEdge,
   fetchIomap,
@@ -69,7 +70,6 @@ import {
   updateTasks as apiUpdateTasks,
   withDocumentVersion,
 } from "@/lib/api"
-import { LspClient, pouDocumentUri } from "@/lib/lsp-client"
 
 import { useDiscardChanges } from "@/lib/use-discard-changes"
 import { useExternalChangePrompt } from "@/lib/use-external-change"
@@ -155,6 +155,9 @@ export function handleMutationEvent(
     return
   }
 
+  // A connection event does not edit the saved edge document.
+  if (event.detail.kind === "edge_attached" || event.detail.kind === "edge_detached") return
+
   // (1) Fan out cache invalidation. Any hook subscribed via
   // useInvalidate refetches its own slice.
   invalidationBus.emit(event.topic)
@@ -190,7 +193,11 @@ function runningFromWire(info: WireRunningInfo): RunningInfo {
 /** Which edge (if any) the IDE is currently attached to. When attached,
  * the SSE source switches from the local bridge to the edge's runtime
  * via the SSH-forwarded port. */
-export type AttachedEdge = { name: string; localPort: number } | null
+export type AttachedEdge = { name: string; project: string; localPort: number; id: string } | null
+
+function releaseAttachment(edge: NonNullable<AttachedEdge>) {
+  return apiDetachEdge(edge.name, edge.project, edge.id)
+}
 
 /** What the runtime is currently executing.
  *
@@ -209,6 +216,9 @@ export type RunningInfo =
   | { kind: "remote"; edge: string }
   | null
 
+type SourcePosition = Pick<FaultFrame, "path" | "line" | "column" | "ld_location" | "fbd_location" | "sfc_location">
+type PouTarget = { project: string; version: string; position: SourcePosition; refresh?: () => void }
+
 type AppState = {
   // Project
   project: ProjectTree | null
@@ -219,6 +229,8 @@ type AppState = {
   // Center-pane focus
   view: View | null
   currentPou: Pou | null
+  reveal: SourcePosition | null
+  setReveal: (position: SourcePosition | null) => void
   source: string
   setSource: (s: string) => void
   isDirty: boolean
@@ -229,7 +241,6 @@ type AppState = {
   /** Replace the buffer with `externalChange`, discarding unsaved edits. */
   loadExternalChange: () => void
   confirmDiscard: () => Promise<boolean>
-  diagnostics: CheckDiagnostic[]
   /** Bumps on every project-tree refresh. Editors put it in their
    *  diagnostics-effect deps so importing/removing a library re-checks
    *  an already-open POU (its FB references may have just (un)resolved). */
@@ -250,6 +261,7 @@ type AppState = {
   // useConnected() instead of through this context, so snapshot ticks
   // don't re-render every context consumer.
   isRunning: boolean
+  stoppedRevision: number
   /** Owner of the local runtime. Never derive it from the active project. */
   runningProject: string | null
   /** What the runtime is currently executing — see `RunningInfo`. */
@@ -268,7 +280,7 @@ type AppState = {
   refreshProject: () => Promise<void>
 
   // Selection actions
-  selectPou: (path: string) => Promise<void>
+  selectPou: (path: string, target?: PouTarget) => Promise<void>
   selectDevice: (name: string) => Promise<void>
   selectHmi: (path: string) => Promise<void>
   selectEdge: (name: string) => Promise<void>
@@ -291,7 +303,7 @@ type AppState = {
 
   /** Open an SSH tunnel to the edge's runtime port and switch the SSE
    * stream over to it. Updates `attached`. */
-  attachEdge: (name: string) => Promise<void>
+  attachEdge: (edge: Edge) => Promise<void>
   /** Close the SSH tunnel and switch back to the local bridge SSE. */
   detachEdge: () => Promise<void>
 
@@ -336,7 +348,12 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
 
   const [view, setView] = useState<View | null>(null)
   const [currentPou, setCurrentPou, currentPouRef] = useEditorValue<Pou | null>(null)
-  const [source, setSource, sourceRef] = useEditorValue("")
+  const [reveal, setReveal] = useState<SourcePosition | null>(null)
+  const [source, updateSource, sourceRef] = useEditorValue("")
+  const setSource = useCallback((text: string) => {
+    setReveal(null)
+    updateSource(text)
+  }, [updateSource])
   const { confirmDiscard, discardDialog } = useDiscardChanges(!!currentPou && source !== currentPou.source)
   const { askExternalChange, externalChangeDialog } = useExternalChangePrompt()
   // What another writer left on disk while this buffer was dirty. Kept raw
@@ -381,22 +398,26 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     ++pouSelectionRef.current
     finishOpeningPou()
   }, [finishOpeningPou])
-  const [diagnostics, setDiagnostics] = useState<CheckDiagnostic[]>([])
   const [projectEpoch, setProjectEpoch] = useState(0)
   const [currentDevice, setCurrentDevice] = useState<Device | null>(null)
   const [currentHmi, setCurrentHmi] = useState<string | null>(null)
   const [currentEdge, setCurrentEdge] = useState<Edge | null>(null)
   const [attached, setAttached] = useState<AttachedEdge>(null)
+  const attachmentRevision = useRef(0)
   const [iomap, setIomap] = useState<IoMap>({ mappings: [] })
   const [tasks, setTasks] = useState<Tasks>({ tasks: [], programs: [] })
 
   const [isRunning, setIsRunning] = useState(false)
+  // A first-scan fault can deliver both events in one React batch. In
+  // that case isRunning stays false, but the final status is still new.
+  const [stoppedRevision, setStoppedRevision] = useState(0)
   const [error, setError] = useState<string | null>(null)
   const clearError = useCallback(() => setError(null), [])
   const [runningProject, setRunningProject] = useState<string | null>(null)
   const [running, setRunning] = useState<RunningInfo>(null)
 
   const esRef = useRef<EventSource | null>(null)
+  const [fullSnapshots, setFullSnapshots] = useState(false)
   const reconcileLocal = useRef<(() => void) | null>(null)
 
   const selectPouRef = useRef<((path: string) => Promise<void>) | null>(null)
@@ -421,12 +442,12 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     setCurrentHmi(null)
     setView(null)
     setSource("")
-    setDiagnostics([])
     setIomap({ mappings: [] })
     setTasks({ tasks: [], programs: [] })
   }, [finishOpeningPou])
 
   const clearProjectState = useCallback(() => {
+    ++attachmentRevision.current
     clearEditorState()
     displayedProjectRef.current = null
     setProject(null)
@@ -599,14 +620,31 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     return () => { cancelled = true }
   }, [project])
 
+  const onMutation = useCallback((event: MutationEvent) => {
+    handleMutationEvent(event, currentPouRef, sourceRef, selectPouRef, displayedProjectRef.current, () => {
+      clearProjectState()
+      void refreshProjects()
+    })
+  }, [clearProjectState, refreshProjects])
+
+  // A local reconnect can miss the detach notification. Do not follow a
+  // replacement, even if the OS has already reused the listening port.
+  const checkAttachment = useCallback(() => {
+    if (!attached) return
+    void fetchAttachment(attached.name, attached.project).then(status => {
+      if (!status.attached || status.local_port !== attached.localPort || status.attachment_id !== attached.id) {
+        setAttached(current => current === attached ? null : current)
+      }
+    }).catch(() => { /* network loss alone cannot establish detachment */ })
+  }, [attached])
+
   // ---------------- SSE source ----------------
   //
   // Two modes:
   //  (a) Local — subscribe to /api/events, which carries AppEvent JSON.
   //  (b) Attached to an edge — subscribe to the SSH-forwarded edge runtime
   //      at http://127.0.0.1:<localPort>/events, which streams bare
-  //      VarSnapshot JSON. We synthesize "started" / "stopped" from the
-  //      tunnel coming up and going down.
+  //      VarSnapshot JSON. Wait for a real sample before showing a run.
   //
   // The effect tears down and rebuilds the EventSource whenever the
   // attachment state changes, so existing MonitorPane / VariablesPanel
@@ -616,12 +654,14 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     const url = attached
       ? `http://127.0.0.1:${attached.localPort}/events`
       : eventsUrl()
-    const es = new EventSource(url)
+    const frames = new SnapshotStream()
+    const es = new EventSource(fullSnapshots ? url : url + "?delta=true")
     esRef.current = es
     // A stream can outlive several runs. Its identity alone cannot reject
     // a status response sampled before a stop or a newer started event.
     let runGeneration = 0
     let openedOnce = false
+    let receivedRemote = false
     // Mount, attach/detach, external starts and SSE reconnections all use
     // the same revision guard. A late GET cannot undo a newer stop.
     let retry: ReturnType<typeof setTimeout> | undefined
@@ -652,15 +692,10 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     }
     es.onopen = () => {
       if (esRef.current !== es) return
+      frames.reset()
       liveFeedStore.setConnected(true)
       if (attached) {
-        // Edge runtime has no "started" event — the tunnel coming up is
-        // good enough; the program has been running on the edge for a
-        // while already.
-        setIsRunning(true)
-        setRunningProject(null)
-        setRunning({ kind: "remote", edge: attached.name })
-        setError(null)
+        checkAttachment()
       } else {
         // A start can land in the gap between the initial GET and SSE open.
         reconcile()
@@ -683,24 +718,42 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       ++runGeneration
       setRunningProject(null)
       liveFeedStore.setConnected(false)
-      if (!attached) agentActivityStore.clear()
+      if (attached) {
+        receivedRemote = false
+        liveFeedStore.setSnapshot(null)
+        setIsRunning(false)
+        setRunning(null)
+        checkAttachment()
+      } else {
+        agentActivityStore.clear()
+      }
     }
     es.onmessage = (msg) => {
       if (esRef.current !== es) return
       try {
         if (attached) {
-          // Edge runtime: payload is a VarSnapshot directly.
-          const snap = JSON.parse(msg.data) as VarSnapshot
-          liveFeedStore.setSnapshot(snap)
+          const sample = frames.read(JSON.parse(msg.data))
+          if (!receivedRemote) {
+            receivedRemote = true
+            setIsRunning(true)
+            setRunningProject(null)
+            setRunning({ kind: "remote", edge: attached.name })
+            setError(null)
+          }
+          liveFeedStore.setSnapshot(sample)
         } else {
           const ev = JSON.parse(msg.data) as AppEvent & { project?: string }
           switch (ev.type) {
             case "snapshot":
-              // Local SSE is shared across projects. Filter before the
-              // Monitor, diagrams, I/O and HMI can consume another run.
-              if (ev.project && ev.project !== displayedProjectRef.current) break
-              liveFeedStore.setSnapshot(ev.data)
+            case "snapshot_delta": {
+              // Track the connection even while another project is open.
+              // Only the matching project may publish to the UI.
+              const snapshot = frames.read(ev.data, ev.project)
+              if (!ev.project || ev.project === displayedProjectRef.current) {
+                liveFeedStore.setSnapshot(snapshot)
+              }
               break
+            }
             case "started": {
               setIsRunning(true)
               setRunningProject(null)
@@ -712,6 +765,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             }
             case "stopped":
               ++runGeneration
+              setStoppedRevision(n => n + 1)
               setIsRunning(false)
               setRunningProject(null)
               setRunning(null)
@@ -721,17 +775,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
               setError(ev.data)
               break
             case "mutation":
-              handleMutationEvent(
-                ev.data,
-                currentPouRef,
-                sourceRef,
-                selectPouRef,
-                displayedProjectRef.current,
-                () => {
-                  clearProjectState()
-                  void refreshProjects()
-                },
-              )
+              onMutation(ev.data)
               break
             case "agent_activity":
               agentActivityStore.ingest({
@@ -744,7 +788,15 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           }
         }
       } catch {
-        /* ignore */
+        // A proxy may have removed an event without closing the socket.
+        // Invalidate pending actions and reconnect in full-frame mode.
+        frames.reset()
+        liveFeedStore.setSnapshot(null)
+        if (!fullSnapshots) {
+          es.close()
+          liveFeedStore.setConnected(false)
+          setFullSnapshots(true)
+        }
       }
     }
     return () => {
@@ -755,7 +807,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       liveFeedStore.setConnected(false)
       liveFeedStore.setSnapshot(null)
     }
-  }, [attached, clearProjectState, refreshProjects])
+  }, [attached, onMutation, checkAttachment, fullSnapshots])
 
   // Secondary local /api/events subscription ONLY while attached to a remote
   // edge (when the primary stream above is repointed at the edge runtime).
@@ -763,11 +815,17 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   // avoid opening a duplicate EventSource and double-parsing 10 Hz snapshots.
   useEffect(() => {
     if (!attached) return
-    const es = new EventSource(eventsUrl())
+    const es = new EventSource(eventsUrl() + "?delta=true")
+    es.onopen = checkAttachment
     es.onmessage = (msg) => {
       try {
         const ev = JSON.parse(msg.data) as AppEvent
-        if (ev.type === "agent_activity") {
+        if (ev.type === "mutation") {
+          onMutation(ev.data)
+          const detail = ev.data.detail
+          if (ev.data.project === attached.project && "name" in detail && detail.name === attached.name
+              && detail.kind.startsWith("edge_")) checkAttachment()
+        } else if (ev.type === "agent_activity") {
           agentActivityStore.ingest({
             active: ev.data.active,
             command: ev.data.command,
@@ -780,75 +838,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       }
     }
     return () => es.close()
-  }, [attached])
-
-  // ---------------- Editor diagnostics (ST) ----------------
-
-  const currentLanguage = currentPou?.declarations[0]?.language ?? "st"
-
-  // One LSP client per opened ST POU — skipped for JSON-backed graphical
-  // editors (LD/FBD/SFC) where ironplc LSP is unused. `didChange` updates
-  // are debounced so rapid typing does not flood the WebSocket bridge.
-  const lspRef = useRef<LspClient | null>(null)
-  const lspSeededPathRef = useRef<string | null>(null)
-  useEffect(() => {
-    if (!currentPou || currentLanguage !== "st") {
-      setDiagnostics([])
-      lspRef.current?.dispose()
-      lspRef.current = null
-      lspSeededPathRef.current = null
-      return
-    }
-    const client = new LspClient({
-      uri: pouDocumentUri(currentPou.path),
-      languageId: "iec61131",
-      onDiagnostics: () => {},
-    })
-    lspRef.current = client
-    lspSeededPathRef.current = null
-    return () => {
-      client.dispose()
-      lspRef.current = null
-      lspSeededPathRef.current = null
-    }
-  }, [currentPou?.path, currentLanguage])
-
-  useEffect(() => {
-    const client = lspRef.current
-    const path = currentPou?.path ?? null
-    if (!client || !path) return
-    if (lspSeededPathRef.current !== path) {
-      lspSeededPathRef.current = path
-      client.setSource(source)
-      return
-    }
-    const timer = setTimeout(() => {
-      client.setSource(source)
-    }, 150)
-    return () => clearTimeout(timer)
-  }, [source, currentPou?.path, currentLanguage])
-
-  // Project-aware squiggles for ST buffers, 350 ms debounced.
-  useEffect(() => {
-    if (!currentPou || currentLanguage !== "st") {
-      setDiagnostics([])
-      return
-    }
-    const path = currentPou.path
-    let cancelled = false
-    const handle = setTimeout(async () => {
-      try {
-        const diags = await checkProgram(source, "st", path)
-        if (!cancelled) setDiagnostics(diags)
-      } catch (e) {
-        console.warn("ST diagnostics fetch failed:", e)
-      }
-    }, 350)
-    return () => {
-      cancelled = true
-      clearTimeout(handle)
-    }
-  }, [source, currentPou?.path, currentLanguage, projectEpoch])
+  }, [attached, checkAttachment, onMutation])
 
   // ---------------- Invalidation bus subscriptions ----------------
   //
@@ -1031,7 +1021,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       const tree = await fetchProject(info.name)
       if (!tree) throw new Error("Project closed before it could be opened.")
       // Switch the transport, project header and rendered tree together.
-      if (attached) void apiDetachEdge(attached.name).catch(() => {})
+      if (attached) void releaseAttachment(attached).catch(() => {})
       clearProjectState()
       selectWindowProject(info.name)
       setProject(tree)
@@ -1050,7 +1040,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       const tree = await fetchProject(info.name)
       if (!tree) throw new Error("Project closed before it could be opened.")
       // Switch the transport, project header and rendered tree together.
-      if (attached) void apiDetachEdge(attached.name).catch(() => {})
+      if (attached) void releaseAttachment(attached).catch(() => {})
       clearProjectState()
       selectWindowProject(info.name)
       setProject(tree)
@@ -1075,8 +1065,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
 
   // ---------------- POU / Device actions ----------------
 
-  const selectPou = useCallback(async (path: string) => {
-    if (currentPouRef.current?.path === path) {
+  const selectPou = useCallback(async (path: string, target?: PouTarget) => {
+    const same = currentPouRef.current?.path === path
+    if (same && !target) {
       ++navSeqRef.current
       if (openingPou.current && openingPou.current.path !== path) {
         ++pouSelectionRef.current
@@ -1085,23 +1076,45 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       setView("app")
       return
     }
-    if (!await confirmDiscard()) return
+    if (same && sourceRef.current !== currentPouRef.current?.source) {
+      setError("Save or revert your edits before following a saved source location.")
+      return
+    }
+    if (!same && !await confirmDiscard()) return
     const navSeq = ++navSeqRef.current
     const selection = beginOpeningPou(path)
+    const previous = sourceRef.current
     setError(null)
     try {
-      const pou = await fetchPou(path)
-      if (selection !== pouSelectionRef.current || navSeq !== navSeqRef.current) return
+      const pou = target ? await fetchPou(path, target.project) : await fetchPou(path)
+      if (selection !== pouSelectionRef.current) return
+      if (navSeq !== navSeqRef.current || (target && target.project !== displayedProjectRef.current)) {
+        finishOpeningPou()
+        return
+      }
+      if (previous !== sourceRef.current && currentPouRef.current?.source !== sourceRef.current) {
+        throw new Error("Navigation cancelled because you edited the current source while loading.")
+      }
+      if (target && (target.position.path !== path || documentVersion(pou) !== target.version || openingPou.current?.changed)) {
+        target.refresh?.()
+        throw new Error(target.refresh
+          ? "The target changed on disk. Go to the definition again to use its latest location."
+          : "The source changed since this run. The fault location belongs to an older version.")
+      }
+      // The open file already has a live subscription. Its effect won't
+      // remount just because the user followed a link to the same path.
+      if (same) finishOpeningPou()
       setCurrentPou(pou)
       setSource(pou.source)
       setView("app")
+      setReveal(target?.position ?? null)
     } catch (e) {
       if (selection === pouSelectionRef.current) {
         finishOpeningPou()
         if (navSeq === navSeqRef.current) setError(String(e))
       }
     }
-  }, [confirmDiscard, beginOpeningPou, finishOpeningPou])
+  }, [confirmDiscard, beginOpeningPou, finishOpeningPou, setSource])
 
   // Mirror selectPou into the ref so the SSE Mutation handler (which
   // lives outside React's render scope) can call the latest version.
@@ -1449,38 +1462,46 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     [refreshProject],
   )
 
-  const attachEdgeAction = useCallback(async (name: string) => {
+  const attachEdgeAction = useCallback(async (edge: Edge) => {
+    const { name } = edge
     setError(null)
+    const owner = currentProject() ?? displayedProjectRef.current
+    if (!owner) return
+    const revision = ++attachmentRevision.current
+    const current = () => revision === attachmentRevision.current && owner === displayedProjectRef.current
     try {
-      const owner = currentProject()
-      if (!owner) return
-      // If another edge is currently attached, detach IT first so we never
-      // leak orphaned SSH tunnels server-side.
       if (attached && attached.name !== name) {
-        await apiDetachEdge(attached.name, owner).catch(() => {})
+        await releaseAttachment(attached)
+        if (!current()) return
+        setAttached(null)
       }
-      await apiDetachEdge(name, owner).catch(() => {})
-      if (owner !== currentProject()) return
-      const info = await apiAttachEdge(name, owner)
-      if (owner !== currentProject()) {
-        void apiDetachEdge(name, owner).catch(() => {})
+      // The server supersedes an earlier handshake in a single operation.
+      const info = await apiAttachEdge(edge, owner)
+      const next = { name, project: owner, localPort: info.local_port, id: info.attachment_id }
+      if (!current()) {
+        if (next.id) void releaseAttachment(next).catch(() => {})
         return
       }
       reconcileLocal.current = null
       liveFeedStore.setSnapshot(null)
-      setAttached({ name, localPort: info.local_port })
+      setRunning(null)
+      setRunningProject(null)
+      setIsRunning(false)
+      setAttached(next)
     } catch (e) {
-      setError(String(e))
+      if (current()) setError(String(e))
     }
   }, [attached])
 
   const detachEdgeAction = useCallback(async () => {
     if (!attached) return
+    const revision = ++attachmentRevision.current
     try {
-      await apiDetachEdge(attached.name)
+      await releaseAttachment(attached)
     } catch (e) {
-      setError(String(e))
+      if (revision === attachmentRevision.current) setError(String(e))
     }
+    if (revision !== attachmentRevision.current) return
     setAttached(null)
     setRunningProject(null)
     setRunning(null)
@@ -1552,13 +1573,14 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       projectListError,
       view,
       currentPou,
+      reveal,
+      setReveal,
       source,
       setSource,
       isDirty,
       externalChange,
       loadExternalChange,
       confirmDiscard,
-      diagnostics,
       projectEpoch,
       currentDevice,
       currentHmi,
@@ -1567,6 +1589,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       iomap,
       tasks,
       isRunning,
+      stoppedRevision,
       runningProject,
       running,
       error,
@@ -1609,13 +1632,14 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       projectListError,
       view,
       currentPou,
+      reveal,
+      setReveal,
       source,
       setSource,
       isDirty,
       externalChange,
       loadExternalChange,
       confirmDiscard,
-      diagnostics,
       projectEpoch,
       currentDevice,
       currentHmi,
@@ -1624,6 +1648,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       iomap,
       tasks,
       isRunning,
+      stoppedRevision,
       runningProject,
       running,
       error,

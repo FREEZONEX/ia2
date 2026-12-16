@@ -1,4 +1,4 @@
-//! Wires the browser-access guard (`ia2-http-guard`) around the IDE server's
+//! Wires the browser-access guard (`ia2-http`) around the IDE server's
 //! routes.
 //!
 //! Its own file, not `main.rs`, because `tests/api_doc_coverage.rs` reads every
@@ -8,7 +8,7 @@
 use std::net::SocketAddr;
 
 use axum::Router;
-use ia2_http_guard::{guarded, Guard, ALLOWED_ORIGINS_ENV};
+use ia2_http::{guarded, Guard, ALLOWED_ORIGINS_ENV};
 use tower_http::catch_panic::CatchPanicLayer;
 
 use crate::error::handler_panic_response;

@@ -1,0 +1,82 @@
+description = "Lazily choose text, records and values, preserve call counts, then reject a negative index."
+
+[[steps]]
+expect = { var = "selects", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "reads", op = "eq", value = 0 }
+
+[[steps]]
+expect = { var = "chosen", op = "eq", value = -1 }
+
+[[steps]]
+expect = { var = "sizeSeen", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "fields", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "safe", op = "is_true" }
+
+[[steps]]
+expect = { var = "upper", op = "is_false" }
+
+[[steps]]
+expect = { var = "zero", op = "is_true" }
+
+[[steps]]
+expect = { var = "folded", op = "is_true" }
+
+[[steps]]
+expect = { var = "correctPower", op = "is_true" }
+
+[[steps]]
+expect = { var = "logicalValues", op = "is_true" }
+
+[[steps]]
+set = { var = "channel", value = 1 }
+
+[[steps]]
+expect = { var = "chosen", op = "eq", value = 12 }
+
+[[steps]]
+expect = { var = "selects", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "reads", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "sizeSeen", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "fields", op = "eq", value = 4 }
+
+[[steps]]
+expect = { var = "zero", op = "is_false" }
+
+[[steps]]
+set = { var = "channel", value = 2 }
+
+[[steps]]
+expect = { var = "chosen", op = "eq", value = 24 }
+
+[[steps]]
+expect = { var = "selects", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "reads", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "sizeSeen", op = "eq", value = 4 }
+
+[[steps]]
+expect = { var = "fields", op = "eq", value = 6 }
+
+[[steps]]
+expect = { var = "upper", op = "is_true" }
+
+[[steps]]
+set = { var = "channel", value = -1 }
+
+[[steps]]
+expect_fault = { contains = "OutOfRange", within_ms = 2000 }

@@ -1,0 +1,133 @@
+description = "Lot counters saturate at both limits, count only rising edges and give reset priority over load."
+
+[[steps]]
+expect = { var = "empty", op = "is_true" }
+
+[[steps]]
+set = { var = "command", value = 5 }
+
+[[steps]]
+expect = { var = "remaining", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "inLot", op = "eq", value = 0 }
+
+[[steps]]
+set = { var = "command", value = 1 }
+
+[[steps]]
+expect = { var = "submitted", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "inLot", op = "eq", value = 1 }
+
+[[steps]]
+set = { var = "command", value = 0 }
+
+[[steps]]
+expect = { var = "applied", op = "eq", value = 0 }
+
+[[steps]]
+set = { var = "command", value = 3 }
+
+[[steps]]
+expect = { var = "submitted", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "remaining", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "inLot", op = "eq", value = 1 }
+
+[[steps]]
+set = { var = "command", value = 0 }
+
+[[steps]]
+expect = { var = "applied", op = "eq", value = 0 }
+
+[[steps]]
+set = { var = "command", value = 1 }
+
+[[steps]]
+expect = { var = "full", op = "is_true" }
+
+[[steps]]
+expect = { var = "submitted", op = "eq", value = 2 }
+
+[[steps]]
+set = { var = "command", value = 0 }
+
+[[steps]]
+expect = { var = "applied", op = "eq", value = 0 }
+
+[[steps]]
+set = { var = "command", value = 1 }
+
+[[steps]]
+expect = { var = "applied", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "inLot", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "submitted", op = "eq", value = 2 }
+
+[[steps]]
+set = { var = "command", value = 2 }
+
+[[steps]]
+expect = { var = "remaining", op = "eq", value = 0 }
+
+[[steps]]
+expect = { var = "inLot", op = "eq", value = 1 }
+
+[[steps]]
+set = { var = "command", value = 0 }
+
+[[steps]]
+expect = { var = "applied", op = "eq", value = 0 }
+
+[[steps]]
+set = { var = "command", value = 2 }
+
+[[steps]]
+expect = { var = "empty", op = "is_true" }
+
+[[steps]]
+expect = { var = "remaining", op = "eq", value = 0 }
+
+[[steps]]
+set = { var = "command", value = 0 }
+
+[[steps]]
+expect = { var = "applied", op = "eq", value = 0 }
+
+[[steps]]
+set = { var = "command", value = 2 }
+
+[[steps]]
+expect = { var = "applied", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "inLot", op = "eq", value = 0 }
+
+[[steps]]
+expect = { var = "remaining", op = "eq", value = 0 }
+
+[[steps]]
+set = { var = "command", value = 4 }
+
+[[steps]]
+expect = { var = "inLot", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "remaining", op = "eq", value = 2 }
+
+[[steps]]
+set = { var = "command", value = 5 }
+
+[[steps]]
+expect = { var = "submitted", op = "eq", value = 0 }
+
+[[steps]]
+expect = { var = "inLot", op = "eq", value = 0 }

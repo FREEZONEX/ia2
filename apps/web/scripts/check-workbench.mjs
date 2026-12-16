@@ -9,6 +9,7 @@ import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { webkit } from 'playwright-core'
+import { checkSavedWorkspace } from './check-native-lsp.mjs'
 
 const web = fileURLToPath(new URL('..', import.meta.url))
 const root = resolve(web, '../..')
@@ -67,6 +68,15 @@ try {
   const other = join(home, 'Documents/IA2/other_project')
   await cp(project, other, { recursive: true })
   await writeFile(join(other, 'project.toml'), 'name = "other_project"\nversion = "0.1"\n')
+  // Only sim_smoke has this declaration. Its URI contains a separator,
+  // spaces, non-ASCII text, a fragment marker and a literal percent.
+  const target = 'zones/水位 #100%'
+  const helper = join(project, 'pous', target + '.st')
+  await mkdir(join(project, 'pous/zones'))
+  const implementation = 'FUNCTION TankLimit : REAL\nVAR_INPUT n : REAL; END_VAR\nTankLimit := n;\nEND_FUNCTION\n'
+  await writeFile(helper, implementation)
+  const entry = join(project, 'pous/main.st')
+  await writeFile(entry, (await readFile(entry, 'utf8')).replace('level > 80.0', 'TankLimit(level) > 80.0'))
   const config = join(home, '.config')
   await mkdir(config)
   await writeFile(join(config, 'user-dirs.dirs'), 'XDG_DOCUMENTS_DIR="$HOME/Documents"\n')
@@ -98,17 +108,118 @@ try {
   page.on('pageerror', error => errors.push(error.message))
   const button = name => page.getByRole('button', {name, exact: true})
   const screen = width => page.setViewportSize({width, height: 800})
+  await page.addInitScript(() => {
+    window.sourceChanges = 0
+    window.WebSocket = class extends WebSocket {
+      constructor(url, ...options) {
+        super(url, ...options)
+        this.addEventListener('close', event => {
+          if (event.code === 4001 && event.wasClean) window.sourceChanges++
+        })
+      }
+    }
+  })
   await page.goto(origin)
-  const checkLsp = observeEditorLsp(page, origin.replace('http:', 'ws:') + '/api/lsp')
+  const endpoint = origin.replace('http:', 'ws:') + '/api/lsp?project=sim_smoke'
+  const checkLsp = observeEditorLsp(page, endpoint)
   await page.getByRole('button', {name: 'sim_smoke', exact: true}).click()
   await button('Expand Monitor').waitFor()
   await checkLsp()
+  await checkSavedWorkspace(page, 'sim_smoke', target, implementation)
   const sourceFile = join(project, 'pous/main.st')
   const original = await readFile(sourceFile, 'utf8')
+  const editor = page.locator('.monaco-editor').first()
+  const use = editor.locator('.view-line').filter({ hasText: /IF.*inlet_cmd/ })
+  // A failed check of the corrected draft must not leave errors from the
+  // previous version on screen. Retry must check the draft without saving.
+  await use.getByText('inlet_cmd', { exact: true }).click()
+  await page.keyboard.press('Home')
+  await page.keyboard.press('x')
+  const issues = page.getByTitle('Toggle ST compiler problems drawer', { exact: true })
+  await issues.waitFor()
+  await page.keyboard.press('Escape')
+  await page.route('**/api/check*', route => route.fulfill({ status: 503, body: 'check offline' }), { times: 1 })
+  await page.keyboard.press('Backspace')
+  const retry = button('Retry check')
+  await retry.waitFor()
+  assert.equal(await issues.count(), 0)
+  const checked = page.waitForResponse(res => new URL(res.url()).pathname === '/api/check')
+  await retry.click()
+  const reply = await checked
+  assert.equal(reply.request().headers()['x-ia2-project'], 'sim_smoke')
+  assert.equal(reply.request().postData(), original)
+  assert.deepEqual(await reply.json(), [])
+  await retry.waitFor({ state: 'detached' })
+  assert.equal(await issues.count(), 0)
+  assert.equal(sourceWrites, 0)
+  console.log('Corrected draft dropped stale markers, showed a failed check and retried without saving.')
+
+  await use.getByText('inlet_cmd', { exact: true }).click()
+  await page.keyboard.press('F12')
+  await page.waitForFunction(() => {
+    const root = document.querySelector('.monaco-editor')
+    const cursor = root?.querySelector('.current-line-exact')?.parentElement
+    const declaration = Array.from(root?.querySelectorAll('.view-line') ?? [])
+      .find(line => /inlet_cmd.*BOOL/.test(line.textContent))
+    return cursor && declaration && cursor.style.top === declaration.style.top
+  })
+  console.log('F12 navigated from the condition to the BOOL declaration.')
+  const openHelper = async () => {
+    await editor.locator('.view-line').filter({ hasText: /IF.*TankLimit/ })
+      .getByText('TankLimit', { exact: true }).click()
+    await page.keyboard.press('F12')
+  }
+  await openHelper()
+  await page.waitForFunction(() => {
+    const root = document.querySelector('.monaco-editor')
+    const cursor = root?.querySelector('.current-line-exact')?.parentElement
+    const declaration = Array.from(root?.querySelectorAll('.view-line') ?? [])
+      .find(line => /FUNCTION.*TankLimit/.test(line.textContent))
+    return cursor && declaration && cursor.style.top === declaration.style.top
+  })
+  await editor.locator('.inputarea:focus').waitFor({ state: 'attached' })
+  await page.keyboard.press('Shift+F12')
+  const peek = page.locator('.reference-zone-widget')
+  await peek.getByText('main.st', { exact: true }).first().click()
+  await peek.locator('.monaco-list-row').filter({ hasText: /IF.*TankLimit/ }).dblclick()
+  await peek.waitFor({ state: 'detached' })
+  await use.waitFor()
+  console.log('F12 crossed folders, UTF-8 and URI punctuation. Peek found the calling POU.')
   await page.locator('.monaco-editor .view-lines').first().click()
   await page.keyboard.press('Home')
   await page.keyboard.insertText(' ')
   await button('Unsaved changes').waitFor()
+  await openHelper()
+  await button('Keep editing').click()
+  await button('Unsaved changes').waitFor()
+  await openHelper()
+  await button('Discard changes').waitFor()
+  // The old position is still in the preview. Change the exact bytes from
+  // another process before the user lets the guarded selection run.
+  await writeFile(helper, '\n' + implementation)
+  const refreshed = observeEditorLsp(page, endpoint)
+  await button('Discard changes').click()
+  await page.getByText(/The target changed on disk/).first().waitFor()
+  await button('Dismiss error').click()
+  await refreshed()
+  await button('Unsaved changes').waitFor()
+  const url = origin + '/api/pous/' + encodeURIComponent(target)
+  const selector = { 'X-IA2-Project': 'sim_smoke' }
+  const current = await page.request.get(url, { headers: selector })
+  assert.equal(current.status(), 200)
+  const rebound = observeEditorLsp(page, endpoint)
+  const saved = await fetch(url, {
+    method: 'PUT', headers: { ...selector, 'If-Match': current.headers().etag, 'Content-Type': 'text/plain' },
+    body: '\n\n' + implementation,
+  })
+  assert.equal(saved.status, 200, await saved.text())
+  await rebound()
+  assert.equal(await page.evaluate(() => window.sourceChanges), 1)
+  await openHelper()
+  await button('Keep editing').click()
+  await button('Unsaved changes').waitFor()
+  console.log('A changed definition aborted the jump without dropping the draft. Saving a sibling refreshed bindings.')
+  assert.equal(await readFile(sourceFile, 'utf8'), original)
   await page.getByRole('tab', {name: 'Source'}).focus()
   await page.keyboard.press('ArrowRight')
   await page.getByRole('rowheader', {name: 'level', exact: true}).waitFor()

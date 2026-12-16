@@ -1,0 +1,79 @@
+description = "Check an aliased tap, signed residues, ordered REAL rounding, two changing loop lengths and a divisor fault."
+
+[[steps]]
+expect = { var = "tapResult", op = "eq", value = 25 }
+
+[[steps]]
+expect = { var = "cursor", op = "eq", value = 32 }
+
+[[steps]]
+expect = { var = "selectedCount", op = "eq", value = 29 }
+
+[[steps]]
+expect = { var = "balance", op = "eq", value = 30 }
+
+[[steps]]
+expect = { var = "area", op = "eq", value = 16777188.0 }
+
+[[steps]]
+expect = { var = "tailValue", op = "eq", value = 6 }
+
+[[steps]]
+expect = { var = "windowCode", op = "eq", value = -74 }
+
+[[steps]]
+set = { var = "windowEnd", value = -5 }
+
+[[steps]]
+expect = { var = "windowCode", op = "eq", value = -1200 }
+
+[[steps]]
+set = { var = "windowEnd", value = 28 }
+
+[[steps]]
+expect = { var = "windowCode", op = "eq", value = 1436 }
+
+[[steps]]
+set = { var = "windowEnd", value = 31 }
+
+[[steps]]
+expect = { var = "windowCode", op = "eq", value = 1904 }
+
+[[steps]]
+set = { var = "divisor", value = -23 }
+
+[[steps]]
+expect = { var = "balance", op = "eq", value = 90, within_ms = 2000 }
+
+[[steps]]
+expect = { var = "selectedCount", op = "eq", value = 41 }
+
+[[steps]]
+expect = { var = "area", op = "eq", value = 16777182.0 }
+
+[[steps]]
+expect = { var = "tailValue", op = "eq", value = 18 }
+
+[[steps]]
+expect = { var = "windowCode", op = "eq", value = 1191 }
+
+[[steps]]
+set = { var = "divisor", value = -1 }
+
+[[steps]]
+expect = { var = "balance", op = "eq", value = -128, within_ms = 2000 }
+
+[[steps]]
+expect = { var = "windowCode", op = "eq", value = 0 }
+
+[[steps]]
+set = { var = "windowEnd", value = -28 }
+
+[[steps]]
+expect = { var = "windowIndex", op = "eq", value = -27 }
+
+[[steps]]
+set = { var = "divisor", value = 0 }
+
+[[steps]]
+expect_fault = { contains = "DivideByZero", within_ms = 2000 }

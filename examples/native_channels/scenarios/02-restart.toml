@@ -1,0 +1,46 @@
+description = "Recover only the private counts at the original signed coordinates. Reject an out-of-range dynamic column."
+
+[[steps]]
+expect = { var = "first", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "last", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "selected", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "events", op = "eq", value = 0 }
+
+[[steps]]
+expect = { var = "countLow", op = "eq", value = 0 }
+
+[[steps]]
+expect = { var = "countHigh", op = "eq", value = 0 }
+
+[[steps]]
+expect = { var = "reached", op = "is_false" }
+
+[[steps]]
+set = { var = "row", value = 0 }
+
+[[steps]]
+expect = { var = "view", op = "eq", value = 0 }
+
+[[steps]]
+set = { var = "column", value = 4 }
+
+[[steps]]
+expect = { var = "view", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "selected", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "labelsOk", op = "is_true" }
+
+[[steps]]
+set = { var = "column", value = 5 }
+
+[[steps]]
+expect_fault = { contains = "ArrayBounds", within_ms = 2000 }

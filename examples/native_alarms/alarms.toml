@@ -1,0 +1,45 @@
+[[alarms]]
+id = "high"
+variable = "total"
+condition = "gt"
+limit = 9007199254740992
+deadband = 2
+message = "Review the total count."
+
+[[alarms]]
+id = "low"
+variable = "offset"
+condition = "lt"
+limit = -9007199254740992.0
+deadband = 0.5
+message = "Check the signed offset."
+
+[[alarms]]
+id = "rollover"
+variable = "lot"
+condition = "eq"
+limit = "18446744073709551615"
+message = "Save the lot number before incrementing."
+
+[[alarms]]
+id = "high_inclusive"
+variable = "total"
+condition = "ge"
+limit = 9007199254740993
+deadband = 1.0
+message = "Verify the inclusive return boundary."
+
+[[alarms]]
+id = "empty"
+variable = "total"
+condition = "eq"
+limit = 0
+message = "Counter reset to zero."
+
+[[alarms]]
+id = "sustained"
+variable = "total"
+condition = "gt"
+limit = 9007199254740992
+delay_ms = 120
+message = "Check the persistent high count."

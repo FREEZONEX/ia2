@@ -7,9 +7,6 @@
  * step name) and one keyed by variable name. Only the location type and
  * the id-extraction differed. This module keeps the bucketing loop once;
  * each editor passes a small `key` classifier for its own `*_location`.
- *
- * `describeLocation` stays local to each editor — its per-kind output
- * strings are genuinely language-specific and share no reusable body.
  */
 
 import type { CheckDiagnostic } from "@/types/generated/CheckDiagnostic"

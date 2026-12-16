@@ -1,0 +1,15 @@
+{
+  "name": "Summary",
+  "pou_type": "program",
+  "variables": [
+    { "name": "count", "type": "DINT", "section": "internal", "init": "5" },
+    { "name": "average", "type": "DINT", "section": "internal" }
+  ],
+  "initial_step": "Publish",
+  "steps": [
+    { "name": "Publish", "actions": [
+      { "qualifier": "N", "body": "average := Ratio(120, count);" }
+    ] }
+  ],
+  "transitions": []
+}

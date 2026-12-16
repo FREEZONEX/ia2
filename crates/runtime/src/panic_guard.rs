@@ -3,7 +3,7 @@
 //! the runtime.
 //!
 //! Its own file, not `main.rs`, because `crates/server/tests/api_doc_coverage.rs`
-//! reads every `.route("…")` literal in `main.rs` and demands a row in
+//! reads every `.route("…")` literal in the public edge router modules and demands a row in
 //! `docs/api.md` for each; the throwaway routes of the tests below are not API.
 
 use std::net::SocketAddr;
@@ -13,8 +13,8 @@ use axum::{
     response::{IntoResponse, Response},
     Router,
 };
-use ia2_http_guard::{guarded, Guard};
-use ironplc_bridge::monitor;
+use ia2_engine::monitor;
+use ia2_http::{guarded, Guard};
 use tower_http::catch_panic::CatchPanicLayer;
 
 /// The only paths a web page on another origin may read: the web IDE, served
@@ -33,6 +33,25 @@ fn handler_panic_response(payload: Box<dyn std::any::Any + Send + 'static>) -> R
         monitor::handler_panic_body(payload.as_ref()),
     )
         .into_response()
+}
+
+/// A panel may have received its last frame before this process replaced
+/// an earlier instance on the same port. Reject stale requests before
+/// decoding their bodies. A run ID is immutable for the process lifetime.
+pub(crate) async fn select_run(
+    axum::extract::State(id): axum::extract::State<std::sync::Arc<str>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    match ia2_http::requested_run(request.headers()) {
+        Err(reason) => (StatusCode::BAD_REQUEST, reason).into_response(),
+        Ok(Some(expected)) if expected != id.as_ref() => (
+            StatusCode::CONFLICT,
+            "run replaced, X-IA2-Run-Id no longer matches",
+        )
+            .into_response(),
+        _ => next.run(request).await,
+    }
 }
 
 /// The layer every API route sits under: a handler panic answers `500`
@@ -68,12 +87,7 @@ pub(crate) fn browser_guard(bind: SocketAddr, extra_origins: &[String]) -> anyho
         .allow_loopback_reads(CROSS_ORIGIN_READS)
         .allow_document_navigations(&["/", "/hmi", "/hmi.html"], &["/hmi/"])
         .allow_origins(extra_origins)
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "--allow-origin / {}: {e}",
-                ia2_http_guard::ALLOWED_ORIGINS_ENV
-            )
-        })?;
+        .map_err(|e| anyhow::anyhow!("--allow-origin / {}: {e}", ia2_http::ALLOWED_ORIGINS_ENV))?;
     if !guard.is_loopback_only() {
         tracing::warn!(
             %bind,

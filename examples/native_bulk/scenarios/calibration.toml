@@ -1,0 +1,43 @@
+description = "Live gain and bias, different array origins, reverse in-place scaling, REAL and LREAL rounding, changing coefficients and a source trap."
+
+[[steps]]
+expect = { var = "rounded", op = "eq", value = 0.0 }
+
+[[steps]]
+expect = { var = "wideRounded", op = "eq", value = 0.0 }
+
+[[steps]]
+expect = { var = "firstReading", op = "eq", value = 13.0 }
+
+[[steps]]
+expect = { var = "lastReading", op = "eq", value = 28.0 }
+
+[[steps]]
+expect = { var = "afterScale", op = "eq", value = 0 }
+
+[[steps]]
+expect = { var = "dependent", op = "eq", value = 26 }
+
+[[steps]]
+expect = { var = "indexed", op = "eq", value = 79 }
+
+[[steps]]
+set = { var = "top", value = 3 }
+
+[[steps]]
+set = { var = "gain", value = -0.5 }
+
+[[steps]]
+set = { var = "bias", value = 0.25 }
+
+[[steps]]
+expect = { var = "firstReading", op = "eq", value = -1.5 }
+
+[[steps]]
+expect = { var = "lastReading", op = "eq", value = 28.0 }
+
+[[steps]]
+set = { var = "top", value = 5 }
+
+[[steps]]
+expect_fault = { contains = "ArrayBounds", within_ms = 2000 }

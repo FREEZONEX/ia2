@@ -14,7 +14,7 @@ use iocore::{ChannelValue, IoError};
 use project::EthercatDataType;
 
 /// How many bits the lane for `data_type` can carry.
-fn lane_bits(data_type: EthercatDataType) -> u8 {
+pub(crate) fn lane_bits(data_type: EthercatDataType) -> u8 {
     match data_type {
         EthercatDataType::Bool => 1,
         EthercatDataType::U8 | EthercatDataType::I8 => 8,

@@ -1,0 +1,43 @@
+description = "Both programs use the same constants, including a retained array, a local shadow and a negative lower bound."
+
+[[steps]]
+expect = { var = "meter.FirstLane", op = "eq", value = -2 }
+
+[[steps]]
+expect = { var = "check.LastLane", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "meter.total", op = "eq", value = 15 }
+
+[[steps]]
+expect = { var = "check.checksum", op = "eq", value = 45 }
+
+[[steps]]
+expect = { var = "check.scopeResult", op = "eq", value = 112 }
+
+[[steps]]
+expect = { var = "check.labelLength", op = "eq", value = 6 }
+
+[[steps]]
+set = { var = "meter.gain", value = 3 }
+
+[[steps]]
+expect = { var = "meter.total", op = "eq", value = 45 }
+
+[[steps]]
+expect = { var = "meter.lastSample", op = "eq", value = 15 }
+
+[[steps]]
+expect = { var = "check.checksum", op = "eq", value = 45 }
+
+[[steps]]
+set = { var = "meter.gain", value = -2 }
+
+[[steps]]
+expect = { var = "meter.total", op = "eq", value = -30 }
+
+[[steps]]
+expect = { var = "meter.lastSample", op = "eq", value = -10 }
+
+[[steps]]
+expect = { var = "check.scopeResult", op = "eq", value = 112 }

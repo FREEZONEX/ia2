@@ -1,0 +1,136 @@
+description = "Count parts on two channels. Capture each index once and keep pin buffers, events, counters and timers independent."
+
+[[steps]]
+set = { var = "resetAll", value = true }
+
+[[steps]]
+expect = { var = "cleared", op = "is_true" }
+
+[[steps]]
+set = { var = "resetAll", value = false }
+
+[[steps]]
+expect = { var = "cleared", op = "is_false" }
+
+[[steps]]
+expect = { var = "first", op = "eq", value = 0 }
+
+[[steps]]
+expect = { var = "last", op = "eq", value = 0 }
+
+[[steps]]
+expect = { var = "reads", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "cursor", op = "eq", value = 3 }
+
+[[steps]]
+expect = { var = "labelsOk", op = "is_true" }
+
+[[steps]]
+expect = { var = "reached", op = "is_false" }
+
+[[steps]]
+set = { var = "pulse", value = true }
+
+[[steps]]
+expect = { var = "first", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "countLow", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "countHigh", op = "eq", value = 0 }
+
+[[steps]]
+expect = { var = "reached", op = "is_true" }
+
+[[steps]]
+expect = { var = "otherReached", op = "is_false" }
+
+[[steps]]
+expect = { var = "upperDone", op = "is_false" }
+
+[[steps]]
+set = { var = "pulse", value = false }
+
+[[steps]]
+expect = { var = "reached", op = "is_false" }
+
+[[steps]]
+set = { var = "pulse", value = true }
+
+[[steps]]
+expect = { var = "first", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "view", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "events", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "countLow", op = "eq", value = 2 }
+
+[[steps]]
+set = { var = "pulse", value = false }
+
+[[steps]]
+expect = { var = "reached", op = "is_false" }
+
+[[steps]]
+set = { var = "column", value = 4 }
+
+[[steps]]
+expect = { var = "selected", op = "eq", value = 0 }
+
+[[steps]]
+expect = { var = "cursor", op = "eq", value = 5 }
+
+[[steps]]
+set = { var = "row", value = 0 }
+
+[[steps]]
+expect = { var = "labelsOk", op = "is_true" }
+
+[[steps]]
+set = { var = "pulse", value = true }
+
+[[steps]]
+expect = { var = "last", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "first", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "events", op = "eq", value = 3 }
+
+[[steps]]
+expect = { var = "selected", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "view", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "countHigh", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "upperDone", op = "is_true" }
+
+[[steps]]
+expect = { var = "countLow", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "reads", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "cursor", op = "eq", value = 5 }
+
+[[steps]]
+expect = { var = "labelsOk", op = "is_true" }
+
+[[steps]]
+expect = { var = "reached", op = "is_true" }
+
+[[steps]]
+expect = { var = "otherReached", op = "is_false" }

@@ -1,0 +1,26 @@
+[package]
+name = "ia2-http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum.workspace = true
+http-body = "1"
+ia2-engine = { path = "../engine" }
+parking_lot.workspace = true
+ts-rs.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+futures-util.workspace = true
+flate2 = "1.1"
+memchr = "2"
+tower = { workspace = true, features = ["util"] }
+tower-http.workspace = true
+project = { path = "../project" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+socket2 = "0.6"

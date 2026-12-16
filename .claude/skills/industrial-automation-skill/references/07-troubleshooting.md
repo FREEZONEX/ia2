@@ -43,12 +43,12 @@ Each entry: the symptom you'll see, the cause, the fix.
 ## Run / compile errors
 
 ### "tasks.toml schedules N PROGRAMs but the project declares VAR_GLOBAL …"
-**Cause:** multi-PROGRAM projects run one container per instance, so a `VAR_GLOBAL` can't be shared across them (each instance would get a private, diverging copy). This is the *only* multi-PROGRAM restriction — scheduling several PROGRAMs is otherwise supported, and they run round-robin.
+Each scheduled instance has private state. IA2 rejects mutable `VAR_GLOBAL` declarations when the schedule has more than one instance. `VAR_GLOBAL CONSTANT` is allowed.
 **Fix:** move the shared state behind an I/O mapping or FUNCTION_BLOCK parameter, or reduce `tasks.programs` to a single PROGRAM. Both `cs run` and `cs project check` name the offending globals. See `01-mental-model.md` fact 2.
 
 ### `cs project check` fails with `P####`
 **Cause:** an IEC source error.
-**Fix:** `cs check --explain pous/FILE.st` (or `cs check P####` for a bare problem code) prints the full ironplc problem doc. Common ones: missing `;`, C-style `&&` instead of `AND`, bare number where a `T#…ms` time literal is expected, a second PROGRAM in the file. See `05-iec-61131.md` § quirks.
+Run `cs check --explain pous/FILE.st` or `cs check P####`. Check semicolons, IEC operators (`AND` instead of `&&`), typed literals and the related declaration in any duplicate-name diagnostic. See `05-iec-61131.md`.
 
 ### "modbus connect failed" in the run log, but the run still starts
 **Cause (TCP):** nothing listening at host:port. **(RTU):** the serial device doesn't exist / is busy / wrong permissions.
@@ -59,24 +59,29 @@ Each entry: the symptom you'll see, the cause, the fix.
 **Fix:** `cs runtime status --json` lists active forces. `cs runtime unforce NAME`. (This is why workflow recipe D always unforces at the end.)
 
 ### RETAIN value didn't persist across restart
-**Cause:** the variable isn't in a `VAR RETAIN` block; or the block is inside a `FUNCTION_BLOCK`, which is not persisted at all; or the program was killed hard (not a clean stop) between the 5 s flush windows.
-**Fix:** confirm the `VAR RETAIN` declaration sits in a `PROGRAM` or `VAR_GLOBAL` block — an FB-internal one is warned about at compile time and ignored (`grep` the runtime log for `VAR RETAIN inside a FUNCTION_BLOCK`). Note the flush cadence is 5 s + on clean stop — up to 5 s of change can be lost on an unclean kill. Values themselves are stored as raw 64-bit slots and do not truncate.
+Inspect `cs get runtime/retain`. Check the storage path, identity, selected
+instance, qualified key and any denied restore. The IDE is ephemeral without
+a persistent policy. Private scalar keys include all parent FB names.
+Check the latest durable receipt and final save independently. A hard kill
+can lose changes since the last successful write. See `02-cli-reference.md`.
 
 ### The run stopped by itself — snapshots frozen, nothing obvious in the way
 **Cause:** the program faulted. A VM trap (divide by zero, bad array index, …) in any scheduled instance stops all scan tasks and attempts each adapter's configured safe values. Those attempts can fail; `failsafe_status` and teardown logs carry the results, without confirming physical outputs. A VM that fails to start never runs a scan and is reported the same way, as `VM failed to start in <instance>: <trap>`. On a binary predating that, a failed start instead shows `running: true` with `scan_count` stuck at 0 and no error anywhere but the log line `vm failed to start`.
 **Fix:** read the reason instead of re-running blind: `/api/runtime/status` reports `running: false` with `last_error` carrying the trap message (e.g. `VM trap in main_inst: DivideByZero`), and the SSE stream emitted `error` then `stopped` at the moment it died. On an edge, the runtime's own `/status` carries the same message in `fault`. Fix the arithmetic (guard divisors, clamp indices) and run again — the next `cs run` clears `last_error`.
 
-### Ran `cs run --program X`, but the snapshot shows a different POU's variables (e.g. the template's `counter`/`blink`)
-**Cause:** you're on a pre-2026-07 binary. The `--program`-without-`--file` path used to concatenate every POU file and ironplc compiles the *first* PROGRAM in that blob — so whichever file sorted first (usually the seeded `main.st`) ran instead of the one you asked for, while `running_info` echoed the requested name. Your program's variables then look "always 0" from an HMI or any by-name read, because they were never in the snapshot at all.
-**Fix:** current binaries compile the named PROGRAM into its own hoisted unit, so the request and the snapshot agree. On an old edge you can't upgrade yet, pass the file too (`cs run --program X --file pous/x.st`) or schedule X in `tasks.toml` and use plain `cs run` — both paths always ran the right program. Diagnostic signature: `running_info` names your program but the snapshot's variable list belongs to another POU.
+### Snapshot names do not match the expected POU
 
-### FB VAR_OUTPUT reads as zero / run faults with `InvalidVariableIndex` the moment a user FUNCTION is added
-**Cause:** you're on a pre-2026-07 binary. User FUNCTIONs and user FUNCTION_BLOCKs were numbered into overlapping function-id ranges, so a PROGRAM calling both executed FB bytecode where the FUNCTION should run — typically an immediate `VM trap: InvalidVariableIndex`, occasionally silent state corruption.
-**Fix:** fixed in the vendored compiler (ADR-0001 patch #2); rebuild/redeploy. Until then the workaround is to avoid mixing user FUNCTIONs and user FBs in one compiled unit — inline the function body or express it as another FB.
+Check the selected project, `tasks.toml` and the running program. `cs run
+--program X` selects the named PROGRAM. With multiple scheduled instances
+a shared public name becomes `instance.variable`. Internal FB fields stay
+private. Expose the required value through a PROGRAM variable and check its
+exact spelling in the snapshot before binding an alarm.
 
-### `cs check` rejects an FB that declares `VAR t : TON;` (or any FB-typed field)
-**Cause:** nested FB instances inside a FUNCTION_BLOCK aren't supported by the vendored codegen — there is no per-instance storage for the inner block. The error names the field, its type, and the enclosing FB.
-**Fix:** hoist the instance into the calling PROGRAM and feed its results to the FB through `VAR_INPUT`. See `05-iec-61131.md` § quirks.
+### An FB that contains a timer does not compile
+
+Nested FBs are supported. Check that the owner is a `FUNCTION_BLOCK` or a
+`PROGRAM`. A `FUNCTION` has no persistent instance state (P4054). Check
+for a recursive call or a duplicate declaration. See `05-iec-61131.md`.
 
 ## Overlay / session
 
@@ -118,11 +123,10 @@ An `init_sdo` entry targets a CoE object the drive doesn't have. A failed startu
 
 ## Known limits (not bugs — design constraints today)
 
-- **Multi-PROGRAM runs are supported** — one container per scheduled instance, round-robin on one scan thread. The sole restriction is no `VAR_GLOBAL` shared across instances (rejected with a clear error). See `01-mental-model.md` fact 2.
+- Scheduled PROGRAMs have private state on one scan thread. See `01-mental-model.md` fact 2.
 - **One running program per server.** Hardware (Modbus/EtherCAT bus) can have one master. Starting a program stops the previous, across all projects.
 - **No `AT %IX0.0` located variables.** Bind via `iomap.toml`, not IEC direct addressing.
 - **Real EtherCAT is Linux-only** (`CAP_NET_RAW`). On macOS use `nic: "_sim"`.
-- **RETAIN works in `PROGRAM` / `VAR_GLOBAL` blocks only** — an FB-internal `VAR RETAIN` is ignored (compile-time warning). Values are raw 64-bit slots; nothing truncates.
+- RETAIN needs a persistent project identity and supported scalar leaves throughout each declaration. See `02-cli-reference.md`.
 - **No per-entry iomap/tasks/device-channel edits.** Whole-document get → edit → set.
 - **Non-Latin-1 text must be `WSTRING`.** A `STRING` literal with e.g. Chinese is a compile error (P4052); use `WSTRING` and a double-quoted literal. Assignment and comparison are verified; the Monitor and HMI show it as an escaped literal (`"$52A0$6599"`). `cs check` any string function on `WSTRING` and watch a run before relying on it. See `05-iec-61131.md` § quirks.
-- **No FB instances inside a FUNCTION_BLOCK** (e.g. a TON declared in an FB's `VAR` block) — compile-time error; hoist the instance into the calling PROGRAM. See `05-iec-61131.md` § quirks.

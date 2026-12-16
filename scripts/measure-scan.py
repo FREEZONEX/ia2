@@ -8,24 +8,13 @@ import json
 import math
 import os
 from pathlib import Path
-import re
+from ia2_local import wait_port
 import shutil
 import subprocess
 import tempfile
 import time
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "sim_smoke"
-
-
-def wait_port(proc, log):
-    deadline = time.monotonic() + 15
-    while proc.poll() is None and time.monotonic() < deadline:
-        match = re.search(r"^IA2_LISTEN_ADDR=127\.0\.0\.1:(\d+)$", log.read_text(errors="replace"), re.M)
-        if match:
-            return int(match[1])
-        time.sleep(0.05)
-    reason = "timeout" if proc.poll() is None else f"exit {proc.returncode}"
-    raise RuntimeError(f"No loopback port ({reason}). {log.read_text(errors='replace')[-1000:]}")
 
 
 def sample(port, period, seconds):

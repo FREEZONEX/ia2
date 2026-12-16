@@ -12,7 +12,7 @@
 RUST_LOG=info ./bin/server --bind 127.0.0.1:3001 --demo-modbus-addr 127.0.0.1:5502 --static-dir ./web
 ```
 
-确认**本次启动的同一进程**打印了两条成功日志，分别为 `server listening` 对应 `127.0.0.1:3001` 和 `demo modbus slave listening` 对应 `127.0.0.1:5502`。如果端口占用、从站启动失败或缺少任一成功日志，立即停止本次演示。仅凭网页可打开或 `/health` 中的配置地址，无法确认 5502 的监听者。
+确认**本次启动的同一进程**打印了两条成功日志，分别为 `server listening` 对应 `127.0.0.1:3001` 和 `demo modbus slave listening` 对应 `127.0.0.1:5502`。如果端口占用、从站启动失败或缺少任一成功日志，立即停止本次演示。新版 `/health` 的 `demo_modbus_addr` 返回本进程实际绑定的地址，监听失败时为空。旧版只返回配置地址。
 
 确认 `examples/modbus_loopback/devices/demo.toml` 仍指向上述本机地址。在第二个终端进入相同目录，运行以下命令。
 

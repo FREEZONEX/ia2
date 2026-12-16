@@ -2,8 +2,8 @@
 //!
 //! An LD POU lives on disk as `pous/<slug>.ld.json` and follows the
 //! shape defined here. Loaded by the store, transpiled to ST by the
-//! bridge, then compiled by ironplc. The transpilation pass is in
-//! `crates/ironplc-bridge/src/ld_transpile.rs`.
+//! engine, then compiled by ia2-st. The transpilation pass is in
+//! `crates/engine/src/ld_transpile.rs`.
 //!
 //! Design notes (see also MEMORY/graphical-languages.md):
 //!
@@ -68,7 +68,7 @@ pub enum LdVarSection {
 
 /// One variable. Type is a string so agents can declare any IEC type
 /// (BOOL / INT / TIME / etc.) without us needing to enumerate.
-/// Validation happens at transpile-time when ironplc parses the
+/// Validation happens at transpile-time when ia2-st parses the
 /// generated ST.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -163,14 +163,12 @@ pub enum LdNode {
     /// `<instance>(<pin> := <operand>, ...);` as a statement *before*
     /// the rung's coil assignment. The node's position in the boolean
     /// expression is replaced with `<instance>.<output_pin>`. See
-    /// `crates/ironplc-bridge/src/ld_transpile.rs`.
+    /// `crates/engine/src/ld_transpile.rs`.
     ///
     /// The list of recognised `fb_type` strings (and their pin
     /// definitions) is fixed on the front-end side in
     /// `apps/web/src/lib/ld-fbs.ts`. The library itself is
-    /// implemented in ironplc's VM as Rust intrinsics — see
-    /// `MEMORY/graphical-languages.md` § "Standard function block
-    /// library — owned by ironplc".
+    /// implemented in `crates/st/src/blocks.rs`.
     FbCall {
         /// FB instance variable name. Declared once as
         /// `<instance> : <fb_type>;` in the internal VAR block by the
@@ -184,14 +182,14 @@ pub enum LdNode {
         /// IEC type name of the FB — `"TON"`, `"CTU"`, `"R_TRIG"`,
         /// etc. The transpiler does not validate this string; it's
         /// passed verbatim to the VAR declaration, so any FB type
-        /// ironplc knows about (intrinsic or user-defined) works.
+        /// ia2-st knows about (intrinsic or user-defined) works.
         #[serde(rename = "fb_type")]
         fb_type: String,
         /// Pin bindings, in the order they appear in the rendered
         /// block. Ordered (not a map) so the JSON has a stable
         /// representation and the renderer respects authoring order.
-        /// Missing pins fall back to ironplc's defaults
-        /// (FALSE / 0 / T#0ms depending on type).
+        /// Unconnected inputs retain their instance value, initially
+        /// FALSE / 0 / T#0ms for the built-in blocks.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         inputs: Vec<LdFbInput>,
         /// Which output pin's value to read into the surrounding

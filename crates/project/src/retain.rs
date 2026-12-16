@@ -45,16 +45,27 @@ impl Default for RetainPolicy {
             instance_id: "default".into(),
             required: vec![],
             allow_cold_start: vec![ColdStartCondition::Missing],
-            sample_interval_ms: 5000,
+            sample_interval_ms: Self::DEFAULT_SAMPLE_INTERVAL_MS,
             max_loss_ms: None,
             on_loss: LossAction::Warn,
         }
     }
 }
 impl RetainPolicy {
+    pub const DEFAULT_SAMPLE_INTERVAL_MS: u64 = 5000;
+
     pub fn is_default(&self) -> bool {
         self == &Self::default()
     }
+    /// Keep the submitted spelling for diagnostics. Required paths must
+    /// identify a particular instance, even if a public name is unique.
+    pub fn required_keys(&self) -> impl Iterator<Item = (&str, String)> {
+        self.required.iter().map(|key| {
+            let (instance, path) = key.split_once('.').unwrap_or(("", key));
+            (key.as_str(), crate::qualified_tag_key(instance, path))
+        })
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self
             .project_id
@@ -74,11 +85,11 @@ impl RetainPolicy {
             return Err("RETAIN inhibit requires max_loss_ms".into());
         }
         let mut keys = std::collections::HashSet::new();
-        for key in &self.required {
-            if !key.contains('.')
-                || key.trim() != key
-                || key.is_empty()
-                || !keys.insert(key.to_lowercase())
+        for (key, canonical) in self.required_keys() {
+            if key.trim() != key
+                || canonical.starts_with('.')
+                || canonical.ends_with('.')
+                || !keys.insert(canonical)
             {
                 return Err("RETAIN required must contain unique instance.variable keys".into());
             }

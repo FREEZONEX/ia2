@@ -1,0 +1,9 @@
+[[tasks]]
+name = "calibration"
+interval_ms = 10
+priority = 1
+
+[[programs]]
+instance = "main"
+program = "Calibration"
+task = "calibration"

@@ -24,8 +24,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ironplc_bridge::monitor::{self, AlarmEngine, SnapshotTapHealth};
-use ironplc_bridge::ProgramHandle;
+use ia2_engine::monitor::{self, AlarmEngine, SnapshotTapHealth};
+use ia2_engine::ProgramHandle;
 use parking_lot::Mutex;
 use project::{SupervisionAction, SupervisionConfig};
 
@@ -357,10 +357,22 @@ pub async fn supervise_every(
     let policy = status.policy().clone();
     let mut supervisor = Supervisor::new(policy.clone());
     let mut lock_misses = 0u64;
+    let mut previous_drops = 0;
     let mut interval = tokio::time::interval(tick);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
+        // The receiver can detect an overwritten broadcast slot, but
+        // nothing arrives when the publisher itself falls behind. Treat
+        // a skipped sample in either stage as loss under the same policy.
+        let dropped = handle.snapshot_dropped();
+        if dropped > previous_drops {
+            tap.record_fault(format!(
+                "{} snapshots skipped before broadcast",
+                dropped - previous_drops
+            ));
+            previous_drops = dropped;
+        }
         let lost = assess(&tap.health());
         note_alarm(&alarms, lost.as_deref(), &mut lock_misses);
         let now = Instant::now();
@@ -405,7 +417,7 @@ async fn carry_out(action: Action, policy: &Policy, handle: &ProgramHandle) {
                  to re-arm"
             ),
             Ok(false) => tracing::warn!("outputs were already latched off"),
-            Err(e @ ironplc_bridge::OutputLatchError::Disconnected) => tracing::error!(
+            Err(e @ ia2_engine::OutputLatchError::Disconnected) => tracing::error!(
                 %reason, %e,
                 "alarm supervision policy could not latch the outputs off: the scan loop \
                  is gone"

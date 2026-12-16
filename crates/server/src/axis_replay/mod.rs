@@ -16,7 +16,7 @@ use tokio::sync::Semaphore;
 
 use crate::error::ApiError;
 use compare::{Comparison, ComparisonResult};
-use ironplc_bridge::axis_replay::{
+use ia2_engine::axis_replay::{
     Run, Sample, Sampling, Source, MAX_PARAMETERS_PER_RUN, MAX_READBACK_BYTES, MAX_SAMPLES,
 };
 use metrics::Metrics;
@@ -306,13 +306,13 @@ async fn replay(
                 ApiError::BadRequest(err.body_text())
             }
         })?;
-    tokio::task::spawn_blocking(move || {
+    ia2_engine::background::run(move || {
         // A disconnected client cannot release the slot while its work is running.
         let _permit = permit;
         analyze(request)
     })
     .await
-    .map_err(|err| ApiError::Internal(format!("axis replay task failed: {err}")))?
+    .map_err(ApiError::from)?
     .map(Json)
     .map_err(ApiError::BadRequest)
 }

@@ -1,0 +1,178 @@
+description = "Bind a checked address once, preserve aliasing through nested calls and stop on a later invalid reference."
+
+[[steps]]
+set = { var = "channel", value = 3 }
+
+[[steps]]
+set = { var = "ticket", value = 1 }
+
+[[steps]]
+expect = { var = "acknowledged", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "selected", op = "eq", value = 4 }
+
+[[steps]]
+expect = { var = "baseline", op = "eq", value = 7 }
+
+[[steps]]
+expect = { var = "fixed", op = "eq", value = 12 }
+
+[[steps]]
+expect = { var = "peek", op = "eq", value = 14 }
+
+[[steps]]
+expect = { var = "total", op = "eq", value = 37 }
+
+[[steps]]
+expect = { var = "cursor", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "first", op = "eq", value = 12 }
+
+[[steps]]
+expect = { var = "second", op = "eq", value = 15 }
+
+[[steps]]
+expect = { var = "calls", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "signedOk", op = "is_true" }
+
+[[steps]]
+expect = { var = "textOk", op = "is_true" }
+
+[[steps]]
+set = { var = "channel", value = 2 }
+
+[[steps]]
+set = { var = "ticket", value = 2 }
+
+[[steps]]
+expect = { var = "acknowledged", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "selected", op = "eq", value = 3 }
+
+[[steps]]
+expect = { var = "baseline", op = "eq", value = 7 }
+
+[[steps]]
+expect = { var = "fixed", op = "eq", value = 13 }
+
+[[steps]]
+expect = { var = "peek", op = "eq", value = 15 }
+
+[[steps]]
+expect = { var = "total", op = "eq", value = 38 }
+
+[[steps]]
+expect = { var = "cursor", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "first", op = "eq", value = 16 }
+
+[[steps]]
+expect = { var = "second", op = "eq", value = 15 }
+
+[[steps]]
+expect = { var = "calls", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "signedOk", op = "is_true" }
+
+[[steps]]
+expect = { var = "textOk", op = "is_true" }
+
+[[steps]]
+set = { var = "channel", value = 3 }
+
+[[steps]]
+set = { var = "ticket", value = 3 }
+
+[[steps]]
+expect = { var = "acknowledged", op = "eq", value = 3 }
+
+[[steps]]
+expect = { var = "selected", op = "eq", value = 4 }
+
+[[steps]]
+expect = { var = "baseline", op = "eq", value = 8 }
+
+[[steps]]
+expect = { var = "fixed", op = "eq", value = 17 }
+
+[[steps]]
+expect = { var = "peek", op = "eq", value = 18 }
+
+[[steps]]
+expect = { var = "total", op = "eq", value = 43 }
+
+[[steps]]
+expect = { var = "cursor", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "first", op = "eq", value = 17 }
+
+[[steps]]
+expect = { var = "second", op = "eq", value = 19 }
+
+[[steps]]
+expect = { var = "calls", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "signedOk", op = "is_true" }
+
+[[steps]]
+expect = { var = "textOk", op = "is_true" }
+
+[[steps]]
+set = { var = "channel", value = 2 }
+
+[[steps]]
+set = { var = "ticket", value = 4 }
+
+[[steps]]
+expect = { var = "acknowledged", op = "eq", value = 4 }
+
+[[steps]]
+expect = { var = "selected", op = "eq", value = 3 }
+
+[[steps]]
+expect = { var = "baseline", op = "eq", value = 8 }
+
+[[steps]]
+expect = { var = "fixed", op = "eq", value = 18 }
+
+[[steps]]
+expect = { var = "peek", op = "eq", value = 20 }
+
+[[steps]]
+expect = { var = "total", op = "eq", value = 45 }
+
+[[steps]]
+expect = { var = "cursor", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "first", op = "eq", value = 21 }
+
+[[steps]]
+expect = { var = "second", op = "eq", value = 19 }
+
+[[steps]]
+expect = { var = "calls", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "signedOk", op = "is_true" }
+
+[[steps]]
+expect = { var = "textOk", op = "is_true" }
+
+[[steps]]
+set = { var = "channel", value = 4 }
+
+[[steps]]
+set = { var = "ticket", value = 5 }
+
+[[steps]]
+expect_fault = { contains = "ArrayBounds", within_ms = 2000 }

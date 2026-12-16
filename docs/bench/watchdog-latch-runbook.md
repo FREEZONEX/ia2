@@ -73,9 +73,9 @@ and both are silent if you get them wrong:
    lives only on this branch).
 2. The edge needs a **Linux ELF**. `cargo build` on a macOS dev host
    produces a Mach-O; the server's `find_runtime_binary`
-   (`crates/server/src/routes.rs`) refuses non-ELF binaries and `cs deploy`
+   (`crates/server/src/routes/edge.rs`) refuses non-ELF binaries and `cs deploy`
    then **silently carries the edge's existing `current/runtime` forward**
-   (`crates/server/src/edges.rs`, the "Carry forward the runtime binary"
+   (`crates/server/src/edges/deploy.rs`, the "Carry forward the runtime binary"
    step of the remote script). The deploy reports success either way.
    `docs/edge-deploy.md` § "One-time edge setup" describes the Linux-binary
    requirement; this runbook pins it down with a hash check.
@@ -88,14 +88,13 @@ Source trees:
 cd ~/soft-PLC/ia2
 WT=/tmp/ia2-prefix
 git worktree add --detach "$WT" "$PREFIX"
-# Check out this revision's own compiler pin. Current HEAD uses newer
-# upstream APIs and must not be copied into the historical pre-fix tree.
-git -C "$WT" submodule update --init --recursive
+# Only historical baselines may carry a compiler pin.
+if [ -f "$WT/.gitmodules" ]; then git -C "$WT" submodule update --init --recursive; fi
 git -C "$WT" log -1 --oneline            # must print the PREFIX commit, NOT 34995e7
 ```
 
-The historical fork remains available for old pins; each source tree must
-build with the submodule revision recorded by that tree.
+Build each revision with its own manifest and lockfile. Current IA2
+includes the compiler directly in the workspace.
 
 Pick the target triple from the `uname -m` check in § 0:
 
@@ -188,14 +187,10 @@ ssh edge 'readlink -f /opt/ia2/current; sha256sum /opt/ia2/current/runtime'   # 
 ```
 
 The AFTER hash must equal `shasum -a 256 /tmp/ia2-bin/ia2-runtime-prefix`.
-If it still equals the BEFORE hash, the deploy carried the old binary
-forward. Two causes, only one of which logs anything: the server was
-started **without** `IA2_RUNTIME_BIN` (it then silently falls back to the
-sibling `target/release/ia2-runtime`, a Mach-O on macOS, and ships
-nothing — no log line at all), or the variable points at a non-ELF (the
-server warns `IA2_RUNTIME_BIN is not a Linux ELF`). The hash is the only
-reliable signal. Fix and redeploy; **do not read a verdict off a
-carried-forward binary.**
+If the hashes disagree, check the server process environment and the deploy
+report. A bad explicit override fails before upload. Without the override,
+a server with no Linux runtime available carries the existing binary forward.
+Only record a verdict after confirming the installed hash.
 
 The fixture deploys **healthy** (`burn_n` ships as 0). Arm the overrun
 explicitly — this is the moment the test starts:

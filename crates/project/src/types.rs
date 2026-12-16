@@ -1,3 +1,4 @@
+use crate::NumericValue;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -71,11 +72,11 @@ pub struct WriteRule {
     /// Inclusive lower bound; values below are clamped up to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub min: Option<f64>,
+    pub min: Option<NumericValue>,
     /// Inclusive upper bound; values above are clamped down to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub max: Option<f64>,
+    pub max: Option<NumericValue>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
@@ -108,7 +109,7 @@ impl WriteGovernance {
         let mut errors: Vec<String> = Vec::new();
         // Lowercased variable → 1-based index of the first rule naming
         // it. Rule matching is case-insensitive, so duplicates are too.
-        let mut first_use: HashMap<String, usize> = HashMap::new();
+        let mut first_use: HashMap<String, usize> = HashMap::with_capacity(self.rules.len());
 
         for (i, rule) in self.rules.iter().enumerate() {
             let n = i + 1;
@@ -136,7 +137,7 @@ impl WriteGovernance {
                 }
             }
 
-            let key = rule.variable.to_lowercase();
+            let key = crate::tag_key(&rule.variable).into_owned();
             if let Some(&first) = first_use.get(&key) {
                 errors.push(format!(
                     "{label}: duplicate of rule #{first} — each variable may appear in one rule only"
@@ -146,32 +147,24 @@ impl WriteGovernance {
             }
         }
 
-        // A bare rule matches its variable in EVERY program instance, so
-        // it always overlaps a qualified rule for the same leaf name.
-        // Enforcement would take whichever rule is listed first — an
-        // ambiguity, not a precedence feature — so reject the pair.
-        for i in 0..self.rules.len() {
-            for j in (i + 1)..self.rules.len() {
-                let a = self.rules[i].variable.to_lowercase();
-                let b = self.rules[j].variable.to_lowercase();
-                if a == b {
-                    continue; // already reported as an exact duplicate
-                }
-                let overlap = match (a.split_once('.'), b.split_once('.')) {
-                    (None, Some((_, leaf))) => leaf == a,
-                    (Some((_, leaf)), None) => leaf == b,
-                    _ => false,
-                };
-                if overlap {
-                    errors.push(format!(
-                        "governance rule #{} ('{}') and rule #{} ('{}') govern the same \
-                         variable (a bare name matches it in every program instance) — keep one",
-                        i + 1,
-                        self.rules[i].variable,
-                        j + 1,
-                        self.rules[j].variable
-                    ));
-                }
+        // A qualified rule can conflict with exactly one bare name.
+        // Look it up once, irrespective of the number of instances.
+        for (index, rule) in self.rules.iter().enumerate() {
+            let Some((_, leaf)) = rule.variable.split_once('.') else {
+                continue;
+            };
+            if leaf.contains('.') {
+                continue;
+            }
+            let n = index + 1;
+            if let Some(&bare) = first_use.get(crate::tag_key(leaf).as_ref()) {
+                let (a, b) = (bare.min(n), bare.max(n));
+                errors.push(format!(
+                    "governance rule #{a} ('{}') and rule #{b} ('{}') govern the same \
+                     variable (a bare name matches it in every program instance) — keep one",
+                    self.rules[a - 1].variable,
+                    self.rules[b - 1].variable
+                ));
             }
         }
 
@@ -254,7 +247,7 @@ pub struct Pou {
 
 /// Intermediate type used by `ProjectStore::tree_skeleton` — carries
 /// each `.st` file's raw source. The server's `/api/project` handler
-/// pairs this with `ironplc_bridge::extract_pou_declarations` to build
+/// pairs this with `ia2_engine::extract_pou_declarations` to build
 /// the final `ProjectTree` with parsed POU declarations. Not exported
 /// to TS because the frontend never sees this shape directly.
 #[derive(Debug, Clone, Serialize)]
@@ -1715,12 +1708,12 @@ pub struct AlarmDef {
     /// Threshold for the numeric conditions; ignored (and omitted) for
     /// `is_true` / `is_false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limit: Option<f64>,
+    pub limit: Option<NumericValue>,
     /// Hysteresis on CLEARING a numeric alarm: `gt 90` with deadband 2
-    /// raises above 90 and clears only below 88 — stops limit-riding
+    /// raises above 90 and clears at or below 88 — stops limit-riding
     /// values from chattering the alarm. Default 0.
     #[serde(default)]
-    pub deadband: f64,
+    pub deadband: NumericValue,
     /// The condition must hold this long before the alarm raises
     /// (debounce for spikes). Default 0 = raise on first sample.
     #[serde(default)]
@@ -1949,8 +1942,8 @@ variable = "main.valve_cmd"
         assert_eq!(m.governance.write_mode, WriteMode::Allowlist);
         assert_eq!(m.governance.rules.len(), 2);
         assert_eq!(m.governance.rules[0].variable, "level_sp");
-        assert_eq!(m.governance.rules[0].min, Some(0.0));
-        assert_eq!(m.governance.rules[0].max, Some(100.0));
+        assert_eq!(m.governance.rules[0].min, Some(0.0.into()));
+        assert_eq!(m.governance.rules[0].max, Some(100.0.into()));
         assert_eq!(m.governance.rules[1].min, None);
         m.governance.validate().expect("documented shape is valid");
     }
@@ -1963,8 +1956,8 @@ mod governance_validation_tests {
     fn rule(variable: &str, min: Option<f64>, max: Option<f64>) -> WriteRule {
         WriteRule {
             variable: variable.into(),
-            min,
-            max,
+            min: min.map(Into::into),
+            max: max.map(Into::into),
         }
     }
 

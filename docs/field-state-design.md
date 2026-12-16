@@ -82,7 +82,7 @@ IA2 应内建设备参数的读取、状态判断、变更追踪与证据引用�
 
 ## 实现落点
 
-共享语义放在现有 `ironplc-bridge` monitor 层，server 和 edge runtime 使用同一实现；协议适配器提供实际读取与身份，HTTP、CLI 和 HMI 都作为客户端。沿用 API-first 和现有 `cs ls/get/set/rm`、`cs api`，不增加一组专用命令。
+共享语义放在现有 `ia2_engine::monitor`，server 和 edge runtime 使用同一实现；协议适配器提供实际读取与身份，HTTP、CLI 和 HMI 都作为客户端。沿用 API-first 和现有 `cs ls/get/set/rm`、`cs api`，不增加一组专用命令。
 
 运行实例负责在配置的持久状态目录保存版本化追加记录，并从中生成最后观测视图。证据目录须跨程序升级、重启和回滚保留，并与 RETAIN 冷启动清理隔离。加载旧记录时标为历史。离线查看使用已导出的证据包。运行时停机且远端记录尚未导出时，明确标记暂不可达。工程机与 edge 使用同一证据契约。
 

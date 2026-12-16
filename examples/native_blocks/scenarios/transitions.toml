@@ -1,0 +1,337 @@
+description = "Sample ten standard blocks at command boundaries. Check retained FB inputs, repeated calls, timer completion and signed counter limits."
+
+[[steps]]
+set = { var = "ticket", value = 1 }
+
+[[steps]]
+expect = { var = "acknowledged", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "rising", op = "is_false" }
+
+[[steps]]
+expect = { var = "falling", op = "is_false" }
+
+[[steps]]
+expect = { var = "held", op = "is_false" }
+
+[[steps]]
+expect = { var = "noneLeft", op = "is_true" }
+
+[[steps]]
+expect = { var = "lower", op = "is_true" }
+
+[[steps]]
+set = { var = "duration", value = "T#30s" }
+
+[[steps]]
+set = { var = "inputA", value = true }
+
+[[steps]]
+set = { var = "inputB", value = true }
+
+[[steps]]
+set = { var = "clear", value = true }
+
+[[steps]]
+set = { var = "load", value = true }
+
+[[steps]]
+set = { var = "twice", value = true }
+
+[[steps]]
+set = { var = "ticket", value = 2 }
+
+[[steps]]
+expect = { var = "acknowledged", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "firstEdge", op = "is_true" }
+
+[[steps]]
+expect = { var = "rising", op = "is_false" }
+
+[[steps]]
+expect = { var = "falling", op = "is_true" }
+
+[[steps]]
+expect = { var = "setWins", op = "is_true" }
+
+[[steps]]
+expect = { var = "resetWins", op = "is_false" }
+
+[[steps]]
+expect = { var = "held", op = "is_true" }
+
+[[steps]]
+expect = { var = "pulsing", op = "is_true" }
+
+[[steps]]
+expect = { var = "agePulse", op = "eq", value = 0 }
+
+[[steps]]
+expect = { var = "leftToGo", op = "eq", value = 3 }
+
+[[steps]]
+expect = { var = "total", op = "eq", value = 0 }
+
+[[steps]]
+set = { var = "selected", value = 1 }
+
+[[steps]]
+set = { var = "twice", value = false }
+
+[[steps]]
+set = { var = "clear", value = false }
+
+[[steps]]
+set = { var = "load", value = false }
+
+[[steps]]
+set = { var = "ticket", value = 3 }
+
+[[steps]]
+expect = { var = "acknowledged", op = "eq", value = 3 }
+
+[[steps]]
+expect = { var = "rising", op = "is_true" }
+
+[[steps]]
+expect = { var = "falling", op = "is_false" }
+
+[[steps]]
+expect = { var = "setWins", op = "is_true" }
+
+[[steps]]
+expect = { var = "resetWins", op = "is_false" }
+
+[[steps]]
+expect = { var = "taken", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "total", op = "eq", value = 0 }
+
+[[steps]]
+set = { var = "selected", value = 0 }
+
+[[steps]]
+set = { var = "inputB", value = false }
+
+[[steps]]
+set = { var = "duration", value = "T#0ms" }
+
+[[steps]]
+set = { var = "ticket", value = 4 }
+
+[[steps]]
+expect = { var = "acknowledged", op = "eq", value = 4 }
+
+[[steps]]
+expect = { var = "rising", op = "is_true" }
+
+[[steps]]
+expect = { var = "taken", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "leftToGo", op = "eq", value = 3 }
+
+[[steps]]
+expect = { var = "total", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "delayed", op = "is_true" }
+
+[[steps]]
+expect = { var = "pulsing", op = "is_false" }
+
+[[steps]]
+set = { var = "selected", value = 1 }
+
+[[steps]]
+set = { var = "ticket", value = 5 }
+
+[[steps]]
+expect = { var = "acknowledged", op = "eq", value = 5 }
+
+[[steps]]
+expect = { var = "rising", op = "is_false" }
+
+[[steps]]
+expect = { var = "taken", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "total", op = "eq", value = 0 }
+
+[[steps]]
+expect = { var = "held", op = "is_true" }
+
+[[steps]]
+expect = { var = "delayed", op = "is_true" }
+
+[[steps]]
+expect = { var = "pulsing", op = "is_false" }
+
+[[steps]]
+set = { var = "inputA", value = false }
+
+[[steps]]
+set = { var = "duration", value = "T#200ms" }
+
+[[steps]]
+set = { var = "ticket", value = 6 }
+
+[[steps]]
+expect = { var = "acknowledged", op = "eq", value = 6 }
+
+[[steps]]
+expect = { var = "falling", op = "is_true" }
+
+[[steps]]
+expect = { var = "held", op = "is_true" }
+
+[[steps]]
+expect = { var = "ageOff", op = "eq", value = 0 }
+
+[[steps]]
+expect = { var = "agePulse", op = "eq", value = 0 }
+
+[[steps]]
+wait_ms = 250
+
+[[steps]]
+expect = { var = "held", op = "is_true" }
+
+[[steps]]
+set = { var = "ticket", value = 7 }
+
+[[steps]]
+expect = { var = "acknowledged", op = "eq", value = 7 }
+
+[[steps]]
+expect = { var = "falling", op = "is_false" }
+
+[[steps]]
+expect = { var = "held", op = "is_false" }
+
+[[steps]]
+expect = { var = "ageOff", op = "eq", value = 200 }
+
+[[steps]]
+set = { var = "inputA", value = true }
+
+[[steps]]
+set = { var = "ticket", value = 8 }
+
+[[steps]]
+expect = { var = "acknowledged", op = "eq", value = 8 }
+
+[[steps]]
+expect = { var = "rising", op = "is_true" }
+
+[[steps]]
+expect = { var = "pulsing", op = "is_true" }
+
+[[steps]]
+expect = { var = "delayed", op = "is_false" }
+
+[[steps]]
+expect = { var = "taken", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "total", op = "eq", value = 1 }
+
+[[steps]]
+wait_ms = 250
+
+[[steps]]
+set = { var = "ticket", value = 9 }
+
+[[steps]]
+expect = { var = "acknowledged", op = "eq", value = 9 }
+
+[[steps]]
+expect = { var = "rising", op = "is_false" }
+
+[[steps]]
+expect = { var = "delayed", op = "is_true" }
+
+[[steps]]
+expect = { var = "ageOn", op = "eq", value = 200 }
+
+[[steps]]
+expect = { var = "pulsing", op = "is_false" }
+
+[[steps]]
+expect = { var = "agePulse", op = "eq", value = 200 }
+
+[[steps]]
+set = { var = "selected", value = -1 }
+
+[[steps]]
+set = { var = "inputA", value = false }
+
+[[steps]]
+set = { var = "inputB", value = true }
+
+[[steps]]
+set = { var = "preset", value = 32767 }
+
+[[steps]]
+set = { var = "load", value = true }
+
+[[steps]]
+set = { var = "ticket", value = 10 }
+
+[[steps]]
+expect = { var = "acknowledged", op = "eq", value = 10 }
+
+[[steps]]
+expect = { var = "total", op = "eq", value = 32767 }
+
+[[steps]]
+expect = { var = "upper", op = "is_true" }
+
+[[steps]]
+expect = { var = "leftToGo", op = "eq", value = 32767 }
+
+[[steps]]
+set = { var = "inputA", value = true }
+
+[[steps]]
+set = { var = "inputB", value = false }
+
+[[steps]]
+set = { var = "load", value = false }
+
+[[steps]]
+set = { var = "ticket", value = 11 }
+
+[[steps]]
+expect = { var = "acknowledged", op = "eq", value = 11 }
+
+[[steps]]
+expect = { var = "total", op = "eq", value = 32767 }
+
+[[steps]]
+expect = { var = "taken", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "maxTaken", op = "is_false" }
+
+[[steps]]
+set = { var = "inputB", value = true }
+
+[[steps]]
+set = { var = "ticket", value = 12 }
+
+[[steps]]
+expect = { var = "acknowledged", op = "eq", value = 12 }
+
+[[steps]]
+expect = { var = "total", op = "eq", value = 32766 }
+
+[[steps]]
+expect = { var = "upper", op = "is_false" }
+
+[[steps]]
+expect = { var = "leftToGo", op = "eq", value = 32766 }

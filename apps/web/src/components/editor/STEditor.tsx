@@ -1,12 +1,13 @@
-import type { EditorProps, Monaco, OnMount } from "@monaco-editor/react"
-import type { editor } from "monaco-editor"
+import type { EditorProps, OnMount } from "@monaco-editor/react"
+import type * as EditorAPI from "monaco-editor/editor"
+import type { editor, languages } from "monaco-editor"
 import { type ComponentType, lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react"
 
-import { fetchSymbols } from "@/lib/api"
+import { type LspRange, LspClient, pouDocumentUri } from "@/lib/lsp-client"
+import { type Navigation, ProjectLinks } from "./project-links"
 import { useDarkMode } from "@/lib/dark-mode"
 import { groupedFbs } from "@/lib/ld-fbs"
 import type { CheckDiagnostic } from "@/types/generated/CheckDiagnostic"
-import type { VariableInfo } from "@/types/generated/VariableInfo"
 import { ACID_DARK, ACID_LIGHT, defineAcidThemes } from "./acid-theme"
 import {
   LANGUAGE_ID,
@@ -29,7 +30,17 @@ const loading = <div role="status" className="p-4 text-[13px] text-muted-foregro
 let languageRegistered = false
 // Completion providers live for the life of the page. Scope symbols to
 // their model, including during a rapid switch to another POU.
-const symbolsByModel = new WeakMap<editor.ITextModel, VariableInfo[]>()
+const clients = new WeakMap<editor.ITextModel, LspClient>()
+const links = new WeakMap<editor.ITextModel, ProjectLinks>()
+
+function editorRange(range: LspRange) {
+  return {
+    startLineNumber: range.start.line + 1,
+    startColumn: range.start.character + 1,
+    endLineNumber: range.end.line + 1,
+    endColumn: range.end.character + 1,
+  }
+}
 
 const KEYWORD_SET = new Set(keywords.map((k) => k.toUpperCase()))
 const TYPE_SET = new Set(typeKeywords.map((t) => t.toUpperCase()))
@@ -58,7 +69,7 @@ function BasicEditor({ value, onChange, options }: SourceEditorProps) {
   )
 }
 
-type Props = {
+type Props = Navigation & {
   pouPath?: string
   value: string
   onChange: (value: string) => void
@@ -69,11 +80,14 @@ type Props = {
   /** Kept for caller compatibility (no layout-thrashing DOM reveal). */
   spawnTick?: number
   /** Optional line/column jump target (e.g. clicking a diagnostic in the Problems drawer). */
-  reveal?: { line: number; column: number; nonce: number } | null
+  reveal?: { line: number; column: number } | null
 }
 
 export function STEditor({
   pouPath,
+  project,
+  onOpen,
+  onFailure,
   value,
   onChange,
   diagnostics,
@@ -97,7 +111,7 @@ export function STEditor({
     [readOnly],
   )
 
-  const prepareEditor = useCallback((monaco: Monaco) => {
+  const prepareEditor = useCallback((monaco: typeof EditorAPI) => {
     defineAcidThemes(monaco)
     if (languageRegistered) return
     monaco.languages.register({ id: LANGUAGE_ID })
@@ -110,7 +124,7 @@ export function STEditor({
     const detailBuiltin = "stdlib"
     monaco.languages.registerCompletionItemProvider(LANGUAGE_ID, {
       triggerCharacters: [],
-      provideCompletionItems(model: editor.ITextModel, position: { lineNumber: number; column: number }) {
+      async provideCompletionItems(model, position, _context, token) {
         const word = model.getWordUntilPosition(position)
         const range = {
           startLineNumber: position.lineNumber,
@@ -125,9 +139,14 @@ export function STEditor({
           detail,
           range,
         })
-        const varSuggestions = (symbolsByModel.get(model) ?? []).map((s) => {
-          const kind = s.direction === "fb_instance" ? Kind.Class : Kind.Variable
-          return make(s.name, kind, `${s.direction} : ${s.type_name}`)
+        const list = await clients.get(model)?.request("completion", position, token)
+        if (token.isCancellationRequested) return
+        const varSuggestions = (list?.items ?? []).map(({ label, detail, kind }) => {
+          // LSP and Monaco use different numeric discriminants.
+          const icon = kind === 3 ? Kind.Function : kind === 7 ? Kind.Class
+            : kind === 9 ? Kind.Module : kind === 21 ? Kind.Constant
+            : kind === 22 ? Kind.Struct : Kind.Variable
+          return make(label, icon, detail)
         })
         const fbTypeSuggestions = groupedFbs()
           .filter((g) => g.label !== "Standard")
@@ -142,6 +161,7 @@ export function STEditor({
             })),
           )
         return {
+          incomplete: list?.isIncomplete,
           suggestions: [
             ...varSuggestions,
             ...fbTypeSuggestions,
@@ -151,26 +171,43 @@ export function STEditor({
           ],
         }
       },
-    })
+    } satisfies languages.CompletionItemProvider)
 
+    monaco.languages.registerDefinitionProvider(LANGUAGE_ID, {
+      async provideDefinition(model, position, token) {
+        const client = clients.get(model)
+        const target = await client?.request("definition", position, token)
+        if (!target || !client) return null
+        const uris = await links.get(model)?.resolve([target], client.uri, token)
+        return uris ? { uri: uris[0], range: editorRange(target.range) } : null
+      },
+    } satisfies languages.DefinitionProvider)
+    monaco.languages.registerReferenceProvider(LANGUAGE_ID, {
+      async provideReferences(model, position, context, token) {
+        const client = clients.get(model)
+        const found = await client?.request("references", position, token, context.includeDeclaration)
+        if (!found || !client) return null
+        const uris = await links.get(model)?.resolve(found, client.uri, token)
+        return uris ? found.map((at, i) => ({ uri: uris[i], range: editorRange(at.range) })) : null
+      },
+    } satisfies languages.ReferenceProvider)
+    monaco.languages.registerDocumentHighlightProvider(LANGUAGE_ID, {
+      async provideDocumentHighlights(model, position, token) {
+        const found = await clients.get(model)?.request("documentHighlight", position, token)
+        return found?.map(at => ({ range: editorRange(at.range) }))
+      },
+    } satisfies languages.DocumentHighlightProvider)
     monaco.languages.registerHoverProvider(LANGUAGE_ID, {
-      provideHover(model: editor.ITextModel, position: { lineNumber: number; column: number }) {
+      async provideHover(model, position, token) {
         const word = model.getWordAtPosition(position)
         if (!word) return null
-        const lower = word.word.toLowerCase()
-        const sym = symbolsByModel.get(model)?.find((s) => s.name.toLowerCase() === lower)
-        if (sym) {
+        const version = model.getVersionId()
+        const hover = await clients.get(model)?.request("hover", position, token)
+        if (token.isCancellationRequested || model.isDisposed() || model.getVersionId() !== version) return null
+        if (hover) {
           return {
-            range: {
-              startLineNumber: position.lineNumber,
-              endLineNumber: position.lineNumber,
-              startColumn: word.startColumn,
-              endColumn: word.endColumn,
-            },
-            contents: [
-              { value: `**${sym.name}** : \`${sym.type_name}\`` },
-              { value: `*${sym.direction}*` },
-            ],
+            range: editorRange(hover.range),
+            contents: [{ value: "`" + hover.contents.value + "`" }],
           }
         }
         const upper = word.word.toUpperCase()
@@ -189,7 +226,7 @@ export function STEditor({
         }
         return null
       },
-    })
+    } satisfies languages.HoverProvider)
 
     languageRegistered = true
   }, [])
@@ -205,25 +242,21 @@ export function STEditor({
     ed.focus()
   }, [reveal, view])
 
-  // Refetch symbols whenever the source settles (with cancellation so stale
-  // responses from a previous buffer can never overwrite the current one).
   useEffect(() => {
-    const model = view?.[0].getModel()
+    if (!view) return
+    const model = view[0].getModel()
     if (!model) return
-    let cancelled = false
-    const handle = setTimeout(async () => {
-      try {
-        const next = await fetchSymbols(value, "st")
-        if (!cancelled) symbolsByModel.set(model, next)
-      } catch (e) {
-        if (!cancelled) console.warn("ST symbols fetch failed:", e)
-      }
-    }, 350)
+    const client: LspClient = new LspClient(model, pouPath ?? "library", project, () => navigation.reset())
+    const navigation = new ProjectLinks(view[1], model, { project, onOpen, onFailure }, () => client.refresh())
+    clients.set(model, client)
+    links.set(model, navigation)
     return () => {
-      cancelled = true
-      clearTimeout(handle)
+      links.delete(model)
+      clients.delete(model)
+      navigation.dispose()
+      client.dispose()
     }
-  }, [value, pouPath, view])
+  }, [pouPath, view, project, onOpen, onFailure])
 
   // Push diagnostics into Monaco's marker pool whenever they change.
   useEffect(() => {
@@ -241,7 +274,7 @@ export function STEditor({
         endLineNumber: d.end_line,
         endColumn: Math.max(d.end_column, d.start_column + 1),
         code: d.code,
-        source: "ironplc",
+        source: "ia2-st",
         relatedInformation: d.related.map((r) => ({
           resource: model.uri,
           message: r.message,
@@ -261,6 +294,8 @@ export function STEditor({
         height="100%"
         width="100%"
         language={LANGUAGE_ID}
+        path={pouPath ? pouDocumentUri(pouPath) : undefined}
+        saveViewState={false}
         value={value}
         theme={theme}
         beforeMount={prepareEditor}

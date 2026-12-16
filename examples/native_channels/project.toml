@@ -1,0 +1,9 @@
+name = "native_channels"
+version = "0.1"
+
+[retain]
+project_id = "ia2-native-channels"
+instance_id = "simulation"
+sample_interval_ms = 100
+max_loss_ms = 2000
+on_loss = "warn"

@@ -1,0 +1,14 @@
+[[tasks]]
+name = "cycle"
+interval_ms = 10
+priority = 1
+
+[[programs]]
+instance = "MÜHLE_ΟΣ"
+program = "Feed"
+task = "cycle"
+
+[[programs]]
+instance = "mühle_οσ"
+program = "Spare"
+task = "cycle"

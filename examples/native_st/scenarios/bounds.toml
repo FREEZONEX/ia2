@@ -1,0 +1,22 @@
+description = "A nonzero array origin is respected. An invalid runtime subscript causes a source-located terminal fault."
+
+[[steps]]
+expect = { var = "reading", op = "eq", value = 3 }
+
+[[steps]]
+set = { var = "index", value = -1 }
+
+[[steps]]
+expect = { var = "reading", op = "eq", value = 2 }
+
+[[steps]]
+set = { var = "index", value = 1 }
+
+[[steps]]
+expect = { var = "reading", op = "eq", value = 5 }
+
+[[steps]]
+set = { var = "index", value = 2 }
+
+[[steps]]
+expect_fault = { contains = "ArrayBounds", within_ms = 2000 }

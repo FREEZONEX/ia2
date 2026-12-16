@@ -103,7 +103,7 @@ describe("onlineVars", () => {
 })
 
 describe("runtimeStringLiteral", () => {
-  // Mirrors ironplc's `VariableRenderer` narrow-string rendering, and the
+  // Mirrors the IA2 snapshot narrow-string rendering, and the
   // low byte per character older runtimes stored.
   it.each([
     ["idle", "'idle'"],

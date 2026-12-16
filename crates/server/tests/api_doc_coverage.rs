@@ -5,7 +5,7 @@
 //! (routes shipped without rows, an edge table frozen at 4 of 14
 //! routes) precisely because nothing checked it. This test walks the
 //! actual `.route("…")` strings in `crates/server/src/main.rs` and
-//! `crates/runtime/src/main.rs` and requires each path to appear in the
+//! the edge router modules and requires each path to appear in the
 //! doc, so "add a route" and "document the route" become one change —
 //! the local gate fails otherwise. Coverage is by path string, not
 //! prose quality; keeping the row accurate is still on the author.
@@ -69,14 +69,11 @@ fn every_mounted_route_has_a_row_in_api_md() {
     let root = repo_root();
     let doc = std::fs::read_to_string(root.join("docs/api.md")).expect("docs/api.md readable");
     assert_documented(&root.join("crates/server/src/main.rs"), &doc, "IDE server");
-    assert_documented(
-        &root.join("crates/runtime/src/main.rs"),
-        &doc,
-        "edge runtime",
-    );
-    assert_documented(
-        &root.join("crates/runtime/src/axis_capture.rs"),
-        &doc,
-        "edge axis capture",
-    );
+    for module in ["api", "commands", "logs", "axis_capture"] {
+        assert_documented(
+            &root.join(format!("crates/runtime/src/{module}.rs")),
+            &doc,
+            &format!("edge {module}"),
+        );
+    }
 }

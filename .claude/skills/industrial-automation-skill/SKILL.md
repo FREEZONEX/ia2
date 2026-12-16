@@ -21,7 +21,7 @@ Contracts you can rely on (and must preserve when reporting):
 
 1. **Choose the execution lane before touching a runtime.** If hardware is unavailable or the user asks for offline preparation, read `checklists/offline-readiness.md` first. Keep all work local, do not probe or deploy to an edge, and report hardware-dependent claims as pending bench evidence.
 2. **First contact in a session** — run through `checklists/first-contact.md`. Three things to settle before any runtime work:
-   - **Is the toolchain installed?** `cs` + `ia2-server` are Rust binaries this skill drives. If the skill was installed standalone (via `npx skills`) and `cs` isn't on `PATH`, build them once: `git clone --recursive https://github.com/supcon-international/ia2 && cd ia2 && ./scripts/install-skill.sh` (needs the Rust toolchain — rustup.rs).
+   - **Is the toolchain installed?** `cs` + `ia2-server` are Rust binaries this skill drives. If the skill was installed standalone (via `npx skills`) and `cs` isn't on `PATH`, build them once: `git clone https://github.com/supcon-international/ia2 && cd ia2 && ./scripts/install-skill.sh` (needs the Rust toolchain — rustup.rs).
    - **Where is the server?** `cs` defaults to `http://127.0.0.1:3001`; if nothing answers `cs api GET /health`, start one: `ia2-server --bind 127.0.0.1:3001 &` (or discover a non-default port — see the checklist). The browser guard permits the hosted UI and `cs`/curl (no `Origin` or Fetch Metadata); it blocks unapproved Origin headers and originless cross-origin browser API requests, while allowing top-level links to named HTML entries. Loopback listeners, including mapped IPv6, refuse non-loopback Host names. A separate front-end needs `--allow-origin http://host:port`; runtime configuration is validated before project/device startup. See `docs/api.md`, **Auth**, for the legacy-browser limitation.
    - **Which projects are open?** `cs ls projects`; pass `--project NAME` if more than one.
 3. **For any multi-step work, wrap it in a session.** This is not optional. See `references/03-agent-sessions.md`:
@@ -38,7 +38,7 @@ Contracts you can rely on (and must preserve when reporting):
 
 ## The one-paragraph version
 
-IA2 is a single Rust server (axum) that hosts N IEC 61131-3 projects (TOML on disk), compiles each via the vendored `ironplc` compiler, runs the bytecode in an in-process scan loop, and drives real Modbus TCP / Modbus RTU / EtherCAT / OPC UA / CANopen field connections through the `iomap-*` adapters. One process, many projects (`X-IA2-Project` header), one running program at a time (hardware constraint). The shared monitor layer gives BOTH the IDE server and the deployed edge runtime the same debug surface (pause/step/force/write), a 1 Hz historian, and an alarm engine over `alarms.toml`. The web UI runs in the browser; the `cs` CLI is a thin HTTP client — every command is one or two calls, and `cs api` reaches anything the GUI can.
+IA2 is a single Rust server (axum) that hosts N IEC 61131-3 projects (TOML on disk), compiles Structured Text with `ia2-st`, runs each scheduled instance on the `ia2-engine` scan thread, and drives real Modbus TCP / Modbus RTU / EtherCAT / OPC UA / CANopen field connections through the `iomap-*` adapters. One process, many projects (`X-IA2-Project` header), one running program at a time (hardware constraint). The shared monitor layer gives BOTH the IDE server and the deployed edge runtime the same debug surface (pause/step/force/write), a 1 Hz historian, and an alarm engine over `alarms.toml`. The web UI runs in the browser; the `cs` CLI is a thin HTTP client — every command is one or two calls, and `cs api` reaches anything the GUI can.
 
 ## Core anti-patterns to call out immediately
 
@@ -47,7 +47,7 @@ When you see yourself or the user about to do any of these, **stop**:
 - **Running multi-step work without `cs agent run`** → the IDE banner will strobe. Wrap it. (See `03-agent-sessions.md`.)
 - **Forgetting `--project NAME` when multiple projects are open** → server uses LRU active fallback, which may be a different project than the user thinks. `cs ls projects` first when in doubt.
 - **Ignoring stderr on exit 2** → the server told you exactly what's wrong (`missing field \`application\``, `duplicate alarm id`, …). Fix that, don't shotgun-retry.
-- **Scheduling 2+ PROGRAMs that share a `VAR_GLOBAL`** → instances can't share globals; `cs run` and `cs project check` reject exactly that. Move shared state behind an iomap or FB parameter. (See `01-mental-model.md`.)
+- **Scheduling multiple instances** → `cs run` and `cs project check` reject mutable `VAR_GLOBAL`. Use `VAR_GLOBAL CONSTANT` for fixed values. Keep mutable state in one instance or use explicit I/O mappings. See `01-mental-model.md`.
 - **Writing IEC code without `cs project check`** → cheap compile-only gate; catches 90% of mistakes before the user sees a red Monitor pane.
 - **Shipping behaviour without a scenario** → if it fills, sequences, interlocks or alarms, `cs sim run` a scenario for it. "It compiles" is not "it works".
 - **Forgetting `application` on iomap entries** → `Mapping` has 5 fields: `application` + `variable` + `device` + `channel` + `direction`.

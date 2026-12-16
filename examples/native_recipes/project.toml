@@ -1,0 +1,7 @@
+name = "native_recipes"
+version = "0.1"
+
+[retain]
+project_id = "ia2-native-recipes"
+instance_id = "simulation"
+sample_interval_ms = 100

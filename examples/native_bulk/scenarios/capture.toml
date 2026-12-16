@@ -1,0 +1,165 @@
+description = "Independent partial updates and full frame capture, including wraparound and local edits."
+
+# Recorded on the first scan. Later captures cannot repair these values.
+[[steps]]
+expect = { var = "startupHead", op = "eq", value = 17 }
+
+[[steps]]
+expect = { var = "startupSample", op = "eq", value = 73 }
+
+[[steps]]
+expect = { var = "firstPoint", op = "eq", value = 17 }
+
+[[steps]]
+expect = { var = "secondPoint", op = "eq", value = 17 }
+
+[[steps]]
+set = { var = "takeSecond", value = false }
+
+[[steps]]
+set = { var = "request", value = 701 }
+
+[[steps]]
+set = { var = "width", value = 1 }
+
+[[steps]]
+expect = { var = "firstPoint", op = "eq", value = 701 }
+
+[[steps]]
+expect = { var = "secondPoint", op = "eq", value = 17 }
+
+[[steps]]
+set = { var = "markFirst", value = true }
+
+[[steps]]
+expect = { var = "firstPoint", op = "eq", value = 701 }
+
+[[steps]]
+set = { var = "takeFirst", value = false }
+
+[[steps]]
+expect = { var = "firstPoint", op = "eq", value = -99 }
+
+[[steps]]
+expect = { var = "currentPoint", op = "eq", value = 701 }
+
+[[steps]]
+set = { var = "markFirst", value = false }
+
+[[steps]]
+set = { var = "position", value = 512 }
+
+[[steps]]
+set = { var = "width", value = 513 }
+
+[[steps]]
+expect = { var = "currentPoint", op = "eq", value = 701 }
+
+[[steps]]
+set = { var = "width", value = 0 }
+
+[[steps]]
+set = { var = "position", value = 0 }
+
+[[steps]]
+expect = { var = "currentPoint", op = "eq", value = 702 }
+
+[[steps]]
+expect = { var = "firstPoint", op = "eq", value = -99 }
+
+[[steps]]
+expect = { var = "secondPoint", op = "eq", value = 17 }
+
+[[steps]]
+set = { var = "takeSecond", value = true }
+
+[[steps]]
+expect = { var = "secondPoint", op = "eq", value = 702 }
+
+[[steps]]
+set = { var = "takeFirst", value = true }
+
+[[steps]]
+expect = { var = "firstPoint", op = "eq", value = 702 }
+
+[[steps]]
+set = { var = "position", value = 511 }
+
+[[steps]]
+expect = { var = "firstPoint", op = "eq", value = 1213 }
+
+[[steps]]
+expect = { var = "secondPoint", op = "eq", value = 1213 }
+
+[[steps]]
+set = { var = "width", value = 32 }
+
+[[steps]]
+set = { var = "request", value = 200 }
+
+[[steps]]
+expect = { var = "lastEdit", op = "eq", value = 231 }
+
+[[steps]]
+set = { var = "width", value = 0 }
+
+[[steps]]
+set = { var = "position", value = 29 }
+
+[[steps]]
+expect = { var = "firstPoint", op = "eq", value = 231 }
+
+[[steps]]
+expect = { var = "secondPoint", op = "eq", value = 231 }
+
+[[steps]]
+set = { var = "width", value = 33 }
+
+[[steps]]
+set = { var = "request", value = 300 }
+
+[[steps]]
+expect = { var = "lastEdit", op = "eq", value = 332 }
+
+[[steps]]
+set = { var = "width", value = 0 }
+
+[[steps]]
+set = { var = "position", value = 61 }
+
+[[steps]]
+expect = { var = "firstPoint", op = "eq", value = 332 }
+
+[[steps]]
+expect = { var = "secondPoint", op = "eq", value = 332 }
+
+# Edit both fixed endpoints. Keep a private edit until the next capture.
+[[steps]]
+set = { var = "takeFirst", value = false }
+
+[[steps]]
+set = { var = "position", value = 512 }
+
+[[steps]]
+set = { var = "stampEnds", value = true }
+
+[[steps]]
+expect = { var = "firstPoint", op = "eq", value = -7 }
+
+[[steps]]
+expect = { var = "secondPoint", op = "eq", value = -300 }
+
+[[steps]]
+set = { var = "stampEnds", value = false }
+
+[[steps]]
+set = { var = "takeFirst", value = true }
+
+[[steps]]
+expect = { var = "firstPoint", op = "eq", value = -300 }
+
+[[steps]]
+set = { var = "position", value = 0 }
+
+[[steps]]
+expect = { var = "firstPoint", op = "eq", value = 300 }

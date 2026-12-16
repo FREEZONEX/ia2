@@ -28,14 +28,18 @@ directories.
 
 ## Orientation
 
-- Rust workspace under `crates/` (`server` = axum backend :3001,
-  `runtime` = headless edge binary, `cli` = the `cs` binary,
-  `ironplc-bridge` = compiler/VM wrapper + shared `monitor` layer
-  (debug ops, historian, alarm engine), `project` = on-disk schema,
-  `iomap-*` = field-protocol adapters, `http-guard` = the Origin/Host
-  rules both HTTP servers sit behind, `esi`/`iocore` = support).
-  `vendor/ironplc` is a git submodule — never edit it directly; the
-  patch registry is `docs/adr/0001-ironplc-ia2-boundary.md`.
+- The Rust workspace lives in `crates/`. The `ia2-st` crate (`st/`) owns
+  source positions, parsing, linking, lowering, standard blocks and one
+  bounded VM invocation. It has no filesystem, network or device access.
+- `ia2-engine` (`engine/`) prepares a run from project inputs, lowers LD,
+  FBD and SFC to ST and hosts one VM per scheduled instance. Its `monitor`
+  and `retain` modules are shared by both hosts. See
+  [ADR-0003](docs/adr/0003-native-engine.md).
+- `server` serves the IDE over axum, `runtime` is the headless edge host,
+  `cli` builds `cs`, and `lsp-launcher` serves the native ST language
+  protocol over stdio. `project` owns the text schema. `iocore`, `esi` and
+  `iomap-*` connect devices. Both hosts use `ia2-http` for HTTP policy,
+  streaming and graceful shutdown.
 - Web IDE in `apps/web` (React 19 + Vite + Tailwind 4; single SPA plus
   the `hmi.html` standalone operator panel entry).
 - The HTTP API (`docs/api.md`) is the canonical contract; the CLI and
@@ -67,7 +71,7 @@ directories.
 5. **Text-first storage.** Everything a project holds is grep-able
    TOML / JSON / ST on disk. No binary blobs, no hidden state.
 6. **One implementation per semantic.** Shared behaviour lives in one
-   place (`ironplc_bridge::monitor` for debug ops / pulse-reset /
+   place (`ia2_engine::monitor` for debug ops / pulse-reset /
    historian / alarms used by BOTH server and edge runtime). If you
    find yourself copying a handler between `crates/server` and
    `crates/runtime`, extract it instead.
@@ -80,33 +84,36 @@ directories.
 Prepare the Rust and Web dependencies separately using the repository's lock files.
 
 ```bash
-git submodule update --init --recursive
 cargo fetch --locked
 pnpm install --frozen-lockfile
 python3 scripts/offline-regression.py
 ```
 
-`just ci` runs the same entry point. See [local regression](docs/local-regression.md)
+`just ci` runs the same entry point. Use `--suite native` for release
+binaries, isolated device-free scenarios and scan-trace tests. See [local regression](docs/local-regression.md)
 for evidence, targeted suites, and startup diagnostics.
 
-`cargo test -p server` also regenerates `apps/web/src/types/generated/`
-(ts-rs, via the `TS_RS_EXPORT_DIR` in `.cargo/config.toml`). The
-generated files are gitignored build artifacts (only `.gitkeep` is
-tracked) — run the test whenever a `#[ts(export)]` type changes so
-your local copies stay current; there is nothing to commit.
+Run `cargo test --locked --workspace --lib --bins export_bindings_` after
+changing a `#[ts(export)]` type. The workspace libraries and the server
+binary both export bindings. The full suite also generates them.
+`.cargo/config.toml` sets `TS_RS_EXPORT_DIR` to `apps/web/src/types/generated/`.
+Only `.gitkeep` is tracked in that directory.
 
 ## Gotchas that bite
 
-- ironplc reserves `DT` — never name an ST variable `dt`/`DT` (P0002).
+- The ST parser reserves `DT` — never name an ST variable `dt`/`DT` (P0002).
 - POU slugs are extension-less server-side; a `.st` file may declare
   several POUs (file ≠ declaration).
-- ironplc's debug section names only the FIRST PROGRAM instance;
-  multi-program runs show later instances nameless in the Monitor.
+- Scheduled instances have separate VM storage. Shared variable names
+  appear as `instance.variable`, unique names keep their original spelling.
+  Use the same exact spelling for alarm definitions. Multi-instance runs
+  reject mutable `VAR_GLOBAL` declarations. `VAR_GLOBAL CONSTANT` is allowed.
+  Keep private FB state out of the debug namespace.
 - The FB-library registry resolves `./library`, `--library-dir`,
   `IA2_LIBRARY_DIR`, then `~/.local/share/ia2/library` (installed
   layout via `scripts/install-skill.sh`).
 - Snapshot `bits` is the raw VM slot (REAL = IEEE-754 bits); decode
-  with `ironplc_bridge::monitor::typed_value` — never re-parse display
+  with `ia2_engine::monitor::typed_value` — never re-parse display
   strings.
 - Alarm state machine uses scan time for debounce but WALL-CLOCK for
   journal/raised_at stamps; don't mix the bases.

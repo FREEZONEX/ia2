@@ -97,8 +97,7 @@ batch refactoring scripts.
   usage errors and HTTP 4xx / `≥3` infrastructure. An agent must never
   need to guess why a call failed.
 - **`--help` text is written FOR THE AGENT**. Say when to use the tool,
-  when NOT to, what to call next. Style reference:
-  `vendor/ironplc/compiler/mcp/src/server.rs`.
+  when NOT to, what to call next. See `crates/cli/src/main.rs`.
 - **Global flags, global behaviour**: `--json`, `--server`, `--project`
   are top-level flags honored by every command — no per-command
   re-implementation, no command that silently drops one.

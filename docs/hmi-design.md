@@ -158,17 +158,21 @@ The [device-free flow layout prototype](prototypes/hmi-flow/README.md) explores
 how one document can reflow controls and trends while preserving local process
 geometry. Its design contract covers editing, version conflicts and migration.
 
-**Bindings** are per-node maps from a prop name to a binding spec. The v1
-spec is one of: a bare variable name (`"level_pct"`, resolved against the
-running program exactly as Monitor resolves names, including
-`instance.variable` for multi-PROGRAM runs); or an object
+**Bindings** map each node property to a variable. Use its bare name
+(`"level_pct"`) when unambiguous or an `instance.variable` name to select
+a specific program. A binding can also be an object
 `{ "variable": "...", "expr": "x / 100", "format": "%.1f" }` where `expr` is
 a pure arithmetic/comparison expression over the single bound value `x`
 (plus named constants), and `format` is printf-ish. Booleans drive symbol
-states; numbers drive readouts, fills and trend series. There is exactly one
-data source in v1 — the live `VarSnapshot` stream — because that is the one
-source that exists; the spec object leaves room for `device_health` and
-history queries later without reshaping documents.
+states and numbers drive readouts, fills and trend series. The live
+`VarSnapshot` stream supplies feedback. Local IDE and standalone trends
+also backfill from the 1 Hz historian for the same `run_id`. The reader
+resolves bindings to their published names, combines aliases and reads
+the visible interval in batches with a common end time. Each buffer holds
+up to 4,096 points. A run change replaces the buffers even when the clock
+appears to move forward. Late replies from another run are discarded. An IDE attached to an edge uses
+live snapshots only. Inspect a previous recording separately through
+[history queries](api.md#runtime-history--alarms).
 
 Bindings accept `BYTE`, `WORD`, `DWORD` and `LWORD` feedback in IEC
 `2#`, `8#` and `16#` notation. A plain readout keeps the original notation.
@@ -208,6 +212,23 @@ absent from the project's variable index, actions that write read-only
 directions — all surfaced as the same `CheckDiagnostic` shape the compile
 path uses, so `cs check hmi/<slug>` and `/api/project/validate` fold HMI problems
 into the existing diagnostics story.
+
+### Reading deployed and editable screens
+
+The editor and panel use the same typed decoder and catalog. Every list
+reads current file bytes. Successful decodes can cache the title and
+level by a BLAKE3 digest, with up to 4,096 titles of at most 1,024 bytes
+per open project. A longer title is decoded again. Editing a file while
+preserving its size and timestamp still invalidates its cached title.
+The IDE keeps a damaged document visible by slug with level 0 for repair.
+The runtime omits it from the operator list.
+
+A screen file is limited to 16 MiB. An index or full project validation
+admits 4,096 screen paths and 64 MiB of document bytes, including malformed
+JSON. An over-budget collection returns 413. Individual valid screens
+remain addressable by slug. Both HTTP hosts cap document reads at four
+parallel workers and sixteen outstanding responses, so large screens can
+be downloaded without serializing JSON on the runtime's HTTP reactor.
 
 ## The expressiveness layer: maps, state color, motion
 
@@ -297,11 +318,15 @@ flowing lines carry travel streaks and running conveyors move their cleats
 pointer). Motion is state, not decoration — everything it says is also said
 by fill and shape, and `prefers-reduced-motion` turns all of it off.
 
-**Binding reliability, hardened.** Tail-name resolution
-(`level` matching `feeder.level`) now requires the tail to be *unique* in
-the snapshot — two programs both owning a `temp` render "—" instead of
-whichever serialized first, and `cs check hmi/<slug>` warns "exists in N POUs —
-qualify as instance.variable" at authoring time. Non-finite results
+**Binding resolution.** A bare name must be unique ignoring ASCII case.
+The editor checks qualified bindings against the PROGRAM instances in
+`tasks.toml`. An unscheduled PROGRAM can be previewed under its own
+name. The renderer checks the `instances` row counts in the full snapshot
+and retains them across deltas. `pump_b.level` stays unknown even when
+`pump_a` publishes the only `level`. An ambiguous, missing or stale
+binding shows “—” and cannot drive a write. Older hosts without row
+counts retain the historical fallback to an exact bare row.
+Non-finite results
 (`x / 0`, STRING parsed as number) resolve to null, never to "Infinity" on
 an operator screen.
 
@@ -418,6 +443,15 @@ display. A silent but connected stream can expire without another frame.
 Binary controls suppress the last on/off indication during expiry or disconnect.
 The canvas marks retained numeric readouts as stale until a new scan arrives.
 
+The IDE and the standalone panel keep the `run_id` from the snapshot
+that resolved a write, including a pending confirmation. An ID change
+invalidates the old action even if the new counters have advanced.
+Writes, alarm reads and acknowledgments send `X-IA2-Run-Id` to the
+current server or direct runtime. The alarm list and its ACK handler
+are replaced together when the target changes. A stale action in transit
+gets 409 and is never retried. Older runtimes that omit the ID cannot
+provide this protection.
+
 Reads are unrestricted — the snapshot is already public to every IDE
 surface. Writes get three fences, all in v1: actions are the only write
 path and each declares itself in the reviewable document (a diff shows
@@ -441,6 +475,22 @@ e-stop as the real safety device; a soft-PLC HMI never claims a safety
 function it cannot deliver.
 
 ### Live-state revalidation for variable writes
+
+Read `VarValue.numeric` for live bindings and plots. Null is a gap.
+Integers beyond the JavaScript safe range still have exact display text
+in `value`. Only legacy snapshots omit `numeric` and need the typed text
+fallback. `access` restricts HMI commands to variables marked `write`
+when that field is present. A toggle needs binary feedback. A relative
+step needs a finite reading. The runtime applies write policy again and
+the panel reports the applied value after a clamp. A device delivery
+warning can accompany a successful VM write.
+
+The IDE and standalone panel share [write encoding](api.md#debug-values).
+The monitor parses LINT, ULINT and LWORD drafts as `bigint`. Panel action
+values stored as JavaScript numbers must be safe integers for those types.
+Use the monitor or `cs runtime write` for larger integers. LREAL requests
+use typed decimal text. The panel checks the encoding and type of the
+receipt before comparing the applied value with the request.
 
 The canvas checks both direct actions and confirmed actions against the current
 live-feed store at dispatch time. A connected SSE socket alone is insufficient:
@@ -469,6 +519,18 @@ an old connection/run are discarded rather than restoring its cadence.
 The cap is there because the window follows the very thing it
 measures: a degrading scan must not keep buying itself more tolerance. A refusal
 names the budget in force, so a widened window is visible rather than silent.
+
+The standalone panel reads `/status?view=panel` for the header and alarm
+widgets. Variable values come from `/events?delta=true`. A missing frame
+or incompatible base invalidates the displayed sample and pending actions,
+then the panel reopens the stream for complete snapshots. The status view
+preserves the output latch, fault and `retain.attention`. No variable
+image, force list or recovery key list is required for the header.
+
+The IDE monitor and IDE-hosted HMI keep the last run's output inhibition
+visible after Stop. They wait for `teardown.pending` to clear and display
+`teardown.latch_reason` with the final adapter report. Registering another
+run clears the old receipt. A stopped run has no live outputs to inspect.
 
 Before writing, the canvas reads the host's current runtime status (2-second
 request deadline) and requires a running, unpaused, fault-free runtime. Device
@@ -510,7 +572,7 @@ alarm acknowledgements to the local runtime while attached. A local run
 belonging to a different project also disables these controls.
 
 An attached IDE plots incoming edge snapshots only. Alarm bars and lists
-share a project-scoped `GET /api/edges/{name}/status` read every 10 seconds
+share a project-scoped `GET /api/edges/{name}/status?view=panel` read every 10 seconds
 while displayed. The list shows the last reported standing count when
 available. A failed status request, a mismatched project or a reported loss
 of alarm evaluation makes the count unavailable. Use the edge's standalone
@@ -555,7 +617,7 @@ kiosk notes in edge-deploy.md. Exit test: SV660N bench box serves its own
 screen to a tablet with the dev machine offline.
 
 **P3 — depth, driven by field use.** Project-defined `ref` symbols with
-overrides; history-backed trends once the edge DAQ story exists; multi-source
+overrides and multi-source
 bindings (`device_health`, edge system stats); alarm acknowledgment flow;
 and **generation-as-proposal** (accepted from RFC #33-B): `generate`
 against an existing screen emits a reviewable op-diff the human accepts in
@@ -566,9 +628,7 @@ reviewed diff doesn't).
 
 ## Open questions (tracked, not blocking P0)
 
-Whether trend history should buffer client-side only (v1: yes, window-limited)
-or the runtime should retain a ring buffer per variable; whether `expr`
-grows cross-variable references (v1: single-variable on purpose — the moment
+Whether `expr` grows cross-variable references (v1: single-variable on purpose — the moment
 expressions span variables, screens start hiding logic that belongs in a
 POU); and where the line sits between symbol props and full user components
 when P3 opens that door. Each is answerable with field evidence from P0/P2

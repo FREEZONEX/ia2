@@ -1,0 +1,61 @@
+description = "Resolve direct and nested calls into math/sequence. Timers retain state independently. Locals reset. In-out updates the selected structure member."
+
+[[steps]]
+expect = { var = "sum", op = "eq", value = 10, within_ms = 2000 }
+
+[[steps]]
+expect = { var = "consecutive", op = "eq", value = 42, within_ms = 2000 }
+
+[[steps]]
+expect = { var = "nested", op = "eq", value = 22 }
+
+[[steps]]
+expect = { var = "size", op = "eq", value = 4 }
+
+[[steps]]
+expect = { var = "statusCode", op = "eq", value = 0 }
+
+[[steps]]
+set = { var = "request", value = true }
+
+[[steps]]
+expect = { var = "statusCode", op = "eq", value = 2 }
+
+[[steps]]
+expect_alarm = { id = "sample_ready", active = true }
+
+[[steps]]
+expect_never = { var = "other", op = "is_true", during_ms = 300 }
+
+[[steps]]
+set = { var = "second", value = true }
+
+[[steps]]
+expect = { var = "other", op = "is_true" }
+
+[[steps]]
+set = { var = "request", value = false }
+
+[[steps]]
+expect_alarm = { id = "sample_ready", active = false }
+
+[[steps]]
+set = { var = "request", value = true }
+
+[[steps]]
+expect = { var = "pulses", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "others", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "consecutive", op = "eq", value = 42 }
+
+[[steps]]
+set = { var = "request", value = false }
+
+[[steps]]
+expect_alarm = { id = "sample_ready", active = false }
+
+[[steps]]
+expect_watchdog = { tripped = false, during_ms = 200 }

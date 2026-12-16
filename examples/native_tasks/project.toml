@@ -1,0 +1,6 @@
+name = "native_tasks"
+version = "0.1"
+
+[retain]
+project_id = "ia2-shared-task"
+sample_interval_ms = 20

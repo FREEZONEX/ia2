@@ -167,7 +167,7 @@ fn check_json_includes_context_related_explanation() {
     }
     let expl = diag["explanation"]
         .as_str()
-        .expect("ironplc P-codes must carry an embedded explanation");
+        .expect("ia2-st P-codes must carry an embedded explanation");
     assert!(
         expl.to_lowercase().contains("variable"),
         "explanation should describe the error: {expl}"
@@ -580,12 +580,18 @@ fn server_5xx_exits_three() {
     mock.finish();
 }
 
+/// Reserve a port without listening. Releasing it before the CLI starts
+/// can point the request at an unrelated parallel test.
+fn unserved_port() -> (tokio::net::TcpSocket, String) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = format!("http://{}", socket.local_addr().unwrap());
+    (socket, addr)
+}
+
 #[test]
 fn connection_refused_exits_three() {
-    // Nothing listens on this port (bind then drop to reserve-and-free).
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = format!("http://{}", l.local_addr().unwrap());
-    drop(l);
+    let (_port, addr) = unserved_port();
     cs().arg("--server")
         .arg(&addr)
         .arg("get")
@@ -785,9 +791,7 @@ fn ls_with_unknown_kind_is_usage_error() {
 fn ls_root_prints_kind_overview_without_server() {
     // The overview itself is static; the open-projects suffix is
     // best-effort and silently skipped when no server answers.
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = format!("http://{}", l.local_addr().unwrap());
-    drop(l);
+    let (_port, addr) = unserved_port();
     cs().arg("--server")
         .arg(&addr)
         .arg("ls")
@@ -862,13 +866,9 @@ fn project_flag_encodes_unicode_and_literal_percent_for_http_headers() {
 //  Exit-code contract on the write path
 // ================================================================
 
-/// A value the caller can fix must exit 2, not 3. Both invocations below
-/// point at a dead port, so the ONLY difference is whether the value itself
-/// was rejected before any request went out — which is exactly the
-/// distinction the documented codes make (2 = fix your input, ≥3 = fix your
-/// infrastructure). It used to be 3 for both: `pack_value`'s error was a
-/// bare anyhow error and fell through main's downcast chain, so a script
-/// following the contract would retry a typo until it gave up.
+/// A malformed input still exits 2 when the lookup fails. A decimal
+/// outside i32 may be valid for a LINT, so a transport failure while
+/// resolving it must surface as an infrastructure error.
 #[test]
 fn a_value_that_cannot_be_packed_exits_two_while_a_dead_server_exits_three() {
     let dead = "http://127.0.0.1:1";
@@ -877,7 +877,7 @@ fn a_value_that_cannot_be_packed_exits_two_while_a_dead_server_exits_three() {
         .arg("runtime")
         .arg("write")
         .arg("speed")
-        .arg("5000000000")
+        .arg("5000000000x")
         .assert()
         .code(2)
         .stderr(contains("doesn't parse as i32"));
@@ -887,7 +887,7 @@ fn a_value_that_cannot_be_packed_exits_two_while_a_dead_server_exits_three() {
         .arg("runtime")
         .arg("write")
         .arg("speed")
-        .arg("42")
+        .arg("5000000000")
         .assert()
         .code(3);
 }

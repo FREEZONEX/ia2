@@ -23,7 +23,49 @@ The runtime claims its HTTP listening socket before starting device connections
 or creating its state directory. If the address cannot be bound (for example,
 another instance already holds the port), it exits with a `binding ...` error
 without touching devices. Binding successfully is not proof of healthy devices;
-check `/health` and `/status` after startup.
+check `/health` and `/status` after startup. The process installs its
+shutdown listeners before reporting the bound address. It loads historical
+samples and alarm definitions before starting the scan.
+
+On macOS the IDE server and edge runtime request a 256 KiB TCP send
+buffer on each accepted HTTP connection. This limits the amount queued
+per reader during simultaneous large snapshot transfers. The host logs
+a warning and keeps the system setting if the request fails. There is
+no change to machine-wide network settings. For continuous monitoring
+use [incremental events](api.md#incremental-event-streams) and check
+sequence numbers. Slow subscribers can skip samples.
+
+On SIGINT, SIGTERM or `POST /stop` the runtime closes HTTP streams and
+starts scan teardown immediately. HTTP requests can finish for up to
+one second in parallel. A successful `/stop` response acknowledges the
+request only. The runtime exits with code 74 if teardown takes more
+than seven seconds, an adapter reports a cleanup failure, or the final
+RETAIN attempt fails, times out or lacks directory sync confirmation.
+Check the final RETAIN receipt and the results for each adapter even
+on a clean exit. A trap can discard a partial scan and skip its save.
+
+During initial device discovery Stop skips the remaining devices. It can
+interrupt a Modbus TCP connection or seed read before that adapter starts
+its poller. Other in-flight connects and reconnect workers retain ownership
+of any adapter they create through cleanup. Startup fault reporting can
+precede this cleanup. Check device feedback independently.
+
+A direct edge client can bind a request to the `run_id` it read from
+`/events` or `/status`. Send `X-IA2-Run-Id` on the request, including on
+`/write`, `/force`, `/stop` or an alarm acknowledgment. A replacement
+runtime on the same port returns 409 for the old ID. Reload the state
+and have the operator review the action again. The header grants no
+permissions. The IDE forwards this check on debug operations and alarm
+acknowledgments. Use matching CLI, IDE and runtime versions. The CLI
+binds `--edge` write and force operations to the run that supplied the
+variable type. A missing run ID or matching snapshot blocks those actions.
+
+`/write` and `/force` accept the same [debug values](api.md#debug-values)
+as the IDE. Use an explicit typed string for exact wide values, for
+example `{"name":"parts","value":"ULINT#9007199254740993"}`. Audit
+`requested` and `applied` retain the typed representation. A receipt
+confirms VM application or force registration. Verify actual feedback
+separately.
 
 Pause stops program execution while adapter workers keep running. Variable
 writes and due pulse resets still update the VM. Force commands register
@@ -31,6 +73,198 @@ overrides that apply on the next scan. In timer-driven mode, adapters may
 hold the last output values, and output synchronization resumes with `resume`
 or `step`. With a bus clock, pause or step latches normal outputs off until
 restart. Stopping the program runs the failsafe pass in either mode.
+
+Instances assigned to one timer task share a release time. After a miss,
+the next release is one period after the last program in the task
+finishes. Snapshots and checkpoints are taken between rounds. Timing
+and watchdog counts are maintained for each instance.
+
+On a timer clock, `step N` executes **each scheduled instance** once per
+round, then pauses. The first round is due immediately and subsequent
+rounds use the shortest task period. Timers still measure elapsed time.
+A new step request replaces the remaining count, even for the same N.
+Zero requests pause. The response reports mode at dispatch, not completion.
+Check mode and the resulting values before relying on the outcome.
+
+For a retained slot, periodic and final samples taken during a pending
+pulse store its reset value (zero). A later accepted plain write cancels
+the reset and is sampled normally. A force takes over when applied on
+a scan. Registering or canceling a force while paused leaves the pending
+reset intact. An earlier durable checkpoint remains unchanged.
+
+## Compiler and monitoring compatibility
+
+The IDE and edge use [the same Rust engine](adr/0003-native-engine.md).
+Build the matching Linux binary for the target. Reusing a previous runtime
+can change compilation, execution and the set of persistent keys. Before
+upgrading, save the project and a verified checkpoint, and check private FB
+retention against the [recovery matrix](retain-recovery.md). An old binary
+may omit those fields on rollback. Retained arrays and structures use
+qualified scalar keys in schema 3. Older compilers can reject these
+declarations. Keep the previous source, runtime and matching checkpoint
+together for rollback.
+
+On a VM trap or budget interruption, `/status` can include a
+[versioned call stack](api.md#vm-fault-locations). `/health` keeps the
+short `fault` message. Match the deployed source ETag before using
+coordinates in a local checkout. A first-scan fault can leave
+`last_snapshot` null. The optional `fault_trace.operation` shows the
+operands at the fault even in that case. Capture the report before
+replacing the process.
+
+Direct clients can request [gzip for live samples](api.md#compression-of-live-samples).
+The attached IDE reads `/events` through the tunnel and requests incremental
+samples. Keep response buffering off on any intermediary. Use
+`/status?view=panel` for status indicators. Full status can still include
+large retained-state and force lists even if the sample compresses well.
+
+Scheduled preflight checks device definitions, mappings and alarms against
+the compiled public tags. A tag shared across instances is published as
+`instance.variable`. Alarm names are case sensitive. `/status` reports
+`last_scan_us` and `max_scan_us` for active rounds. Check `snapshot_dropped`
+and `history_persist_dropped` on `/health` or `/status`. The first counts
+frames missed before rendering. The second counts background disk rows
+lost to queue pressure or failed writes. A healthy live feed can coexist
+with missing durable history. Verify `snapshot_tap` and retained write
+receipts separately.
+
+Use [`GET /timing`](api.md#scan-timing-by-instance) or
+`cs get edges/<name>/timing` through the IDE to distinguish a
+late start from a long dispatch. Each row identifies the instance,
+task, period and priority. Compare the two distributions and
+`deadline_misses` within one `run_id`. Synchronized cycles have no
+timer start-delay measurement. A successful request gives no evidence
+of physical I/O completion.
+
+`/events` defaults to full samples. Current IDE and operator panels
+request [incremental frames](api.md#incremental-event-streams). The
+parser accepts old full frames and resumes from a full sample after
+reconnection. Test any SSE proxy with a full image and a dropped event.
+REST, MQTT and disk samples do not use incremental frames.
+
+The edge serves `/hmi`, `/hmi/` and screen links from `hmi.html`.
+Use real files in the web bundle. The IDE and edge stream regular files
+from open descriptors. The operator shell returns 404 when its file is
+absent or a special file. A later regular file becomes available on the
+next request for a configured static directory.
+
+## Trend recordings
+
+The edge appends 1 Hz history to JSONL segments in `state/history`.
+It normally keeps three segments, rotating after 8 MiB. Each sample
+identifies its run and carries a scope hash of the manifest name, RETAIN
+project ID and instance ID. Use a dedicated state directory when
+independent projects share all three values. The hash prevents accidental
+mixing and does not authenticate file contents.
+
+After startup `GET /history` covers the new run, including the empty
+window before its first sample. `GET /history/previous` serves the most
+recent sampled run found in the retained segments for the same scope.
+The two windows have independent monotonic clocks. Read the previous
+window with `cs get edges/field_pi/history/previous --query vars=level`.
+Check the returned `run_id` and `oldest_us`. A missing recording returns
+404. Rows from older releases with no scope or run ID cannot be assigned
+reliably. They remain in existing files until rotation. Preserve copies
+before upgrading if older recordings are needed.
+
+The first row is written and synced before a segment name becomes
+visible. Later writes append to the same file. Recovery reads the most
+recent segments first. Only newline-terminated records qualify. Invalid
+JSON, duplicate readings, invalid quality lists and partial lines are
+skipped. One final row can cross the rotation threshold. A row is
+limited to 128 MiB and a segment to 136 MiB during recovery.
+
+These are best-effort trends. The queue can lose rows on disk failure,
+overload or shutdown. Check `history_persist_dropped` during the run.
+It tracks write losses in the current process. Invalid rows during
+recovery produce a warning in the service log.
+Use [RETAIN](retain-recovery.md) for restart state.
+
+## Requests over SSH
+
+The IDE uses one SSH command per request and a separate connection for
+event streams. Remote curl ignores user configuration and proxy settings
+when calling the edge's loopback address. Eight reads and eight commands
+can be in flight, independently. The [proxy limits](api.md#edges-deploy-targets)
+apply until the last response bytes leave the server. If a control reply
+fails in transit, check the active run and the audit record before acting
+again. A successful write may have lost its acknowledgement.
+
+During deployment, one 120 s deadline covers the local tar process,
+transfer, both sets of pipes and the remote script. The IDE accepts at
+most 4 MiB of deploy stdout and 128 KiB of SSH diagnostics. A size or
+time limit can interrupt the local observation after the remote system
+has already changed. Inspect both `current` and the service state.
+
+## IDE attachment lifetime
+
+The IDE sends the saved edge configuration's ETag with an attachment
+or deployment request. For the CLI, capture the version with
+`cs get edges/pi --etag-file pi.etag` and pass `--if-match @pi.etag`
+to `cs api POST /api/edges/pi/attach` or `cs deploy pi`. A 412 means
+the selected file changed. Reload
+and check the host, user and ports before trying again. Deployment
+also compares the edge in the checked snapshot with the initial and
+current on-disk target before starting an upload.
+
+An IDE server holds one SSH child per open project and edge. A new
+attachment replaces its predecessor. The [OpenSSH options](https://man.openbsd.org/ssh.1)
+precede the destination, keep the child in the foreground and disable
+session sharing for the forward. The local listener and remote runtime
+are both addressed on loopback. Readiness checks only the local forward.
+Check the runtime status and run ID before using telemetry or sending writes.
+
+A detach, project close, edge deletion, or an API change to the SSH host,
+user, SSH port or runtime port cancels outstanding handshakes and closes
+the old forward. Editing notes leaves it intact. Use the `attachment_id`
+from `attach` when cleaning up a specific connection, since port numbers
+can be reused. An old session's conditional detach cannot close a newer
+listener. The identifier selects a connection and grants no permissions.
+
+## MQTT publishing and writes
+
+The edge reads `[mqtt]` in `northbound.toml` at startup. The default
+prefix is `ia2/<project>`. The status at `<prefix>/status` is retained.
+A terminal scan fault, an unhealthy snapshot task or a frame that cannot
+be encoded sets `degraded` and stops snapshot publication. A reconnect
+starts a fresh client queue and announces the current state. An orderly
+shutdown attempts to publish `offline` and disconnect for up to 300 ms.
+Unexpected loss relies on the broker's Last Will. The status describes
+the data feed. Check `/status` for the run mode, device health and
+output inhibit.
+
+`<prefix>/snapshot` includes `run_id`, `sequence`, `ts_us`, `scan`,
+`values`, `inputs` and `device_health`. Scans can outnumber published
+samples. Use `run_id` and `sequence` to recognize repeated frames. A
+producer may publish the same sampled sequence more than once.
+Boolean values and ordinary numbers are JSON scalars. An integer
+outside the [JSON interoperability range](https://www.rfc-editor.org/rfc/rfc8259#section-6)
+is an explicitly typed string, for example `"ULINT#18446744073709551615"`.
+Text, calendar values and non-finite floats carry their display spelling.
+Numeric time intervals are in milliseconds for TIME and nanoseconds for
+LTIME. The encoder stops at 1,044,480 bytes of payload. A frame that
+does not fit is never sent in part.
+
+`allow_write` defaults to false. When enabled, send a non-retained
+message on `<prefix>/write` with a name, an engineering value and, where
+possible, the `run_id` from a fresh snapshot. For example, use
+`{"name":"left.Sample","value":1.25,"run_id":"<current run id>"}`.
+Both REAL and LREAL accept ordinary decimal numbers. Use a typed IEC
+literal string for integers beyond the interoperable range. A present
+`run_id` must match. Omitting it leaves a legacy write unguarded.
+The scan applies the same ownership checks and limits as HTTP. No
+MQTT write can force a variable. There is no write reply topic.
+Read `/audit` to distinguish rejection, application and clamping.
+A malformed message can lack a usable name or requested value.
+
+The runtime rejects retained replays received on subscription. With
+[MQTT 3.1.1 section 3.3.1.3](https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html)
+a broker clears that flag on a live delivery to an established
+subscription. Never retain a command. QoS 1 can deliver duplicates.
+The run check does not detect duplicates within a run. The process
+limits incoming packets to 64 KiB and queues up to 64 writes in order.
+Broker delivery does not establish execution, persistence or physical
+feedback.
 
 ## One-time edge setup
 
@@ -108,20 +342,22 @@ prompts — the IDE runs `ssh -o BatchMode=yes`).
    badge only judges that persistent state; whether `snapshot_tap.faults` is
    still climbing is for `cs probe` and a second look.
 
-   ST scans are also bounded to 10,000,000 opcodes or one second (a shorter
-   explicit container watchdog wins). The opcode ceiling is independent of
-   the host and is normally the first one a runaway meets; reaching it takes
-   tens of milliseconds on a fast CPU and longer on a slow edge board, so
-   the time ceiling is only the backstop. Time is sampled every 256
-   opcodes; this is not a hard real-time interrupt. A loop exceeding either
+   An ST invocation with its callees has a limit of 10,000,000 work
+   units or one second, whichever comes first. A shorter explicit VM
+   watchdog wins. The diagnostic still says `opcodes`. A block move
+   costs one unit per word and [text operations](adr/0003-native-engine.md)
+   incur length-dependent charges. Time is sampled every 256 units and
+   at completion. A bulk operation crossing the boundary is checked on
+   either side. Individual instructions cannot be preempted.
+   A loop exceeding either
    ceiling ends the program with `VM execution budget exceeded in <instance>:
    instruction limit (10000000 opcodes per scan)` (or `time limit (<n> ms per
    scan)`), visible in
    `/health`'s `fault`, then attempts device failsafe/shutdown. Unlike the
    five-overrun latch, this does not keep the VM computing. Partial scan
    outputs and final RETAIN state are discarded. A normal stop (deploy,
-   SIGTERM) lets the scan in flight finish and writes the final RETAIN
-   checkpoint; only a scan still running 250 ms after the stop request is
+   SIGTERM) lets the scan in flight finish and attempts the final RETAIN
+   checkpoint. A scan still running 250 ms after Stop is observed is
    discarded as hung, with no fault and no final RETAIN write. Fault exit
    stops reconnect attempts while keeping delivered devices' I/O tasks alive
    through drain. Stopping while a device is still mid-connect delays the
@@ -130,14 +366,39 @@ prompts — the IDE runs `ssh -o BatchMode=yes`).
    the outcome is unconfirmed rather than "exited cleanly".
 
 3. **Deploy**. Click `Deploy`. The IDE:
-   - `tar`s your project directory + (if found) a freshly-built
-     `ia2-runtime` from the dev machine
+   - packs a checked copy of the project and, when selected, a private
+     copy of the runtime under the fixed archive member name `runtime`
    - Pipes the tar into `ssh edge bash …` which extracts to
-     `$INSTALL_DIR/versions/<UTC-timestamp>.<unique-suffix>/`, atomically swaps the
-     `current` symlink, and `systemctl restart ia2`s
+     `$INSTALL_DIR/versions/<UTC-timestamp>.<unique-suffix>/`. For an enabled
+     system unit the installer stops the service, switches `current`
+     atomically and restarts the same service
    - Streams the remote script's output back into the pane
 
-   Deploy REFUSES to lie about the outcome:
+   **Runtime selection.** Set `IA2_RUNTIME_BIN` on the IDE server to
+   choose an exact file. An absent, unreadable, truncated or non-ELF
+   override fails preflight. A symbolic alias to the executable works.
+   Without an override the server looks for an ELF sibling named
+   `ia2-runtime` and then a build in the adjacent `release` directory.
+   If neither supplies a binary, the installer copies the current runtime.
+   Before stopping a service or changing the link, the installer compares
+   the native image's [ELF class, encoding and machine](https://gabi.xinuos.com/elf/02-eheader.html)
+   with the running shell using [cmp](https://man7.org/linux/man-pages/man1/cmp.1.html)
+   and [procfs](https://man7.org/linux/man-pages/man5/proc_pid_exe.5.html).
+   A disagreement or unavailable comparison fails the deployment. Use a
+   native Linux userspace on the target. These checks do not run the
+   uploaded program, authenticate it, or establish compatibility with the
+   installed loader, libraries and devices. A carried-forward script uses
+   its own interpreter.
+
+   **Service state.** Disabling a [systemd unit](https://www.freedesktop.org/software/systemd/man/latest/systemctl.html#disable%20UNIT%E2%80%A6)
+   can leave it running. Every switch under systemd requires an inactive
+   unit without a queued job. For enabled units IA2 checks this after
+   [stop](https://www.freedesktop.org/software/systemd/man/latest/systemctl.html#stop%20PATTERN%E2%80%A6)
+   returns. A successful job can still leave the unit failed. IA2
+   then keeps `current` unchanged and does not issue a restart.
+   Staging for a disabled, idle unit has health `not_checked`.
+
+   **What the report covers**
    - deploy first copies regular project files into a private temporary snapshot.
      The shared runtime pre-check and upload both consume that same copy, so
      edits after the check cannot alter the upload. The snapshot is cleaned up
@@ -146,31 +407,49 @@ prompts — the IDE runs `ssh -o BatchMode=yes`).
    - a project the edge runtime would refuse at startup is refused before
      upload, and nothing on the edge changes: deploy first runs the
      runtime's own start path on it (open the project, which validates
-     `[governance]`; require `tasks.toml`; the multi-PROGRAM `VAR_GLOBAL`
+     `[governance]`; require `tasks.toml`; the multi-instance mutable `VAR_GLOBAL`
      rule; compile every scheduled PROGRAM). The report is `ok: false`
      with an empty `version` and the reason in `log`. It compiles with
      this server's compiler — the edge's too when the deploy ships a
      runtime binary built from the same tree. A deploy that ships none
      keeps the edge's own binary, whose compiler may differ; the
      post-restart check below stays the authority;
-   - a broken tar stream or a local tar failure fails the deploy (no
-     silently-truncated uploads);
-   - a failed `systemctl restart` fails the deploy (`ok: false` + the
-     log). The prior `current` link is restored, or removed on a failed first
-     install; staged files remain for inspection. Unique version directories
-     keep same-second deployments from overwriting the rollback payload.
-     Runtime state is unconfirmed: a failed restart may already have stopped
-     the old process. File rollback does not prove that it is running.
-     Whether an automatic restart that systemd had already scheduled can
-     later start the version the link was restored to (R11) is **pending real
-     systemd verification**; a device-free, opt-in fixture and its execution
-     instructions are in [R11 offline verification](recovery-r11-offline.md).
-     Preparing it does not change deploy behavior or establish a reproduction;
+   - a [tar reader can accept a missing end marker](https://www.gnu.org/software/tar/manual/tar.pdf#page=213).
+     The IDE appends a fresh 32-byte transfer ID only after the local packer
+     exits successfully. Bash streams into tar while keeping the last 32
+     bytes. The stream uses `/dev/fd` or, on a minimal Linux image,
+     [`/proc/self/fd`](https://man7.org/linux/man-pages/man5/proc_pid_fd.5.html).
+     A failed pipeline or missing trailer stops publication before
+     touching `current`. SSH supplies transport integrity. The trailer
+     signals producer completion, not authenticity.
+   - separate uploads have private staging directories. Before reading the
+     rollback target or reusing files, the installer takes an exclusive
+     [descriptor lock](https://man7.org/linux/man-pages/man1/flock.1.html)
+     on `$INSTALL_DIR/.ia2-publish`. It releases at process exit. Leave the
+     regular lock file in place. On hosts without `flock` an exclusive
+     directory at the same path guards publication. After a hard kill this
+     directory can remain. Confirm no publication is active before removing
+     an abandoned empty lock directory. Overlapping publishers fail with
+     exit 4. The installer leaves another writer’s selection intact if it
+     detects that `current` changed before rollback.
+   - a failed system stop or restart fails the deploy (`ok:false` + log).
+     After a rejected restart the installer stops the system unit again
+     before restoring the previous link. Otherwise a queued retry could
+     start an earlier program without a new start request. See
+     [rollback](#rollback) for manual recovery and
+     [the systemd experiment](recovery-r11-offline.md) for evidence.
    - a missing `VERSION=` line from the remote script fails the deploy
      (script drift = state unknown);
-   - a restart systemd accepted is not a running program: the check requires
-     continuous mode and advancing positive scan counts in consecutive `/status`
-     reads. Counter/uptime resets and changed `runtime_id` restart the observation;
+   - the runtime pins the project directory at startup. The standard
+     `current/web` panel, whether explicit or auto-detected, stays beside
+     that loaded project when `current` moves. `deployment_version` reports
+     the opened `versions/<id>/project` directory's ID in both status views.
+     It does not attest file contents. After restart, only observations
+     matching the installer’s `VERSION=` marker count. An old process,
+     unversioned install or runtime without this field cannot confirm the
+     deployment. A persistent mismatch is `unknown`. With the release
+     identified, continuous mode and advancing positive scan counts
+     are required in consecutive `/status?view=panel` reads. Counter/uptime resets and changed `runtime_id` restart the observation;
      unchanged counts are waited for, since long-cycle tasks may not advance each
      second. New runtimes provide a per-process `runtime_id`; older ones fall back
      to counter/uptime evidence, which cannot exclude every fast restart;
@@ -228,6 +507,12 @@ After deploy, an edge box looks like:
                                  so a symlink swap never touches it
 ```
 
+A panel loads only decodable HMI screens. Direct reads allow 16 MiB per
+screen. The [screen index](hmi-design.md#reading-deployed-and-editable-screens)
+admits 4,096 paths and 64 MiB per listing. HTTP 413 indicates a size or
+count limit. HTTP 429 on document reads indicates occupied download or
+serialization capacity.
+
 ## Upgrading pre-HMI edges
 
 Edges bootstrapped before the HMI release run a unit whose `ExecStart`
@@ -248,6 +533,49 @@ the `_initial` stub, knocking the deployed project off the box until
 the next deploy.
 
 ## Rollback
+
+The installer and health probe use the system manager. They never start
+a similarly named user service. Keep a single manager responsible for the
+install directory. A separately enabled user service is outside this
+handover and may still run. The deploy account needs noninteractive
+`sudo -n systemctl stop ia2` and `sudo -n systemctl restart ia2` on an
+enabled edge. Without the first permission, deployment stops before a
+link change. A stopped service can remain down if SSH drops or a later
+step fails.
+
+The shipped unit uses [Type=exec](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#Type=)
+and [start limits in the Unit section](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#StartLimitIntervalSec=interval).
+A missing executable or interpreter should fail the system restart.
+Failure inside an executable that has already started still requires the
+separate runtime health check. Deploying a project does not update the unit.
+For an existing installation, review the installed unit and any drop-ins,
+preserve its local paths and account, and arrange a maintenance window
+to install the corrected settings and reload the manager. Verify with
+`systemctl show ia2 -p Type -p Restart -p RestartPreventExitStatus -p StartLimitIntervalUSec -p StartLimitBurst`.
+Expect `exec`, `on-failure`, `74`, one minute and five starts. An older `simple`
+unit can acknowledge an execution failure as a successful restart.
+
+The shipped [restart exception](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#RestartPreventExitStatus=)
+keeps the service stopped after exit 74, including an HTTP stop. Older
+units without the exception can restart it. On failure check
+`systemctl status ia2`, `journalctl -u ia2`, the [retained state](retain-recovery.md)
+and physical outputs. Resolve the cause before acknowledging a failed
+unit with `systemctl reset-failed ia2`. The installer never clears a
+failure for the operator.
+
+After a restart command fails, the installer requests a synchronous
+system stop to cancel queued retries. If successful it restores the
+previous `current` link, or removes the link on a first installation.
+It does not start the previous program. If that stop also fails it removes
+only its own selection so a later retry cannot pick either image by that
+path. Both version directories remain. The error names the previous target.
+A detected outside change to `current` prevents rollback. These checks
+coordinate cooperating publishers. Operators must avoid concurrent manual
+changes. A failed command, disconnection or incomplete cleanup leaves
+process and equipment state unconfirmed. Inspect the service, queued
+jobs, journal, selected files, device feedback and retained data before
+choosing any restart. The normal crash restart policy still applies to a
+successfully launched image.
 
 There's no Rollback button (yet). Manually:
 ```sh
@@ -295,16 +623,33 @@ rollback is just "point `current` at an older version and restart".
   If you find a legitimate access blocked, loosen carefully — these are
   there to limit what a misbehaving runtime can touch.
 
+## Diagnostic logs
+
+The IDE writes diagnostics to stderr. The running edge uses stdout and
+keeps an independent in-memory tail. Offline `--retain-resolve` reserves
+stdout for the JSON receipt and sends diagnostics to stderr. The host
+starts a dedicated console thread before any scan. The queue holds 256
+events, each up to 16 KiB. The producer drops an event on overflow.
+A full pipe never delays adapter dispatch. `/health.console_dropped`
+counts console overflows, oversized events and I/O errors. A final
+console flush has a 200 ms wait limit.
+
+The edge `/logs` response counts losses in its own `dropped` field.
+The ring keeps up to 2000 lines and 4 MiB. Slow stream readers can also
+receive a `lag` event. Use the typed status and checkpoint receipts for
+run and storage decisions. Log availability does not confirm delivery.
+
 ## Shutdown and failsafe evidence
 
-A completed bridge drain means the owned adapters' failsafe and teardown
-attempts finished. A reconnect worker beyond its two-second grace is still
-unconfirmed. The server waits for that worker too before allowing another
-run. The edge process waits up to seven seconds for the overall bridge
-drain and reports a timeout if it exits before the drain finishes. The scan
-loop's final log includes `failsafe_failed` and `shutdown_failed` device
-counts. Inspect the preceding device and channel errors whenever either is
-nonzero. Use physical readback to establish the equipment state.
+The edge waits up to seven seconds for the scanner, device owners and
+late reconnect cleanup. The scan owner logs a reconnect that outlives its
+two-second grace period. Both hosts still wait for that worker before
+releasing ownership. The edge exits nonzero on a drain timeout, failed
+safe-value attempt at shutdown, failed close or failed late cleanup.
+`POST /stop` acknowledges the request only. Check the process exit and
+the `failsafe_failed` and `shutdown_failed` counts in the scan log.
+Check the preceding device errors and final RETAIN result separately.
+Physical state requires independent feedback.
 
 The Modbus connection owner rejects ordinary writes at admission after the
 fence, including buffered writes. A write admitted before the fence can
@@ -328,16 +673,21 @@ has the adapter's scope: for EtherCAT it confirms mirror preparation for a
 later exchange, not a transmission fence. Safe values for opted-in OPC UA or
 CANopen channels may be nonzero. No physical readback is implied.
 
-Each adapter proceeds to its final safe-value attempt and shutdown as soon
-as its own owner is available. A slow adapter can keep its own transport
-without delaying ready peers. If a cooperative attempt is still waiting
-after two seconds, the runtime reports its acknowledgement as unconfirmed.
-The original owner continues that attempt and updates the receipt if a
-result arrives. An explicit repeat can retry unconfirmed devices whose
-previous attempts ended. The original latch reason is preserved. A
-replacement run waits for all teardown and ownership to finish.
-The IDE clears its live report when it releases a stopped handle; teardown
-logs remain the evidence for that run.
+Each configured run admits its device executor before the first connection.
+Watchdog and shutdown tasks reuse it, including under OS thread exhaustion.
+The first two seconds are an observation window. If a live attempt takes
+longer, the owner reports an unconfirmed result and continues waiting. A
+late result updates the report. An explicit repeat can retry unconfirmed
+adapters after their previous attempts finish. The latch reason remains.
+
+On shutdown each owner gets three seconds to return an outstanding
+attempt. An unresponsive attempt is cancelled by its owner and remains
+unconfirmed. Other adapters can proceed independently. A completed live
+attempt gets one final pass with its own three-second deadline. Owners
+then invoke the adapter close hook even after a failed attempt. A slow
+close can outlive the host deadline. The IDE refuses to start another run
+until the previous owners release their transports. Inspect the stopped
+run's `teardown` in `GET /api/runtime/status` for its final results.
 
 ## EtherCAT mode selection
 
@@ -376,7 +726,7 @@ During an unhealthy bus or re-walk/backoff, failsafe still disengages gears
 and zeros the local mirror, but reports that delivery is unconfirmed. Stop
 does not start a new re-walk just to flush outputs. If no final cyclic
 exchange ran, it failed, returned partial WKC/non-OP states, or the worker
-did not join successfully, shutdown returns an error to the shared bridge.
+did not join successfully, shutdown returns an error to the shared engine.
 The final failure counts and closing log therefore preserve unconfirmed
 delivery even when the worker and socket closed normally.
 
@@ -385,8 +735,20 @@ config's `nic` field:
 
 | `nic` value | Behaviour |
 | --- | --- |
-| `"_sim"` (or empty) | In-memory PDO buffer. Output channels echo what the program writes; inputs start at zero. Used for macOS dev, CI, and demo. |
+| `"_sim"` (or empty) | In-memory PDO buffer. Outputs echo the encoded PDO value. Inputs start at zero. |
 | anything else (e.g. `"eth0"`) | Real `ethercrab::MainDevice` on that NIC. Walks the bus, transitions to OP, runs a cyclic exchange on its own thread. Requires Linux + `CAP_NET_RAW` (already set in `ia2.service`). |
+
+The simulator uses the same per-entry codec for valid widths, including
+signed extension, unsigned saturation and finite REAL checks. It gives each
+name a separate slot. The live simulator warns on incompatible layouts and
+uses the declared type width for invalid lengths. The
+[logical clock](api.md#virtual-scenarios) requires valid layouts and the
+explicit `_sim` name. Neither mode verifies physical packing or wiring.
+
+The gear and synchronized clocks each require a worker in a live
+simulation. A thread creation error fails that connection. Shutdown
+interrupts the cycle wait and joins the worker. The gear engine clears
+engagement in the same tick that latches a travel trip.
 
 For real-mode channels, you must fill in `pdi_byte_offset` (and
 `pdi_bit_offset` for sub-byte digital I/O) — the byte/bit position of
@@ -529,7 +891,7 @@ grace_secs = 30         # 1..=3600; ignored for "report"
 - Edge runtime only: the IDE server's local run has no such task to supervise.
 
 - **No EtherCAT hardware on the dev machine**: leave `nic = "_sim"`. The
-  IDE will let you configure PDOs and the bridge will respond in sim
+  IDE will let you configure PDOs and the engine will respond in sim
   mode. On the edge, configure the real NIC.
 - **Retained variables** use schema 3 with explicit `[retain]` project/instance
   identity, typed scalar layouts, source preservation and recovery admission.
@@ -537,7 +899,8 @@ grace_secs = 30         # 1..=3600; ignored for "report"
   Schema 1/2 needs explicit migration or cold start; unknown/corrupt data is
   never silently overwritten. Do not delete the whole state directory: it
   also contains history and observations. Use the shared RETAIN resolution
-  API or the stopped-process `--retain-resolve request.json` entry. See
+  API or the stopped-process `--retain-resolve request.json` entry with
+  a regular file of at most 16 MiB. See
   [compatibility, loss budgets and rollback](retain-recovery.md).
 - **Engineering observations** live in `$INSTALL_DIR/state/engineering/`
   (`--state-dir` override applies), outside versioned deployment directories.
@@ -580,22 +943,111 @@ grace_secs = 30         # 1..=3600; ignored for "report"
   read them off the connect-time PDO-mapping log, where the runtime dumps each
   `0x1C12`/`0x1C13` entry with its object index and byte offset.
 
+### Panel traffic
+
+A standalone panel requests `/events?delta=true` and reads
+`/status?view=panel` for health and write confirmation. Preserve query
+parameters across a reverse proxy and disable caching for live reads.
+The panel can consume complete frames and full status from older runtimes.
+Use ordinary `/status` for force and variable inspection and `/retain`
+for the full recovery report. See the [status fields](api.md#edge-status-views).
+
 ### Experimental scan diagnostics (offline preparation)
 
-The optional `scan-trace` feature on `ia2-runtime` enables a Linux-only diagnostic
-recorder. It remains inactive unless `IA2_SCAN_TRACE_JSONL` names a new file.
-`IA2_SCAN_TRACE_MARKER` may name a pre-created private tracefs instance's
-`trace_marker`. The scan thread submits timestamped deadline misses to a bounded
+Timer-driven Linux scans wait with a private
+[absolute-time futex](https://man7.org/linux/man-pages/man2/FUTEX_WAIT_BITSET.2const.html)
+against `CLOCK_MONOTONIC` with minimal timer slack. The dedicated EtherCAT
+worker keeps its separate `clock_nanosleep` deadline. Ordinary macOS scan
+threads use a private kqueue timer with `NOTE_MACHTIME | NOTE_ABSOLUTE |
+NOTE_CRITICAL` to reduce coalescing. A command or a stop can interrupt
+the wait through `EVFILT_USER` on macOS and the same futex on Linux.
+The next scheduled deadline remains unchanged. Pausing leaves the same
+interruptible timer in charge of pulse expiry and queued commands. These
+wakeups do not execute a program or consume a debug step.
+Neither path spins. Linux inherits the caller's scheduling priority by default.
+With ordinary scheduling a failed native wait logs a warning and uses
+a fallback. Explicit Linux timer priority and Mach budget requests require
+the native timer. A failed wait then faults the run.
+`/status.timer` separates delay at input dispatch from scan duration. Late
+starts already consumed a complete task period at dispatch. The watchdog
+still counts missed completion deadlines. When it trips,
+`timer.watchdog` preserves the five start delays and durations, oldest
+first, including in the IDE's final `teardown.timer`.
+For a timer-driven instance with four consecutive misses, the scan
+checks its deadline before handing each output to an adapter. Once the
+deadline passes, it skips the remaining ordinary writes. The VM can keep
+running. A write already handed to an adapter may complete. A later
+safe-value acknowledgement cannot establish what the device did in between.
+
+On Linux, `IA2_SCAN_TIMER_RT_PRIORITY=1..20` requests
+[`SCHED_RR`](https://man7.org/linux/man-pages/man7/sched.7.html)
+for the timer-driven scan thread. Leave it unset for normal scheduling.
+Use it only after measuring the workload in isolation. Runnable real-time
+threads take precedence over ordinary work, including I/O and stop clients.
+Keep CPU headroom and the kernel's [runtime budget](https://docs.kernel.org/scheduler/sched-rt-group.html).
+The service account needs a suitable `RLIMIT_RTPRIO`. IA2 never changes
+that limit or grants privileges. It verifies both the priority and
+`SCHED_RESET_ON_FORK` before the first dispatch. Invalid values, permission
+denial and failed readback fault the run before that dispatch. Inspect
+`timer.linux_rt_priority`, `scan_overruns` and `timer.late_starts` together.
+A bus-clocked project ignores this variable. Logical-time simulations
+never request a scheduling change.
+
+On macOS each timer-driven scan runs on its own dedicated thread. On
+the ordinary time-sharing path it requests [Mach thread precedence](https://developer.apple.com/library/archive/documentation/Darwin/Conceptual/KernelProgramming/scheduler/scheduler.html)
+16 to reduce dispatch delays under competing work. The kernel applies
+the task's priority limits. The request replaces inherited thread QoS
+for this thread and reserves no CPU time. The thread exits with the run.
+Set `IA2_MACOS_SCAN_PRECEDENCE=0` to leave the launcher policy in place
+or select a relative importance from 1 to 16. A positive value appears
+as `timer.macos_precedence` only after readback. Failure to verify the
+default logs a warning. An explicit request must verify or startup fails.
+Use `scripts/soak-edge.py --macos-precedence 0` to measure inherited
+scheduling and `--macos-precedence 16` to repeat with explicit readback.
+These process settings do not change IEC task ordering or synchronized I/O.
+
+For a local macOS timing experiment, set `IA2_MACOS_SCAN_BUDGET_US` in
+the process environment. It replaces the time-sharing preference. Setting
+both variables fails startup. Only a timer-driven scan thread uses it.
+For example, 500 specifies 500 µs of nominal CPU time per arrival.
+The [Mach scheduling request](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/thread_policy.h)
+uses the shortest task period and a constraint of twice the budget.
+The value must be positive and the constraint cannot exceed the period.
+IA2 reads back all three fields before running user logic and waits with
+`mach_wait_until`. A refused or changed startup policy or a failed
+wait faults the scan. The dedicated thread requests the standard
+policy again before device teardown. No global setting is changed.
+
+This option is off by default. The budget is a scheduling request.
+It neither stops a slow program at 500 µs nor guarantees deadlines.
+Measure competing work and actual execution time before using it.
+The existing instruction guard and missed-deadline watchdog still apply.
+See [Apple's scheduling notes](https://developer.apple.com/library/archive/documentation/Darwin/Conceptual/KernelProgramming/scheduler/scheduler.html).
+Use `python3 -B scripts/soak-edge.py --period-ms 2 --scans 10000
+--macos-budget-us 500` with a release build to check it without devices.
+Omit the budget to exercise the default timer.
+
+The optional `scan-trace` feature on `ia2-runtime` enables a Linux or macOS
+diagnostic recorder. It remains inactive unless `IA2_SCAN_TRACE_JSONL` names a new file.
+On Linux `IA2_SCAN_TRACE_MARKER` may name a pre-created private tracefs instance's
+`trace_marker`. It is opened in nonblocking mode. A failed open disables
+the capture, and an incomplete write increments `marker_errors`.
+The scan thread submits timestamped deadline misses to a bounded
 queue; a separate writer emits JSONL and optional markers. Existing deadline,
 cadence and watchdog decisions are preserved. Queue drops, marker errors and
 writer failures invalidate diagnostic coverage; they do not block the scan.
+After adapter shutdown and final RETAIN processing, the host waits up to
+one second for the writer to flush its terminal `end` record. A timeout or
+write failure is logged. Discard captures without a complete `end` record
+or with gaps in the miss totals, including after an abrupt process exit.
 Each miss records the preceding scan-timer wait in `sleep_ns`. The first scan
 after a pause has no such wait and reports `null`.
 
 This build is experimental and adds timestamp/queue overhead. Do not treat it as
 the unchanged production binary or infer a realtime guarantee from average scan
-throughput. Pair the payload's CLOCK_MONOTONIC timestamps and scan TID with the
-same-clock scheduler/IRQ stream, not with the writer's marker emission context.
+throughput. On Linux correlate the payload's CLOCK_MONOTONIC timestamps and scan TID
+with the same-clock scheduler/IRQ stream. The writer emits markers later.
+On macOS the clock is CLOCK_UPTIME_RAW and tracefs markers are unavailable.
 Only enable on hardware after a device-free Linux check and a measured overhead
 pilot. A native Mac build does not validate Linux tracefs or serve as an edge
 binary. Disable tracing and restore the original service environment/build at
@@ -638,8 +1090,9 @@ one complete output image per cycle. Linux deployments can explicitly set
 `IA2_SCAN_SYNC_RT_PRIORITY=1..20` for the synchronized PLC producer and
 `IA2_EC_SYNC_RT_PRIORITY=1..20` for the bus worker, with the bus priority higher
 (for example bus 10, scan 9). Policies are applied only
-to their dedicated threads and read back; a denied request fails startup. The
-scan option is ignored for timer-driven projects. No priority is raised by
+to their dedicated threads. IA2 verifies the priority and reset-on-fork flag.
+A denied request fails startup. Timer-driven projects ignore the two
+synchronization options. No priority is raised by
 default, and a priority setting does not replace disabled field acceptance.
 On Linux, its DC worker uses a per-thread
 monotonic deadline wait. It requires a matching task period and one

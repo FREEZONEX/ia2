@@ -13,7 +13,7 @@
 
 use anyhow::{anyhow, Result};
 
-use crate::http::{print_json, read_blob, url_encode, Body, Client, UsageError};
+use crate::http::{read_blob, url_encode, Body, Client, UsageError};
 
 pub(crate) fn cmd_api(
     client: &Client,
@@ -21,6 +21,7 @@ pub(crate) fn cmd_api(
     path: &str,
     from: Option<&str>,
     query: &[(String, String)],
+    if_match: Option<&str>,
 ) -> Result<i32> {
     let method = method.to_ascii_uppercase();
     if !path.starts_with('/') {
@@ -59,6 +60,5 @@ pub(crate) fn cmd_api(
         Some(v) => Body::Json(v),
         None => Body::None,
     };
-    let resp = client.request(&method, &full, body, None)?;
-    print_json(&resp)
+    client.print_reply(&method, &full, body, if_match, None)
 }

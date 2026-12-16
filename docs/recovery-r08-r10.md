@@ -11,23 +11,26 @@ zero. A pulse at t=0 with a 100 ms duration could therefore clear a newer
 pulse written at t=50 with a 200 ms duration, truncating it at t=100 instead
 of t=250. The old timer could also erase a later ordinary write.
 
-Each accepted pulse now registers an owner against the resolved VM slot in
-the scan thread. A later successful pulse, ordinary write (including MQTT),
-or force supersedes that owner. Bare and instance-qualified aliases refer to
-the same slot; different PROGRAM instances retain separate owners. Rejected
-writes leave the current pulse's reset active.
+The scan thread records one deadline per resolved VM slot. The timer
+starts when the pulse reaches VM memory. Bare and qualified names
+identify the same slot. Different PROGRAM instances have separate slots.
 
-The delayed reset submits its owner to the same command queue. Ownership
-validation and writing zero happen together without an intervening await,
-so a newer accepted command cannot be overwritten by a stale reset. A reset
-that still owns its slot continues to bypass write-governance bounds and
-runs while paused. During a device outage it clears the VM, reports the
-undelivered device, and logs the failure to deliver; ordinary output
+A newer pulse, plain write (including MQTT) or force replaces the reset
+when applied. While paused, forcing a slot schedules a write for a future
+scan. Clearing the deadline at registration would let the old pulse
+survive a restart if Stop came first. The deadline now stays active until
+the force actually takes effect. A pending pulse is saved as zero, even
+in a final checkpoint taken before resuming. The shutdown gate exercises
+this sequence on the IDE and edge.
+
+The scan drains up to 16 due resets per round, earliest first. A reset
+bypasses write-governance bounds and runs while paused. During a device
+outage it clears the VM and logs unconfirmed delivery. Normal output
 synchronization sends the current value when the link returns. VM success
-does not establish that the disconnected field device has cleared.
+does not establish that the disconnected device has cleared.
 
-Six new regressions in
-`crates/ironplc-bridge/src/runtime_pulse_tests.rs` cover:
+The regression cases in
+`crates/engine/src/runtime/tests/pulse_tests.rs` cover:
 
 - Overlapping pulses and final zero under a controlled Tokio clock,
   including pause and bare/qualified aliases.
@@ -80,7 +83,7 @@ Run the focused checks with the server built from the same checkout:
 
 ```bash
 cargo build -p server
-cargo test -p ironplc-bridge pulse_ -- --nocapture
+cargo test --locked -p ia2-engine pulse_ -- --nocapture
 cargo test -p ia2-cli --test sim_e2e valve_reset_cannot_clear_active_dual_limits -- --nocapture
 ```
 

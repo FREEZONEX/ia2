@@ -1,0 +1,7 @@
+description = "An index above the final MUX input must never silently select a different channel."
+
+[[steps]]
+set = { var = "channel", value = 3 }
+
+[[steps]]
+expect_fault = { contains = "OutOfRange", within_ms = 2000 }

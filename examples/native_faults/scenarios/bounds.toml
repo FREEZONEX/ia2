@@ -1,0 +1,10 @@
+description = "Locate an invalid subscript before the nested function is entered."
+
+[[steps]]
+expect = { var = "reading", op = "eq", value = 16 }
+
+[[steps]]
+set = { var = "pick", value = 4 }
+
+[[steps]]
+expect_fault = { contains = "ArrayBounds" }

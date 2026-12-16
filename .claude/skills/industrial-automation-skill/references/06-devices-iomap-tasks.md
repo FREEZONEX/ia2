@@ -158,7 +158,8 @@ Nine virtual channels carry the slow plane and bind in `iomap` without
 fabricated PDO entries. Seven parameters accept Output bindings and Input
 echoes: `gear_engage`, `ratio_num`, `ratio_den`, `ratio_step`, `phase_ofs`,
 `master_vel`, `gear_max_travel`. The two feedback channels, `gear_engaged`
-and `gear_trip`, accept Input only. Names are overridable per gear. Static
+and `gear_trip`, accept Input only. A trip clears engagement in the same gear
+tick. Names are overridable per gear. Static
 validation and both adapters share this routing catalog; unknown names,
 feedback writes, and names colliding with PDOs or other gear fields remain
 errors. The schema's `ratio_apply_channel` / `ratio_ack_channel` names are
@@ -212,8 +213,8 @@ physical timing, PDO layout, or machine safety; those remain bench gates.
 }
 ```
 
-- `tasks[].interval_ms` → `TASK fast(INTERVAL := T#50ms, PRIORITY := 1)` in the synthesized CONFIGURATION. Periodic only, and **the real scan-cadence knob** (the bridge throttles there; ironplc's own task timer is neutralized at load so it can never skip a scan the bridge counted).
-- `programs[].program` is a **PROGRAM**-kind POU; `instance` names it; `task` references a `tasks[].name`. Several instances run round-robin (`cs run` runs them all); the one rejected shape is 2+ PROGRAMs sharing a `VAR_GLOBAL` (see `01-mental-model.md` fact 2).
+- `tasks[].interval_ms` sets the period. IA2 executes due instances in priority and declaration order. All programs on a task share a release time. After an overrun that task waits one period from the last program's completion. Other tasks keep their own clocks.
+- `programs[].program` is a **PROGRAM**-kind POU. `instance` names it and `task` references a `tasks[].name`. `cs run` runs the whole schedule. With two or more instances, only `VAR_GLOBAL CONSTANT` globals are allowed (see `01-mental-model.md` fact 2).
 
 ---
 
@@ -282,5 +283,7 @@ How the **edge runtime** publishes live data up to the plant platform. MQTT only
 ```
 
 - `topic_prefix` defaults to `ia2/<project>`; `client_id` to `ia2-<project>`.
-- Topics: `<prefix>/status` (retained `online`/`offline` via LWT — the platform sees crashes — and `degraded` while the runtime's snapshot task is lost: the program runs but alarms, history and the live values are not being updated, so NO snapshot is published until it is back; an absent snapshot with `degraded` is a stated condition, not silence; a broker reconnect re-asserts the CURRENT status, never a stale `online`), `<prefix>/snapshot` (periodic `{"ts_us":…,"scan":…,"values":{…}}` typed JSON), `<prefix>/write` (only when `allow_write`; `{"name":"sp_flow","value":12.5}` → one-shot write).
+- The retained `<prefix>/status` is `online`, `offline` or `degraded`. A terminal scan fault, lost snapshot task or oversized frame stops the snapshot feed and sets `degraded`.
+- Use `run_id` and `sequence` in `<prefix>/snapshot` to identify stale data. Wide integer readings outside the JSON safe range are typed IEC strings.
+- If already enabled, `<prefix>/write` accepts a non-retained message such as `{"name":"sp_flow","value":12.5,"run_id":"<current run id>"}`. Use typed strings for wide integers. Never retain commands. A missing run ID leaves a write unguarded. Check `/audit` for the outcome and the [edge contract](../../../../docs/edge-deploy.md#mqtt-publishing-and-writes) for replay limits.
 - `allow_write` is **off by default** — making the link a control path is an explicit decision. Writes are one-shot (program can overwrite next scan); latch setpoints in program logic.

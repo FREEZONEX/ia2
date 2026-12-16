@@ -21,7 +21,7 @@ const runningStatus = () => ({ mode: { kind: "running" }, forces: [], device_hea
 beforeEach(() => {
   vi.resetAllMocks()
   mocks.runtime.mockReturnValue({ isRunning: true, currentPou: { path: "main" }, running: null, attached: null })
-  mocks.snapshot.mockReturnValue({ timestamp_us: 1000000n, scan_count: 10n, vars: [level] })
+  mocks.snapshot.mockReturnValue({ run_id: "original", timestamp_us: 1000000n, scan_count: 10n, vars: [level] })
   mocks.fetchRuntimeStatus.mockResolvedValue(runningStatus())
   mocks.fetchRuntimeAlarms.mockResolvedValue([])
   mocks.fetchRuntimeHistory.mockResolvedValue({ series: [] })
@@ -97,27 +97,27 @@ describe("confirmed Monitor controls", () => {
   })
 
   it("still permits releasing an existing force on a stale input", async () => {
-    mocks.snapshot.mockReturnValue({ timestamp_us: 1000000n, scan_count: 1n,
+    mocks.snapshot.mockReturnValue({ run_id: "original", timestamp_us: 1000000n, scan_count: 1n,
       vars: [{ ...level, input: { device: "io", channel: "level", stale: true } }] })
     mocks.fetchRuntimeStatus.mockResolvedValue({ ...runningStatus(), forces: [{ name: "level", value: 2.5 }] })
     mountMonitor()
     fireEvent.click(await screen.findByRole("button", { name: "Unforce level" }))
-    await waitFor(() => expect(mocks.unforceVariable).toHaveBeenCalledWith("level"))
+    await waitFor(() => expect(mocks.unforceVariable).toHaveBeenCalledWith("level", "original"))
   })
   it("labels last-known inputs and gaps their traces without blocking unrelated writes", async () => {
     const vars = [level, { name: "run", type_name: "BOOL", value: "TRUE", bits: 1 }]
-    mocks.snapshot.mockReturnValue({ timestamp_us: 1000000n, scan_count: 1n, vars })
+    mocks.snapshot.mockReturnValue({ run_id: "original", timestamp_us: 1000000n, scan_count: 1n, vars })
     const view = mountMonitor()
     await waitFor(() => expect(mocks.fetchRuntimeStatus).toHaveBeenCalled())
-    mocks.snapshot.mockReturnValue({ timestamp_us: 2000000n, scan_count: 2n,
+    mocks.snapshot.mockReturnValue({ run_id: "original", timestamp_us: 2000000n, scan_count: 2n,
       vars: [{ ...level, input: { device: "sensor_io", channel: "level", stale: true } }, vars[1]] })
     view.rerender(<MonitorPane collapsed={false} onToggleCollapse={vi.fn()} />)
     expect(screen.getByText("Stale").getAttribute("title")).toBe("Last-known input, not live feedback: sensor_io/level")
     expect(screen.getByText("2.5")).toBeTruthy()
     expect(screen.queryByRole("button", { name: "Force level" })).toBeNull()
     fireEvent.click(screen.getByRole("button", { name: "Toggle run" }))
-    await waitFor(() => expect(mocks.writeVariable).toHaveBeenCalledWith("run", 0, "BOOL"))
-    mocks.snapshot.mockReturnValue({ timestamp_us: 3000000n, scan_count: 3n, vars })
+    await waitFor(() => expect(mocks.writeVariable).toHaveBeenCalledWith("run", 0, "BOOL", undefined, "original"))
+    mocks.snapshot.mockReturnValue({ run_id: "original", timestamp_us: 3000000n, scan_count: 3n, vars })
     view.rerender(<MonitorPane collapsed={false} onToggleCollapse={vi.fn()} />)
     expect(screen.queryByText("Stale")).toBeNull()
     const row = screen.getByRole("button", { name: "Force level" }).closest("tr")!
@@ -165,7 +165,7 @@ describe("confirmed Monitor controls", () => {
     mocks.forceVariable.mockRejectedValue(new Error("force denied"))
     mountMonitor()
     fireEvent.click(await screen.findByRole("button", { name: "Force level" }))
-    await waitFor(() => expect(mocks.forceVariable).toHaveBeenCalledWith("level", 2.5, "REAL"))
+    await waitFor(() => expect(mocks.forceVariable).toHaveBeenCalledWith("level", 2.5, "REAL", "original"))
     expect(await screen.findByRole("alert")).toHaveProperty("textContent", expect.stringContaining("force denied"))
     expect(screen.queryByRole("button", { name: "Unforce level" })).toBeNull()
   })
@@ -243,11 +243,11 @@ describe("numeric draft commit", () => {
     await waitFor(() => expect(write).toHaveBeenCalledExactlyOnceWith(8.75))
   })
 
-  it("rejects partial numbers and 64-bit writes instead of guessing", () => {
+  it("rejects partial numbers and keeps double precision", () => {
     expect(() => monitorWriteValue("2.5oops", "REAL")).toThrow("finite")
     expect(() => monitorWriteValue("", "REAL")).toThrow("finite")
     expect(() => monitorWriteValue("2.5", "INT")).toThrow("whole")
-    expect(() => monitorWriteValue("2.5", "LREAL")).toThrow("not supported")
+    expect(monitorWriteValue("1.0000000000000002", "LREAL")).toBe(1.0000000000000002)
     expect(currentForceValue({ ...level, type_name: "WORD", value: "16#1637" })).toBe(0x1637)
   })
 })

@@ -144,7 +144,7 @@ export function derivePanelHealth(
 /** The slice of the edge runtime's /status the panel reads. The full
  *  shape is documented in docs/api.md (edge runtime table). */
 export type EdgeStatus = {
-  retain?: RetainStatus | null
+  retain?: Pick<RetainStatus, "attention"> | null
   project?: string | null
   fault?: string | null
   watchdog_tripped?: boolean

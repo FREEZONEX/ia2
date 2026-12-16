@@ -1,0 +1,46 @@
+description = "demo_main input scaling and hysteresis with no physical IO"
+
+[[steps]]
+expect = { var = "level_pct", op = "gt", value = 37.0 }
+
+[[steps]]
+expect = { var = "level_pct", op = "lt", value = 38.0 }
+
+[[steps]]
+set = { var = "lt0101_raw", value = 5530.0 }
+
+[[steps]]
+expect = { var = "fill_open", op = "is_true" }
+
+[[steps]]
+set = { var = "lt0101_raw", value = 16589.0 }
+
+[[steps]]
+expect = { var = "level_pct", op = "eq", value = 50.0 }
+
+[[steps]]
+expect_never = { var = "fill_open", op = "is_false", during_ms = 300 }
+
+[[steps]]
+set = { var = "lt0101_raw", value = 27648.0 }
+
+[[steps]]
+expect = { var = "fill_open", op = "is_false" }
+
+[[steps]]
+set = { var = "lt0101_raw", value = 0.0 }
+
+[[steps]]
+expect = { var = "lt_fault", op = "is_true" }
+
+[[steps]]
+expect = { var = "valve_pct", op = "eq", value = 0.0 }
+
+[[steps]]
+set = { var = "lt0101_raw", value = 13824.0 }
+
+[[steps]]
+expect = { var = "lt_fault", op = "is_false" }
+
+[[steps]]
+expect_watchdog = { tripped = false, during_ms = 200 }

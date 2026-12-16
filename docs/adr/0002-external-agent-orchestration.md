@@ -131,8 +131,9 @@ procedures northbound) — is the classic PLC handshake:
 - Tasks and their parameter channels are declared in device config;
   no dynamic/rich payloads at runtime.
 - **`ChannelValue` stays scalar.** Adding `Str` is a contract change
-  rippling through `to_vm_bits`, the i32-based VM write API (see
-  ADR-0001 patch registry), snapshots, and `iomap_check` — rejected
+  affecting channel conversion, VM storage, snapshots and `iomap_check`.
+  Typed debug literals in ADR-0003 leave this interface unchanged.
+  Rich channel payloads remain deferred
   until a demonstrated need survives review.
 - Any adapter implementing the handshake ships a `_sim` mode (like
   the `_sim` EtherCAT nic) so `cs sim run` scenarios assert on
@@ -159,7 +160,7 @@ Recorded so the knowledge survives until Decision 1's gates open:
   `ProtocolConfig` enums (`crates/project/src/types.rs`; config shaped
   like `OpcuaConfig`: endpoint + `poll_interval_ms` + channels of
   `name / tag / data_type / access / failsafe`), one `connect_one()`
-  arm (`crates/ironplc-bridge/src/runtime.rs`);
+  arm (`crates/engine/src/runtime/scan/commands.rs`);
   `iomap_check` picks channel names up via
   `ProtocolConfig::channel_names()`.
 - Free by construction: server device routes, the `cs` quartet,

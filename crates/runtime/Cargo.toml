@@ -10,7 +10,7 @@ name = "ia2-runtime"
 path = "src/main.rs"
 
 [features]
-scan-trace = ["ironplc-bridge/scan-trace"]
+scan-trace = ["ia2-engine/scan-trace"]
 
 [[example]]
 name = "test_broker"
@@ -20,17 +20,16 @@ path = "examples/test_broker.rs"
 tokio.workspace = true
 tokio-stream.workspace = true
 axum.workspace = true
-ia2-http-guard = { path = "../http-guard" }
+ia2-http = { path = "../http" }
 tower-http.workspace = true
 # Locks that do not poison: see the comment on `parking_lot` in the workspace
 # Cargo.toml. A panic under one of these frees it instead of failing every
 # later request and the snapshot task with it.
 parking_lot.workspace = true
 futures-util.workspace = true
-serde.workspace = true
-serde_json.workspace = true
+serde = { workspace = true, features = ["rc"] }
+serde_json = { workspace = true, features = ["raw_value"] }
 percent-encoding.workspace = true
-sha2 = "0.10"
 anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -44,7 +43,7 @@ tracing-subscriber.workspace = true
 # client; the event loop owns reconnection.
 rumqttc = "0.24"
 
-ironplc-bridge = { path = "../ironplc-bridge" }
+ia2-engine = { path = "../engine" }
 project = { path = "../project" }
 
 [dev-dependencies]

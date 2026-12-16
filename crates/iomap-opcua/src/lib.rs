@@ -640,15 +640,19 @@ impl IoDevice for OpcuaDevice {
 
     async fn shutdown(&mut self) -> Result<(), IoError> {
         self.inhibit_outputs();
-        if let Some(t) = self.poll_task.take() {
-            t.abort();
-        }
-        // Graceful UA disconnect (CloseSession + CloseSecureChannel),
-        // bounded so a half-open socket can never hang shutdown.
-        let _ = tokio::time::timeout(DISCONNECT_TIMEOUT, self.session.disconnect()).await;
-        if let Some(t) = self.event_loop_task.take() {
-            t.abort();
-        }
+        let poller = iocore::abort_and_join(self.poll_task.take(), "OPC UA poller").await;
+        // CloseSession requires the event loop. Join the latter even if
+        // disconnect timed out or the polling task had already panicked.
+        let close = match tokio::time::timeout(DISCONNECT_TIMEOUT, self.session.disconnect()).await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(IoError::Transport(format!(
+                "OPC UA disconnect failed: {error}"
+            ))),
+            Err(_) => Err(IoError::Transport("OPC UA disconnect timed out".into())),
+        };
+        let events = iocore::abort_and_join(self.event_loop_task.take(), "OPC UA event loop").await;
+        poller.and(close).and(events)?;
         tracing::info!(device = %self.name, "opcua session closed");
         Ok(())
     }

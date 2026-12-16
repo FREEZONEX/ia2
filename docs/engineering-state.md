@@ -20,7 +20,7 @@
 
 ## 读取范围与厂家依据
 
-共享实现位于 `ironplc-bridge::monitor::engineering`。标准对象为
+共享实现位于 `ia2_engine::monitor::engineering`。标准对象为
 `6041:00`、`603F:00`、`6064:00`、`6061:00`。只有读回身份的 vendor
 `0x00100000`、product `0x000C010D` 匹配时，才使用 SV660N profile：
 
@@ -45,9 +45,10 @@ cs --project demo get edges/edge-a/engineering-state
 
 本地路径为工程 `state/engineering/observations.json`；edge 路径为
 `--state-dir/engineering/observations.json`，跨部署版本保留。每次原子替换保存
-最新 64 次观测，按提交顺序而非墙钟排列，最大 4 MiB。锁阻止跨进程并发覆盖。
-损坏或未知版本的存档不会自动覆盖。落盘失败返回已读证据及保存错误；客户端
-应自行保存必要证据。日志容量有限，重要验收记录须另行归档。
+最新 64 次观测，按提交顺序排列，最大 4 MiB。服务间通过文件锁串行保存。
+服务会核对读取时的文件长度和 SHA-256。若检测到外部修改，或原存档损坏、
+版本未知，服务会保留原文件。落盘失败时会返回已读证据和保存错误。
+重要验收记录须另行归档。
 
 边缘服务停机时其 HTTP 历史暂不可达；已经导出的 JSON 可离线查阅，仍属历史。
 部署包会排除本地工程证据。RETAIN 冷启动使用显式恢复流程，工程观测档案独立保留。见 [RETAIN 恢复](retain-recovery.md)。

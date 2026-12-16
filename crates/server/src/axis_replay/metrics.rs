@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use ironplc_bridge::axis_replay::{Profile, PEAK_NS};
+use ia2_engine::axis_replay::{Profile, PEAK_NS};
 use serde::Serialize;
 
 use super::{Sample, Sampling, MAX_ABS_COUNTS};

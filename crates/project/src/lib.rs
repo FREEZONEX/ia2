@@ -30,15 +30,20 @@ mod iomap_check;
 mod ld;
 mod library_permissions;
 mod library_transaction;
+mod numeric;
 pub mod operation;
 mod paths;
+pub mod scenario;
 mod sfc;
 mod store;
+mod tag;
 mod types;
+pub use numeric::NumericValue;
+pub use tag::{qualified_tag_key, same_tag, tag_key};
 
 pub use alarm_check::{
-    validate_alarms, AlarmIssue, DEVICE_ALARM_PREFIX, SUPERVISION_ALARM_ID,
-    SUPERVISION_ALARM_PREFIX,
+    validate_alarm_definitions, validate_alarms, AlarmIssue, DEVICE_ALARM_PREFIX,
+    SUPERVISION_ALARM_ID, SUPERVISION_ALARM_PREFIX,
 };
 pub use device_check::{
     duplicate_channel_names, pdi_bit_offset_problem, validate_devices, DeviceIssue,
@@ -48,7 +53,10 @@ pub use errors::StoreError;
 pub use fbd::{
     FbdBlock, FbdInputBinding, FbdInputSource, FbdOutputBinding, FbdPosition, FbdProgram,
 };
-pub use fsutil::write_atomic;
+pub use fsutil::{
+    create_stream, discard_interrupted_writes, open_regular, read_regular, same_file, write_atomic,
+    write_versioned, ContentHash,
+};
 pub use gear_channels::{validate_gear_channel_names, GearParam, GearReadback, GEAR_TARGET_BYTES};
 pub use hmi::{
     apply_hmi_ops, hmi_nav_targets, hmi_variables, hmi_write_variables, validate_hmi, HmiAction,
@@ -66,7 +74,11 @@ pub use paths::{
     save_last_opened,
 };
 pub use sfc::{SfcAction, SfcProgram, SfcQualifier, SfcStep, SfcTransition};
-pub use store::{is_library_slug, MigrationReport, ProjectStore, LIBRARY_SLUG_PREFIX};
+pub use store::{
+    is_library_slug, Document, DocumentFile, DocumentVersion, HmiListEntry, InputError, InputScope,
+    MigrationReport, ProjectStore, RuntimeInputs, RuntimeLayout, ScreenList, SourceReader,
+    LIBRARY_SLUG_PREFIX,
+};
 pub use types::{
     is_ethercat_sim_nic, AlarmCondition, AlarmConfig, AlarmDef, AlarmSeverity, CanopenAccess,
     CanopenChannel, CanopenConfig, CanopenDataType, CanopenTransport, Device, Direction, Edge,
@@ -85,4 +97,4 @@ pub use types::{SupervisionAction, SupervisionConfig};
 pub mod retain;
 pub use retain::{ColdStartCondition, LossAction, RetainPolicy};
 
-pub use fsutil::{write_atomic_receipt, AtomicWriteReceipt};
+pub use fsutil::{write_atomic_checked, write_atomic_receipt, AtomicGuard, AtomicWriteReceipt};

@@ -1,0 +1,31 @@
+{
+  "name": "Inspection",
+  "pou_type": "program",
+  "variables": [
+    { "name": "inspect", "type": "BOOL", "section": "internal", "init": "TRUE" },
+    { "name": "windowCount", "type": "DINT", "section": "internal", "init": "4" },
+    { "name": "accepted", "type": "BOOL", "section": "output" }
+  ],
+  "rungs": [
+    {
+      "id": "evaluate",
+      "label": "Accept the current sample window",
+      "logic": {
+        "op": "and",
+        "args": [
+          { "op": "contact", "var": "inspect", "negated": false },
+          {
+            "op": "fb_call",
+            "instance": "checkWindow",
+            "fb_type": "QualityCheck",
+            "inputs": [
+              { "pin": "periods", "value": { "kind": "var", "name": "windowCount" } }
+            ],
+            "output_pin": "acceptable"
+          }
+        ]
+      },
+      "coils": [{ "var": "accepted", "kind": "standard" }]
+    }
+  ]
+}

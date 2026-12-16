@@ -1,10 +1,9 @@
 //! Sequential Function Chart (SFC) JSON schema.
 //!
 //! On disk as `pous/<slug>.sfc.json`. Loaded by the store, transpiled
-//! to ST by `crates/ironplc-bridge/src/sfc_transpile.rs`, then compiled
-//! by ironplc. ironplc does NOT have a native SFC codegen path; we
-//! lower SFC to a plain ST `IF __sfc_step = '<name>' THEN …` dispatch
-//! (not `CASE`: ironplc rejects a string selector, P4053).
+//! to ST by `crates/engine/src/sfc_transpile.rs`, then compiled
+//! by ia2-st. A string state uses IF conditions because a CASE
+//! selector must be an integer or enumeration (P4053).
 //!
 //! Design notes (see also MEMORY/graphical-languages.md § SFC):
 //!
@@ -78,7 +77,7 @@ pub struct SfcAction {
     pub qualifier: SfcQualifier,
     /// Inline ST statement(s). Passed through verbatim into the
     /// transpiler's wrapping `IF` block. Multi-statement bodies are
-    /// fine (`a := 1; b := 2;`) — ironplc parses them as a sequence.
+    /// fine (`a := 1; b := 2;`) — ia2-st parses them as a sequence.
     pub body: String,
 }
 

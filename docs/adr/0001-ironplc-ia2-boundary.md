@@ -1,6 +1,8 @@
 # ADR-0001: ironplc / IA2 responsibility boundary
 
-Status: Accepted (2026-06-13)
+> Historical decision from 2026-06-13. Superseded by
+> [ADR-0003](0003-native-engine.md) on 2026-12-13. This file records
+> the previous build and patch provenance. Use ADR-0003 for current work.
 
 Updated: 2026-09-23 — unpatched upstream v0.244.0, single IA2 scheduler.
 Updated: 2026-09-23 — released upstream v0.246.0; SFC state follows step-name encoding.

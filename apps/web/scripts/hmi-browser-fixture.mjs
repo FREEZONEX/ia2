@@ -43,8 +43,15 @@ export async function streamGateway(upstream, entry, resources) {
   let heldStatus = null
   const server = createServer((req, res) => {
     const target = new URL(req.url, upstream)
+    // This test gateway edits full SSE records as UTF-8. Pass all other
+    // responses through with the browser's original content negotiation.
+    const headers = { ...req.headers }
+    if (target.pathname === path) {
+      target.searchParams.delete('delta')
+      headers['accept-encoding'] = 'identity'
+    }
     const hold = target.pathname === statusPath ? heldStatus : null
-    const forward = request(target, { method: req.method, headers: req.headers }, reply => {
+    const forward = request(target, { method: req.method, headers }, reply => {
       reply.on('error', () => res.destroy())
       if (hold) {
         hold.statusRequests.push(reply.statusCode)

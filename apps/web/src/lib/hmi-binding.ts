@@ -2,8 +2,8 @@
  * Pure binding-resolution helpers for the HMI canvas.
  *
  * A binding names a program variable; the canvas resolves it against the
- * live VarSnapshot with the Monitor's rules (exact name first, then the
- * bare tail of `instance.variable`), optionally pipes it through a tiny
+ * live VarSnapshot by instance and variable or by a unique bare name,
+ * optionally pipes it through a tiny
  * single-variable expression, then formats it for display.
  *
  * The expression language is deliberately not-Turing: one input `x`,
@@ -12,6 +12,7 @@
  * belongs in a POU, and nothing here can loop or allocate.
  */
 
+import { snapshotVariable } from "./snapshot-variable"
 import type { HmiBinding } from "@/types/generated/HmiBinding"
 import type { HmiMapEntry } from "@/types/generated/HmiMapEntry"
 import type { VarSnapshot } from "@/types/generated/VarSnapshot"
@@ -21,59 +22,17 @@ export function bindingVariable(b: HmiBinding): string {
   return typeof b === "string" ? b : b.variable
 }
 
-interface SnapshotIndex {
-  exact: Map<string, VarValue>
-  byTail: Map<string, VarValue | "ambiguous">
-}
-
-const snapshotIndexCache = new WeakMap<VarSnapshot, SnapshotIndex>()
-
-function tailOf(name: string): string {
-  const dot = name.lastIndexOf(".")
-  return dot >= 0 ? name.slice(dot + 1) : name
-}
-
-function indexSnapshot(snapshot: VarSnapshot): SnapshotIndex {
-  const cached = snapshotIndexCache.get(snapshot)
-  if (cached) return cached
-  const exact = new Map<string, VarValue>()
-  const byTail = new Map<string, VarValue | "ambiguous">()
-  for (const v of snapshot.vars) {
-    if (!exact.has(v.name)) exact.set(v.name, v)
-    const tail = tailOf(v.name)
-    const prev = byTail.get(tail)
-    if (prev === undefined) byTail.set(tail, v)
-    else byTail.set(tail, "ambiguous")
-  }
-  const index = { exact, byTail }
-  snapshotIndexCache.set(snapshot, index)
-  return index
-}
-
-/** Resolve a variable name against the snapshot in O(1) via a WeakMap index:
- *  exact match, else match on the tail after the last `.` (multi-PROGRAM
- *  `instance.variable`) — ONLY when that tail is unambiguous. */
-export function snapshotVariable(
-  snapshot: VarSnapshot | null,
-  name: string,
-): VarValue | null {
-  if (!snapshot) return null
-  const idx = indexSnapshot(snapshot)
-  const exact = idx.exact.get(name)
-  if (exact) return exact
-  const tailHit = idx.byTail.get(tailOf(name))
-  return tailHit && tailHit !== "ambiguous" ? tailHit : null
-}
+export { snapshotVariable }
 
 /** Resolve identity BEFORE quality: filtering stale candidates first
  * would turn an ambiguous name into the wrong healthy program's value. */
 export function lookupVar(
   snapshot: VarSnapshot | null,
   name: string,
-): { raw: string; type_name: string } | null {
+): { raw: string; type_name: string; numeric?: number | null; access?: VarValue["access"] } | null {
   const found = snapshotVariable(snapshot, name)
   return found && !found.input?.stale
-    ? { raw: found.value, type_name: found.type_name }
+    ? { raw: found.value, type_name: found.type_name, numeric: found.numeric, access: found.access }
     : null
 }
 
@@ -81,6 +40,7 @@ export function lookupVar(
  *  Collapse to a number: booleans become 0/1, unparseable becomes NaN. */
 export function toNumber(raw: string): number {
   const t = raw.trim()
+  if (!t) return NaN
   if (/^true$/i.test(t)) return 1
   if (/^false$/i.test(t)) return 0
   const n = Number(t)
@@ -93,16 +53,23 @@ const BIT_STRING_MAX: Readonly<Partial<Record<string, number>>> = {
   DWORD: 0xffffffff,
   LWORD: Number.MAX_SAFE_INTEGER,
 }
-// Match the IronPLC radix tokens: a digit first, then digits and separators.
+// Legacy snapshots permit repeated and trailing separators.
 const IEC_RADIX_LITERAL = /^(?:2#[01][01_]*|8#[0-7][0-7_]*|16#[0-9A-F][0-9A-F_]*)$/
 
-/** Decode bit-string feedback for HMI bindings and plots from its exact
- *  display text. The JSON `bits` number can already have rounded a LWORD. */
-export function bindingNumber(raw: string, typeName: string): number {
+/** Native snapshots include the typed reading. Null means no reliable
+ *  numeric representation. Only older runtimes omit the property. */
+export function bindingNumber(raw: string, typeName: string, numeric?: number | null): number {
+  if (numeric !== undefined) return numeric !== null && Number.isFinite(numeric) ? numeric : NaN
   const text = raw.trim()
-  if (!IEC_RADIX_LITERAL.test(text)) return toNumber(text)
+  const type = typeName.toUpperCase()
+  if (!IEC_RADIX_LITERAL.test(text)) {
+    const time = /^(?:L?T(?:IME)?)#(-?\d+)(?:ms|ns)$/i.exec(text)
+    const value = time && (type === "TIME" || type === "LTIME") ? Number(time[1]) : toNumber(text)
+    if (/^(?:U?LINT|LWORD|L?TIME)$/.test(type) && !Number.isSafeInteger(value)) return NaN
+    return value
+  }
 
-  const max = BIT_STRING_MAX[typeName.toUpperCase()]
+  const max = BIT_STRING_MAX[type]
   if (max === undefined) return NaN
   const [base, digits] = text.split("#")
   const value = Number.parseInt(digits.replaceAll("_", ""), Number(base))
@@ -126,11 +93,11 @@ export function resolveOutput(
 ): ResolvedOutput {
   const found = lookupVar(snapshot, bindingVariable(b))
   if (!found) return { num: null, out: null, raw: null, type_name: null }
-  return resolveVariableOutput(found.raw, found.type_name, b)
+  return resolveVariableOutput(found.raw, found.type_name, b, found.numeric)
 }
 
-function resolveVariableOutput(raw: string, typeName: string, b: HmiBinding): ResolvedOutput {
-  let value = bindingNumber(raw, typeName)
+function resolveVariableOutput(raw: string, typeName: string, b: HmiBinding, numeric?: number | null): ResolvedOutput {
+  let value = bindingNumber(raw, typeName, numeric)
   const spec = typeof b === "string" ? null : b
   if (spec?.expr && Number.isFinite(value)) {
     const v = evalExpr(spec.expr, value)
@@ -172,7 +139,7 @@ export function resolveStateFeedback(
   if (!variable) return "unknown"
   if (variable.input?.stale) return "stale"
   if (!variable.value.trim()) return "unknown"
-  const value = resolveVariableOutput(variable.value, variable.type_name, binding).num
+  const value = resolveVariableOutput(variable.value, variable.type_name, binding, variable.numeric).num
   if (value === null) return "unknown"
   if (!snapshotFresh) return "stale"
   return value === 0 ? "off" : "on"
@@ -222,7 +189,9 @@ export function displayBinding(
   if (!fmt && r.type_name?.toUpperCase() === "BOOL") {
     return r.raw.trim().toUpperCase()
   }
-  if (!fmt && !spec?.expr && IEC_RADIX_LITERAL.test(r.raw.trim())) return r.raw.trim()
+  if (!fmt && !spec?.expr && (IEC_RADIX_LITERAL.test(r.raw.trim()) || /^L?TIME$/i.test(r.type_name ?? ""))) {
+    return r.raw.trim()
+  }
   return formatBinding(b, r.num)
 }
 

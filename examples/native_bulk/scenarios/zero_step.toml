@@ -1,0 +1,10 @@
+description = "Dynamic zero stride traps before entering the first range."
+
+[[steps]]
+expect = { var = "channelTotal", op = "eq", value = 4928 }
+
+[[steps]]
+set = { var = "stride", value = 0 }
+
+[[steps]]
+expect_fault = { contains = "ZeroStep", within_ms = 2000 }

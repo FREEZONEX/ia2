@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 
 use crate::announce::{session_id, SESSION_ENV};
-use crate::http::{http_agent, Client};
+use crate::http::{heartbeat, Client};
 use crate::AgentCmd;
 
 pub(crate) fn cmd_agent(client: &Client, cmd: AgentCmd) -> Result<i32> {
@@ -62,13 +62,7 @@ fn cmd_agent_run(client: &Client, label: &str, cmd: Vec<String>) -> Result<i32> 
             // Best-effort — short timeout, swallow errors. A failed
             // heartbeat only matters after SESSION_TTL of failures
             // in a row.
-            let _ = http_agent()
-                .post(&format!("{server_owned}/api/agent/heartbeat"))
-                .timeout(std::time::Duration::from_millis(500))
-                .send_json(serde_json::json!({
-                    "command": null,
-                    "session": id_for_keeper,
-                }));
+            heartbeat(&server_owned, &id_for_keeper, None, 500);
             let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             if *guard {
                 break;

@@ -190,7 +190,7 @@ class LiveFeedStore {
       const stamp = Number(snap.timestamp_us)
       const valid = Number.isFinite(scan) && Number.isFinite(stamp) && scan > 0 && stamp > 0
       const restarted = previous != null &&
-        (scan < Number(previous.scan_count) || stamp < Number(previous.timestamp_us))
+        (snap.run_id !== previous.run_id || scan < Number(previous.scan_count) || stamp < Number(previous.timestamp_us))
       if (restarted) {
         this.generation++
         this.resetCadence()
@@ -225,6 +225,14 @@ class LiveFeedStore {
 }
 
 export const liveFeedStore = new LiveFeedStore()
+
+/** Subscribe to changes of runtime identity without repainting on every frame. */
+export function useRunId(): string | null | undefined {
+  return useSyncExternalStore(liveFeedStore.subscribeSnapshot, () => {
+    const frame = liveFeedStore.getSnapshot()
+    return frame ? frame.run_id : null // undefined is an older runtime, null means no frame yet
+  })
+}
 
 /** Last VarSnapshot from the running program (server or attached edge),
  *  `null` when nothing has run yet or the project was closed. */

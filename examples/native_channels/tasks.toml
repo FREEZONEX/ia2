@@ -1,0 +1,9 @@
+[[tasks]]
+name = "measure"
+interval_ms = 10
+priority = 1
+
+[[programs]]
+instance = "main"
+program = "Channels"
+task = "measure"

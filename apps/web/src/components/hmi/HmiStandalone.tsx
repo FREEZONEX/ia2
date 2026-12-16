@@ -33,18 +33,26 @@ import {
 import { panelFetch } from "@/components/hmi/panel-fetch"
 import { useThemeToggle } from "@/lib/dark-mode"
 import { cn } from "@/lib/utils"
-import { encodeForWrite, undeliveredFrom } from "@/lib/write-encoding"
+import { encodeForWrite, runHeaders, writeNotice } from "@/lib/write-encoding"
 import { liveFeedStore, useConnected } from "@/state/live-feed"
+import { SnapshotStream } from "@/state/snapshot-stream"
 import type { AlarmState } from "@/types/generated/AlarmState"
+import { historyQuery } from "@/lib/var-history"
 import type { HistoryResponse } from "@/types/generated/HistoryResponse"
 import type { HmiListEntry } from "@/types/generated/HmiListEntry"
 
-async function jget<T>(url: string): Promise<T> {
-  const res = await panelFetch(url)
+async function jget<T>(url: string, runId?: string, signal?: AbortSignal): Promise<T> {
+  const res = await panelFetch(url, { headers: runHeaders(runId), signal, cache: "no-store" })
   if (!res.ok) {
     throw new Error(`${res.status}: ${(await res.text()) || url}`)
   }
   return (await res.json()) as T
+}
+
+// Confirmation always reads fresh status, even when a periodic poll is
+// pending. The run check also covers a restart between successive frames.
+function panelStatus() {
+  return jget<EdgeStatus>("/status?view=panel", liveFeedStore.getSnapshot()?.run_id, AbortSignal.timeout(4000))
 }
 
 /** `/hmi/<screen>` when served by the runtime; `hmi.html?screen=<slug>`
@@ -121,7 +129,7 @@ export function HmiStandalone() {
     const tick = async () => {
       const generation = liveFeedStore.getGeneration()
       try {
-        const s = await jget<EdgeStatus>("/status")
+        const s = await panelStatus()
         if (cancelled || generation !== liveFeedStore.getGeneration()) return
         setProject(s.project ?? "")
         const state = edgeRuntimeState(s)
@@ -146,43 +154,50 @@ export function HmiStandalone() {
     }
   }, [])
 
-  // The runtime's /events is a bare VarSnapshot stream (no AppEvent
-  // wrapper) — feed it straight into the same live store the canvas
-  // already reads. EventSource reconnects on its own.
+  // The standalone edge stream omits the project's AppEvent envelope.
+  const [fullSnapshots, setFullSnapshots] = useState(false)
   useEffect(() => {
-    const es = new EventSource("/events")
-    es.onopen = () => liveFeedStore.setConnected(true)
+    const frames = new SnapshotStream()
+    const es = new EventSource(fullSnapshots ? "/events" : "/events?delta=true")
+    es.onopen = () => {
+      frames.reset()
+      liveFeedStore.setConnected(true)
+    }
     es.onerror = () => liveFeedStore.setConnected(false)
     es.onmessage = (e) => {
       try {
-        liveFeedStore.setSnapshot(JSON.parse(e.data))
+        liveFeedStore.setSnapshot(frames.read(JSON.parse(e.data)))
       } catch {
-        /* malformed tick — skip */
+        frames.reset()
+        liveFeedStore.setSnapshot(null)
+        if (!fullSnapshots) {
+          es.close()
+          liveFeedStore.setConnected(false)
+          setFullSnapshots(true)
+        }
       }
     }
     return () => {
       es.close()
       liveFeedStore.setConnected(false)
     }
-  }, [])
+  }, [fullSnapshots])
 
   const host = useMemo<HmiHost>(
     () => ({
       operationFetch: panelFetch,
       fetchDoc: (p) => jget(`/api/hmi/${encodeURIComponent(p)}`),
       // no saveDoc: screens are edited in the IDE and arrive via deploy
-      write: async (name, value, typeName, pulseMs) => {
-        const body: Record<string, unknown> = {
-          name,
-          value: encodeForWrite(value, typeName),
-        }
+      write: async (name, value, typeName, pulseMs, runId) => {
+        const encoded = encodeForWrite(value, typeName)
+        const body: Record<string, unknown> = { name, value: encoded }
         if (pulseMs != null) body["pulse_ms"] = pulseMs
         // panelFetch stamps X-IA2-Origin: hmi — the edge audit ring
         // attributes this write to the operator panel, not an
         // anonymous script (ADR-0002).
         const res = await panelFetch("/write", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { ...runHeaders(runId), "Content-Type": "application/json" },
           body: JSON.stringify(body),
         })
         if (!res.ok) {
@@ -191,26 +206,25 @@ export function HmiStandalone() {
         // Applied, but the runtime says this variable's own device cannot
         // carry it out right now. Same contract as the IDE host: report the
         // caveat, never retry.
-        return undeliveredFrom(await res.json().catch(() => null))
+        return writeNotice(await res.json().catch(() => null), encoded, typeName)
       },
       nav: (target) => navigate(target),
       // mode + device_health ride along so the alarmbar can tell
       // paused / device-down apart from a healthy green run.
       runtimeState: async () =>
-        edgeRuntimeState(await jget<EdgeStatus>("/status")),
+        edgeRuntimeState(await panelStatus()),
       // Runtime-side surfaces on this same origin (root-relative), same
       // shapes as the IDE's /api/runtime/* endpoints.
-      history: (vars, stepMs) =>
-        jget<HistoryResponse>(
-          `/history?vars=${encodeURIComponent(vars.join(","))}&from_us=0&to_us=0&step_ms=${stepMs}`,
-        ),
-      alarms: () => jget<AlarmState[]>("/alarms"),
-      ackAlarm: async (id) => {
+      history: (vars, opts) =>
+        jget<HistoryResponse>(`/history?${historyQuery(vars, opts)}`, opts.runId, opts.signal),
+      alarms: runId => jget<AlarmState[]>("/alarms", runId),
+      ackAlarm: async (id, runId) => {
         // Same attribution header as /write, for parity. Acks are not
         // in the edge audit ring today (it covers writes/forces); the
         // header keeps the panel honest wherever origins ARE recorded.
         const res = await panelFetch(`/alarms/${encodeURIComponent(id)}/ack`, {
           method: "POST",
+          headers: runHeaders(runId),
         })
         if (!res.ok) {
           throw new Error(`${res.status}: ${await res.text()}`)

@@ -69,7 +69,6 @@ fn has_extended_acl(file: &File) -> io::Result<bool> {
 
 #[cfg(windows)]
 pub(super) fn fingerprint(file: &File) -> io::Result<String> {
-    use sha2::{Digest, Sha256};
     use std::os::windows::io::AsRawHandle;
     use std::ptr::null_mut;
     use windows_sys::Win32::{
@@ -112,7 +111,7 @@ pub(super) fn fingerprint(file: &File) -> io::Result<String> {
     let fingerprint = unsafe {
         let size = GetSecurityDescriptorLength(descriptor);
         let bytes = std::slice::from_raw_parts(descriptor.cast::<u8>(), size as usize);
-        let fingerprint = format!("{:x}", Sha256::digest(bytes));
+        let fingerprint = crate::ContentHash::new(bytes).hex();
         LocalFree(descriptor);
         fingerprint
     };

@@ -46,7 +46,7 @@ export function HmiCanvas({
       <HmiCanvasLayout
         doc={doc} path={path} mode={mode} selected={selected} onSelect={onSelect}
         beginMove={beginMove} beginResize={beginResize} snapshot={snapshot} snapshotFresh={snapshotFresh}
-        connected={connected} spawn={spawn} history={history.current}
+        connected={connected} spawn={spawn} history={history}
         requestAction={requestAction} fallback={fallback}
       />
       {!fallback && pending && <HmiConfirmDialog pending={pending} onCancel={cancel} onConfirm={confirm} />}

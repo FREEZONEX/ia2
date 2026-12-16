@@ -99,7 +99,7 @@ struct AppState {
 /// not fail on a bad state file.
 pub fn load_last_opened() -> Option<PathBuf> {
     let path = default_state_path();
-    let text = fs::read_to_string(&path).ok()?;
+    let text = crate::SourceReader::default().read(&path).ok()?;
     let state: AppState = toml::from_str(&text).ok()?;
     state.last_opened
 }

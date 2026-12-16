@@ -1,0 +1,64 @@
+description = "Ascending, empty, descending, continue, exit, then a zero stride."
+
+[[steps]]
+expect = { var = "visits", op = "eq", value = 4 }
+
+[[steps]]
+expect = { var = "total", op = "eq", value = 13 }
+
+[[steps]]
+expect = { var = "operands", op = "eq", value = 3 }
+
+[[steps]]
+expect = { var = "nextChannel", op = "eq", value = 9 }
+
+[[steps]]
+set = { var = "firstChannel", value = 7 }
+
+[[steps]]
+set = { var = "lastChannel", value = 1 }
+
+[[steps]]
+expect = { var = "visits", op = "eq", value = 0 }
+
+[[steps]]
+expect = { var = "operands", op = "eq", value = 3 }
+
+[[steps]]
+expect = { var = "nextChannel", op = "eq", value = 7 }
+
+[[steps]]
+set = { var = "stride", value = -2 }
+
+[[steps]]
+expect = { var = "visits", op = "eq", value = 4 }
+
+[[steps]]
+expect = { var = "total", op = "eq", value = 13 }
+
+[[steps]]
+expect = { var = "nextChannel", op = "eq", value = -1 }
+
+[[steps]]
+expect = { var = "operands", op = "eq", value = 3 }
+
+[[steps]]
+set = { var = "stopAt", value = 5 }
+
+[[steps]]
+expect = { var = "visits", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "total", op = "eq", value = 7 }
+
+[[steps]]
+expect = { var = "nextChannel", op = "eq", value = 5 }
+
+[[steps]]
+expect = { var = "operands", op = "eq", value = 3 }
+
+[[steps]]
+set = { var = "stride", value = 0 }
+
+[[steps]]
+expect_fault = { contains = "ZeroStep", within_ms = 2000 }

@@ -1,9 +1,8 @@
-//! The trait an external fieldbus adapter (Modbus, EtherCAT, …) implements
-//! so the ironplc VM scan loop can read inputs before `run_round` and write
-//! outputs after.
+//! Fieldbus adapters expose a complete input image before logic and
+//! accept outputs after a successful invocation.
 //!
 //! Lives in its own crate so concrete adapters (`iomap-modbus`,
-//! `iomap-ethercat`) and the ironplc-bridge runtime can all depend on it
+//! `iomap-ethercat`) and the ia2-engine runtime can all depend on it
 //! without forming a cycle.
 
 pub mod axis_capture;
@@ -126,14 +125,8 @@ impl ChannelValue {
         }
     }
 
-    /// Encode for `write_variable` on the ironplc VM, which takes an i32
-    /// whose meaning depends on the *target variable's* IEC type: REAL
-    /// variables reinterpret the i32 as IEEE-754 bits, integer variables
-    /// take it by value. Mismatched pairs convert numerically first, so
-    /// an integer channel bound to a REAL var (or vice versa) does the
-    /// right thing instead of smuggling a bit pattern. LREAL targets use
-    /// `to_f64().to_bits()` with `write_variable_raw` instead — see the
-    /// bridge's input phase.
+    /// Convert a channel to the 32-bit debug wire format. The scan
+    /// host resolves wider slots from the declared destination type.
     pub fn to_vm_bits(self, var_is_real: bool) -> i32 {
         if var_is_real {
             self.to_f32().to_bits() as i32
@@ -160,6 +153,21 @@ pub enum IoError {
     /// that the connection is lost, or that other channels were skipped.
     #[error("protocol: {0}")]
     Protocol(String),
+}
+
+/// Request cancellation and then wait for task termination. A completed
+/// or cancelled task has released its resources. Preserve any prior panic.
+pub async fn abort_and_join<T>(
+    task: Option<tokio::task::JoinHandle<T>>,
+    name: &str,
+) -> Result<(), IoError> {
+    let Some(task) = task else { return Ok(()) };
+    task.abort();
+    match task.await {
+        Ok(_) => Ok(()),
+        Err(error) if error.is_cancelled() => Ok(()),
+        Err(error) => Err(IoError::Transport(format!("{name} failed: {error}"))),
+    }
 }
 
 /// A fieldbus device — read/write a logical channel by name. Implementations
@@ -216,7 +224,11 @@ pub trait IoDevice: Send {
     /// handoff. A transfer already in flight may still reach the device.
     fn inhibit_outputs(&mut self) {}
 
-    /// Drive all writable outputs to a known-safe state (zero / "off").
+    /// Request each configured safe value. This async hook and shutdown
+    /// run on the adapter executor. Yield during waits and keep blocking
+    /// driver calls on workers admitted before the device is connected.
+    /// Shutdown may cancel a pending safe-value future before closing the
+    /// adapter. Retain ownership of all transport workers through close.
     ///
     /// Called by the bridge scan loop in three situations:
     ///   1. **Panic** during a scan round — the run-loop catches the

@@ -1,0 +1,21 @@
+{
+  "name": "QualityCheck",
+  "pou_type": "function_block",
+  "variables": [
+    { "name": "periods", "type": "DINT", "section": "input" },
+    { "name": "acceptable", "type": "BOOL", "section": "output" }
+  ],
+  "blocks": [
+    {
+      "id": "threshold",
+      "instance": "sampleGate",
+      "fb_type": "MetricGate",
+      "inputs": [
+        { "pin": "width", "value": { "kind": "var", "name": "periods" } }
+      ]
+    }
+  ],
+  "outputs": [
+    { "variable": "acceptable", "from_block": "threshold", "from_pin": "ready" }
+  ]
+}

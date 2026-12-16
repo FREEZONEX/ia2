@@ -1,0 +1,14 @@
+[[tasks]]
+name = "frame"
+interval_ms = 10
+priority = 1
+
+[[programs]]
+instance = "source"
+program = "Source"
+task = "frame"
+
+[[programs]]
+instance = "encoder"
+program = "Encoder"
+task = "frame"

@@ -39,6 +39,30 @@ and deployment preflight fail until the conflict is resolved. Save the
 project and its recovery directory before manual intervention. Restoring
 a verified original or installed file lets IA2 retry automatic recovery.
 
+## Conflicts during publication
+
+On Linux and macOS, creating a missing block uses a no-replace rename.
+Replacing an existing file checks the destination, exchanges names and
+then checks the displaced file's SHA-256, mode and access metadata.
+On a mismatch IA2 tries to restore the displaced file while the target
+still identifies the newly staged inode. A rollback removes a newly
+created block only after moving it aside and checking its identity.
+The same manifest check applies when removing a library. Other platforms
+rely on cooperating writers during the final rename.
+
+During import an `exchange-N` entry can survive a crash. Recovery compares
+it with both recorded images for index `N`. An unknown image is preserved
+and blocks recovery. Do not delete it as scratch data. An unrelated editor
+can race directory operations or observe an intermediate replacement.
+The filesystem lock remains necessary for a consistent multi-file view.
+See the [rename operations](https://man7.org/linux/man-pages/man2/rename.2.html)
+and [platform support](https://docs.rs/rustix/latest/rustix/fs/fn.renameat_with.html).
+
+Each block, manifest, journal or backup must be a regular file of at most
+16 MiB. A transaction covers at most 4,096 different block names. Existing
+evidence above these limits is preserved for inspection. Reopen recovery
+will not allocate an unlimited buffer or install an unreadable image.
+
 ## Filesystem boundary
 
 IA2 coordinates cooperating processes with a project-level filesystem lock.

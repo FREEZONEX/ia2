@@ -1,23 +1,86 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::errors::StoreError;
-use crate::fsutil::write_atomic;
 use crate::library_transaction;
 use crate::types::{
     Device, Edge, IoMap, ModbusConfig, PouFileSource, PouLanguage, PouType, ProgramInstance,
     ProjectManifest, ProjectTreeSkeleton, Protocol, ProtocolConfig, Task, Tasks,
 };
 
+mod documents;
+mod pous;
+use pous::PouReader;
+mod screens;
+pub(crate) use documents::{read_bytes, MAX_SOURCE_BYTES, MAX_SOURCE_FILES};
+pub use documents::{Document, DocumentFile, DocumentVersion, SourceReader};
+pub use screens::{HmiListEntry, ScreenList};
+
 const SAMPLE_MAIN_ST: &str = include_str!("../templates/main.st");
 
-/// Cheap to clone (a path + the parsed manifest): the server clones one
+/// Cheap to clone (path, shared manifest and screen index). The server clones one
 /// out of its registry lock before compiling, so CPU-bound compiles never
 /// run under the global projects mutex.
 #[derive(Clone)]
 pub struct ProjectStore {
     root: PathBuf,
-    manifest: ProjectManifest,
+    manifest: Arc<ProjectManifest>,
+    screens: Arc<screens::Headers>,
+}
+
+/// The same view of a launch plan on both hosts, or of the current
+/// declarations when inspecting an idle project.
+#[derive(Clone, Debug, Default)]
+pub struct RuntimeLayout {
+    pub program_instances: Vec<String>,
+    pub devices: Vec<String>,
+}
+
+impl RuntimeLayout {
+    pub fn from_config(tasks: &Tasks, devices: &[Device]) -> Self {
+        Self {
+            program_instances: tasks.programs.iter().map(|p| p.instance.clone()).collect(),
+            devices: devices.iter().map(|d| d.name.clone()).collect(),
+        }
+    }
+}
+
+/// A compile does not need a finished device configuration. Operations
+/// still bind reserved PLC slots against the mapping table.
+pub enum InputScope<'a> {
+    Compile,
+    Scheduled,
+    Single(Option<&'a str>),
+}
+
+/// All execution inputs are owned by the caller. The file lock is dropped
+/// before parsing ST, connecting devices or waiting for the previous run.
+pub struct RuntimeInputs {
+    pub manifest: ProjectManifest,
+    pub tasks: Option<Tasks>,
+    pub primary: Option<PouFileSource>,
+    pub pous: Vec<PouFileSource>,
+    pub devices: Vec<Device>,
+    pub iomap: IoMap,
+    pub alarms: crate::AlarmConfig,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{context}: {source}")]
+pub struct InputError {
+    pub context: &'static str,
+    #[source]
+    pub source: StoreError,
+}
+
+fn validate_manifest(manifest: &ProjectManifest) -> Result<(), StoreError> {
+    manifest.governance.validate().map_err(invalid_governance)?;
+    manifest
+        .retain
+        .validate()
+        .map_err(|e| StoreError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+    validate_operation(manifest.operation.as_ref())
 }
 
 impl ProjectStore {
@@ -29,27 +92,35 @@ impl ProjectStore {
     /// here it just held POU source files) and the rename brings the
     /// on-disk layout into line with the rest of the model.
     pub fn open(root: PathBuf) -> Result<Self, StoreError> {
+        Self::open_checked(root, |_| Ok(()))
+    }
+
+    /// Admit the project identity before migrating a legacy directory.
+    /// Resolve the root once so changing a launcher symlink cannot move an
+    /// open editor, its writes or its next compilation to a different tree.
+    pub fn open_checked(
+        root: PathBuf,
+        admit: impl FnOnce(&Self) -> Result<(), StoreError>,
+    ) -> Result<Self, StoreError> {
         if !root.is_dir() {
             return Err(StoreError::NotFound(root.display().to_string()));
         }
+        let root = fs::canonicalize(root)?;
         let _library_guard = library_transaction::open_guard(&root)?;
-        let text = match fs::read_to_string(root.join("project.toml")) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        let text = match SourceReader::default().read(&root.join("project.toml")) {
+            Err(StoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(StoreError::NotFound(root.display().to_string()));
             }
             result => result?,
         };
         let manifest: ProjectManifest = toml::from_str(&text)?;
-        // A semantically bad [governance] table (nan/inf bounds, min >
-        // max, empty/duplicate variables) must be a loud load error —
-        // never a policy that silently misbehaves on the scan thread.
-        manifest.governance.validate().map_err(invalid_governance)?;
-        manifest
-            .retain
-            .validate()
-            .map_err(|e| StoreError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
-        validate_operation(manifest.operation.as_ref())?;
-        let store = Self { root, manifest };
+        validate_manifest(&manifest)?;
+        let store = Self {
+            root,
+            manifest: Arc::new(manifest),
+            screens: Arc::default(),
+        };
+        admit(&store)?;
         store.migrate_applications_to_pous()?;
         Ok(store)
     }
@@ -68,21 +139,17 @@ impl ProjectStore {
         Ok(())
     }
 
-    /// Create a fresh project at `root`. Fails if `root` already contains a
-    /// `project.toml`. Seeds the directory with a sample PROGRAM and an
-    /// empty iomap.
+    /// Publish the manifest last so a partial initialization is not
+    /// discoverable as a project. Reuse only byte-identical default files
+    /// left by an interrupted creation. Never overwrite existing work.
     pub fn create(root: PathBuf, name: &str) -> Result<Self, StoreError> {
         validate_single_segment(name)?;
-        let manifest_path = root.join("project.toml");
-        if manifest_path.exists() {
+        fs::create_dir_all(&root)?;
+        let root = fs::canonicalize(root)?;
+        let _guard = library_transaction::try_write_guard(&root)?;
+        if root.join("project.toml").try_exists()? {
             return Err(StoreError::AlreadyExists(root.display().to_string()));
         }
-
-        fs::create_dir_all(&root)?;
-        fs::create_dir_all(root.join("pous"))?;
-        fs::create_dir_all(root.join("devices"))?;
-        fs::create_dir_all(root.join("edges"))?;
-
         let manifest = ProjectManifest {
             name: name.to_string(),
             version: "0.1".into(),
@@ -90,12 +157,6 @@ impl ProjectStore {
             retain: crate::RetainPolicy::default(),
             operation: None,
         };
-        write_atomic(&manifest_path, toml::to_string_pretty(&manifest)?)?;
-        write_atomic(
-            root.join("iomap.toml"),
-            toml::to_string_pretty(&IoMap::default())?,
-        )?;
-        write_atomic(root.join("pous/main.st"), SAMPLE_MAIN_ST)?;
         // Seed tasks.toml with a single 100 ms task running `main`. Users
         // edit this via the Tasks pane.
         let seed_tasks = Tasks {
@@ -110,12 +171,19 @@ impl ProjectStore {
                 task: "plc_task".into(),
             }],
         };
-        write_atomic(
-            root.join("tasks.toml"),
-            toml::to_string_pretty(&seed_tasks)?,
-        )?;
+        let store = Self {
+            root,
+            manifest: Arc::new(manifest),
+            screens: Arc::default(),
+        };
+        store.seed(&seed_tasks)?;
+        Ok(store)
+    }
 
-        Ok(Self { root, manifest })
+    /// Clones made for background work share the immutable manifest. A
+    /// fresh open, even at the same path, creates a new allocation.
+    pub fn same_open(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.manifest, &other.manifest)
     }
 
     pub fn root(&self) -> &Path {
@@ -125,7 +193,7 @@ impl ProjectStore {
     /// Validated backing file for a whole-document API resource. Centralized
     /// here so HTTP version checks use exactly the store's path grammar.
     pub fn document_path(&self, kind: &str, name: &str) -> Result<PathBuf, StoreError> {
-        match kind {
+        let path = match kind {
             "iomap" | "tasks" | "alarms" | "northbound" => {
                 Ok(self.root.join(format!("{kind}.toml")))
             }
@@ -141,22 +209,89 @@ impl ProjectStore {
                 }
             }
             _ => Err(StoreError::InvalidName(kind.into())),
-        }
+        }?;
+        reject_project_symlinks(&self.root, &path)?;
+        Ok(path)
     }
 
     pub fn name(&self) -> &str {
         &self.manifest.name
     }
 
+    fn current_manifest(&self) -> Result<ProjectManifest, StoreError> {
+        let path = self.root.join("project.toml");
+        reject_project_symlinks(&self.root, &path)?;
+        let manifest: ProjectManifest = toml::from_str(&SourceReader::default().read(&path)?)?;
+        validate_manifest(&manifest)?;
+        if manifest.name != self.manifest.name {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "project name changed on disk; reopen the project before running",
+            )));
+        }
+        Ok(manifest)
+    }
+
+    pub fn runtime_layout(&self) -> Result<RuntimeLayout, StoreError> {
+        let _guard = library_transaction::read_guard(&self.root)?;
+        let tasks = self.read_tasks()?.unwrap_or_default();
+        Ok(RuntimeLayout::from_config(&tasks, &self.list_devices()?))
+    }
+
+    /// Read in one shared critical section with respect to IA2 source,
+    /// configuration and library writes. External file editors do not take
+    /// this advisory lock. An isolated run can skip unreadable siblings.
+    pub fn build_inputs(&self, scope: InputScope<'_>) -> Result<RuntimeInputs, InputError> {
+        let compile_only = matches!(scope, InputScope::Compile);
+        let context = |context| move |source| InputError { context, source };
+        let _guard =
+            library_transaction::read_guard(&self.root).map_err(context("locking project"))?;
+        let manifest = self
+            .current_manifest()
+            .map_err(context("reading project.toml"))?;
+        let tasks = if !matches!(scope, InputScope::Single(_)) {
+            self.read_tasks().map_err(context("reading tasks.toml"))?
+        } else {
+            None
+        };
+        let (primary, pous) = if let InputScope::Single(Some(primary)) = scope {
+            self.read_pou_context_unlocked(Some(primary))
+                .map_err(context("reading POU context"))?
+        } else {
+            (
+                None,
+                self.read_pous_unlocked()
+                    .map_err(context("reading project POUs"))?,
+            )
+        };
+        let iomap = if !compile_only || manifest.operation.is_some() {
+            self.read_iomap().map_err(context("reading iomap"))?
+        } else {
+            IoMap::default()
+        };
+        let (devices, alarms) = if compile_only {
+            (vec![], crate::AlarmConfig::default())
+        } else {
+            (
+                self.list_devices().map_err(context("listing devices"))?,
+                self.read_alarms().map_err(context("reading alarms.toml"))?,
+            )
+        };
+        Ok(RuntimeInputs {
+            manifest,
+            tasks,
+            primary,
+            pous,
+            devices,
+            iomap,
+            alarms,
+        })
+    }
+
     /// Fresh, validated persistence/admission policy for the next run.
     pub fn read_retain_policy(&self) -> Result<crate::RetainPolicy, StoreError> {
-        let text = fs::read_to_string(self.root.join("project.toml"))?;
-        let manifest: ProjectManifest = toml::from_str(&text)?;
-        manifest
-            .retain
-            .validate()
-            .map_err(|e| StoreError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
-        Ok(manifest.retain)
+        let _guard = library_transaction::read_guard(&self.root)?;
+        Ok(self.current_manifest()?.retain)
     }
 
     /// Read the operation and write policy from the same on-disk manifest.
@@ -170,14 +305,7 @@ impl ProjectStore {
         StoreError,
     > {
         let _guard = library_transaction::read_guard(&self.root)?;
-        let text = fs::read_to_string(self.root.join("project.toml"))?;
-        let manifest: ProjectManifest = toml::from_str(&text)?;
-        manifest.governance.validate().map_err(invalid_governance)?;
-        validate_operation(manifest.operation.as_ref())?;
-        manifest
-            .retain
-            .validate()
-            .map_err(|e| StoreError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+        let manifest = self.current_manifest()?;
         Ok((manifest.operation, manifest.governance))
     }
 
@@ -202,9 +330,9 @@ impl ProjectStore {
     }
 
     /// Project tree without parsed declarations — the server fills those
-    /// in by calling `ironplc_bridge::extract_pou_declarations` on each
+    /// in by calling `ia2_engine::extract_pou_declarations` on each
     /// source. Doing it this way keeps the project crate parser-free
-    /// (no dependency on the bridge / ironplc).
+    /// (independent of the compiler).
     pub fn tree_skeleton(&self) -> Result<ProjectTreeSkeleton, StoreError> {
         let _guard = library_transaction::read_guard(&self.root)?;
         let pous = self.read_pous_unlocked()?;
@@ -236,124 +364,6 @@ impl ProjectStore {
     // driven and exposed via the bridge in the server layer; the store
     // stays parser-free.
 
-    // ============================================================
-    //  HMI screens — hmi/<slug>.hmi.json (docs/hmi-design.md)
-    // ============================================================
-
-    /// Slugs of every screen under `hmi/`, sorted. Same identity rules as
-    /// POU paths (slash-separated, no extension).
-    pub fn list_hmis(&self) -> Result<Vec<String>, StoreError> {
-        let root = self.root.join("hmi");
-        if !root.exists() {
-            return Ok(vec![]);
-        }
-        reject_project_symlinks(&self.root, &root)?;
-        let mut out = Vec::new();
-        fn walk(
-            dir: &Path,
-            prefix: &str,
-            depth: usize,
-            out: &mut Vec<String>,
-        ) -> Result<(), StoreError> {
-            if depth > MAX_WALK_DEPTH {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("hmi directory nesting exceeds {MAX_WALK_DEPTH} levels"),
-                )
-                .into());
-            }
-            for entry in fs::read_dir(dir)? {
-                let entry = entry?;
-                let ftype = entry.file_type()?;
-                if ftype.is_symlink() {
-                    continue;
-                }
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') {
-                    continue;
-                }
-                let path = entry.path();
-                if ftype.is_dir() {
-                    let next = if prefix.is_empty() {
-                        name.clone()
-                    } else {
-                        format!("{prefix}/{name}")
-                    };
-                    walk(&path, &next, depth + 1, out)?;
-                } else if ftype.is_file() {
-                    if let Some(slug) = name.strip_suffix(".hmi.json") {
-                        out.push(if prefix.is_empty() {
-                            slug.to_string()
-                        } else {
-                            format!("{prefix}/{slug}")
-                        });
-                    }
-                }
-            }
-            Ok(())
-        }
-        walk(&root, "", 0, &mut out)?;
-        out.sort();
-        Ok(out)
-    }
-
-    fn hmi_file(&self, path: &str) -> PathBuf {
-        self.root.join("hmi").join(format!("{path}.hmi.json"))
-    }
-
-    /// Parse the screen at `path`. `HmiNotFound` when the file is absent;
-    /// `HmiCorrupt` when it exists but fails JSON parse (the editor shows
-    /// it — same philosophy as POU files that fail to parse).
-    pub fn read_hmi(&self, path: &str) -> Result<crate::hmi::HmiDoc, StoreError> {
-        validate_path(path)?;
-        let file = self.hmi_file(path);
-        reject_project_symlinks(&self.root, &file)?;
-        if !file.exists() {
-            return Err(StoreError::HmiNotFound(path.into()));
-        }
-        let raw = fs::read_to_string(&file)?;
-        serde_json::from_str(&raw).map_err(|e| StoreError::HmiCorrupt(path.into(), e.to_string()))
-    }
-
-    /// Create a fresh empty screen. `AlreadyExists` if the slug is taken.
-    pub fn create_hmi(&self, path: &str, title: &str) -> Result<crate::hmi::HmiDoc, StoreError> {
-        validate_path(path)?;
-        let file = self.hmi_file(path);
-        reject_project_symlinks(&self.root, &file)?;
-        if file.exists() {
-            return Err(StoreError::AlreadyExists(path.into()));
-        }
-        let doc = crate::hmi::empty_hmi(title);
-        self.write_hmi(path, &doc)?;
-        Ok(doc)
-    }
-
-    /// Serialize + write the screen through [`write_atomic`], like every
-    /// other project file — a crash mid-save must not corrupt a screen.
-    pub fn write_hmi(&self, path: &str, doc: &crate::hmi::HmiDoc) -> Result<(), StoreError> {
-        validate_path(path)?;
-        let file = self.hmi_file(path);
-        reject_project_symlinks(&self.root, &file)?;
-        if let Some(parent) = file.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_string_pretty(doc)
-            .map_err(|e| StoreError::InvalidName(format!("serialize hmi: {e}")))?;
-        write_atomic(&file, json)?;
-        Ok(())
-    }
-
-    pub fn delete_hmi(&self, path: &str) -> Result<(), StoreError> {
-        validate_path(path)?;
-        let file = self.hmi_file(path);
-        reject_project_symlinks(&self.root, &file)?;
-        if !file.exists() {
-            return Err(StoreError::HmiNotFound(path.into()));
-        }
-        fs::remove_file(file)?;
-        Ok(())
-    }
-
     pub fn list_pou_paths(&self) -> Result<Vec<String>, StoreError> {
         let _guard = library_transaction::read_guard(&self.root)?;
         self.list_pou_paths_unlocked()
@@ -372,32 +382,6 @@ impl ProjectStore {
         Ok(out)
     }
 
-    /// Locate the on-disk file for a POU slug, returning both the path
-    /// and the language detected from its extension. We probe `.st`
-    /// first (the common case) then `.ld.json`. When graphical languages
-    /// expand we add more probes here — one source of truth for the
-    /// "slug → file" mapping.
-    pub fn pou_file_path(&self, slug: &str) -> Option<(PathBuf, PouLanguage)> {
-        let dir = self.root.join("pous");
-        let st = dir.join(format!("{slug}.st"));
-        if st.exists() {
-            return Some((st, PouLanguage::St));
-        }
-        let ld = dir.join(format!("{slug}.ld.json"));
-        if ld.exists() {
-            return Some((ld, PouLanguage::Ld));
-        }
-        let fbd = dir.join(format!("{slug}.fbd.json"));
-        if fbd.exists() {
-            return Some((fbd, PouLanguage::Fbd));
-        }
-        let sfc = dir.join(format!("{slug}.sfc.json"));
-        if sfc.exists() {
-            return Some((sfc, PouLanguage::Sfc));
-        }
-        None
-    }
-
     /// Read a complete set of POU inputs before parsing or compiling. A
     /// clone of the store and a separate process use the same project lock.
     pub fn read_pous(&self) -> Result<Vec<PouFileSource>, StoreError> {
@@ -406,9 +390,10 @@ impl ProjectStore {
     }
 
     fn read_pous_unlocked(&self) -> Result<Vec<PouFileSource>, StoreError> {
+        let mut reader = PouReader::new(self);
         self.list_pou_paths_unlocked()?
             .iter()
-            .map(|path| self.read_pou_unlocked(path))
+            .map(|path| reader.read(path))
             .collect()
     }
 
@@ -420,30 +405,27 @@ impl ProjectStore {
         primary: Option<&str>,
     ) -> Result<(Option<PouFileSource>, Vec<PouFileSource>), StoreError> {
         let _guard = library_transaction::read_guard(&self.root)?;
-        let own = primary
-            .map(|path| self.read_pou_unlocked(path))
-            .transpose()?;
-        let siblings = self
-            .list_pou_paths_unlocked()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|path| Some(path.as_str()) != primary)
-            .filter_map(|path| self.read_pou_unlocked(&path).ok())
-            .collect();
-        Ok((own, siblings))
+        self.read_pou_context_unlocked(primary)
     }
 
-    fn read_pou_unlocked(&self, path: &str) -> Result<PouFileSource, StoreError> {
-        validate_path(path)?;
-        let (file, language) = self
-            .pou_file_path(path)
-            .ok_or_else(|| StoreError::PouNotFound(path.into()))?;
-        reject_project_symlinks(&self.root, &file)?;
-        Ok(PouFileSource {
-            path: path.into(),
-            source: fs::read_to_string(file)?,
-            language,
-        })
+    fn read_pou_context_unlocked(
+        &self,
+        primary: Option<&str>,
+    ) -> Result<(Option<PouFileSource>, Vec<PouFileSource>), StoreError> {
+        let mut reader = PouReader::new(self);
+        let own = primary.map(|path| reader.read(path)).transpose()?;
+        let mut siblings = Vec::new();
+        for path in self.list_pou_paths_unlocked()? {
+            if primary == Some(&path) {
+                continue;
+            }
+            match reader.read(&path) {
+                Ok(pou) => siblings.push(pou),
+                Err(err @ StoreError::SourceLimit(_)) => return Err(err),
+                Err(_) => continue,
+            }
+        }
+        Ok((own, siblings))
     }
 
     /// A single file read can hold the same guard across content and
@@ -463,7 +445,7 @@ impl ProjectStore {
     }
 
     pub fn read_pou_source(&self, path: &str) -> Result<String, StoreError> {
-        self.with_pou_file(path, |file, _| Ok(fs::read_to_string(file)?))
+        self.with_pou_file(path, |file, _| DocumentFile::read(file)?.pou(path))
     }
 
     pub fn pou_file_language(&self, path: &str) -> Result<PouLanguage, StoreError> {
@@ -476,68 +458,38 @@ impl ProjectStore {
     /// in-flight UI state. Creating a new POU of a different language
     /// is `create_pou_file`.
     pub fn write_pou_source(&self, path: &str, source: &str) -> Result<(), StoreError> {
-        validate_path(path)?;
-        let (file, _lang) = match self.pou_file_path(path) {
-            Some(pair) => pair,
-            None => {
-                // First write of a freshly-named POU — fall back to
-                // `.st`. New non-ST POUs come through `create_pou_file`
-                // which sets the extension explicitly.
-                let p = self.root.join("pous").join(format!("{path}.st"));
-                (p, PouLanguage::St)
-            }
-        };
-        reject_project_symlinks(&self.root, &file)?;
-        if let Some(parent) = file.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        write_atomic(file, source)?;
-        Ok(())
+        self.save_document(Document::Pou(path, source), None)
+            .map(|_| ())
     }
 
     /// Create a new POU file with a single declaration of `type_` in
     /// `language`. Returns the seeded source.
     ///
-    /// Supported languages: ST and LD. Others (FBD / SFC / IL / CFC)
-    /// still error out cleanly so the UI can surface a "coming soon"
-    /// message rather than silently writing a file the bridge can't
-    /// compile.
     pub fn create_pou_file(
         &self,
         path: &str,
         type_: PouType,
         language: PouLanguage,
-    ) -> Result<String, StoreError> {
+    ) -> Result<(String, DocumentVersion), StoreError> {
+        let _guard = library_transaction::try_write_guard(&self.root)?;
         validate_path(path)?;
         if self.pou_file_path(path).is_some() {
             return Err(StoreError::AlreadyExists(path.into()));
         }
         let leaf = leaf_segment(path);
-        let (file, source) = match language {
-            PouLanguage::St => (
-                self.root.join("pous").join(format!("{path}.st")),
-                template_for(leaf, type_),
-            ),
-            PouLanguage::Ld => (
-                self.root.join("pous").join(format!("{path}.ld.json")),
-                template_for_ld(leaf, type_),
-            ),
-            PouLanguage::Fbd => (
-                self.root.join("pous").join(format!("{path}.fbd.json")),
-                template_for_fbd(leaf, type_),
-            ),
-            PouLanguage::Sfc => (
-                self.root.join("pous").join(format!("{path}.sfc.json")),
-                template_for_sfc(leaf, type_),
-            ),
+        let file = self.pou_path(path, language);
+        let source = match language {
+            PouLanguage::St => template_for(leaf, type_),
+            PouLanguage::Ld => template_for_ld(leaf, type_),
+            PouLanguage::Fbd => template_for_fbd(leaf, type_),
+            PouLanguage::Sfc => template_for_sfc(leaf, type_),
         };
-        reject_project_symlinks(&self.root, &file)?;
-        fs::create_dir_all(file.parent().unwrap())?;
-        write_atomic(&file, &source)?;
-        Ok(source)
+        let revision = self.insert_unlocked(file, &source)?;
+        Ok((source, revision))
     }
 
     pub fn delete_pou_file(&self, path: &str) -> Result<(), StoreError> {
+        let _guard = library_transaction::try_write_guard(&self.root)?;
         validate_path(path)?;
         let (file, _lang) = self
             .pou_file_path(path)
@@ -629,7 +581,7 @@ impl ProjectStore {
     }
 
     fn read_manifest_table(&self) -> Result<toml::Table, StoreError> {
-        let text = fs::read_to_string(self.root.join("project.toml"))?;
+        let text = SourceReader::default().read(&self.root.join("project.toml"))?;
         Ok(toml::from_str(&text)?)
     }
 
@@ -642,73 +594,51 @@ impl ProjectStore {
         }
         reject_project_symlinks(&self.root, &root)?;
         let mut out = Vec::new();
-        walk_files(&root, "", "toml", 0, &mut |rel, text| {
-            let mut device: Device = toml::from_str(&text)?;
-            // Honour the on-disk location as the canonical name. Old single-
-            // segment files keep their existing name (rel == device.name);
-            // nested files get the folder-qualified path so iomap mapping
-            // can target the right device unambiguously.
-            device.name = rel.to_string();
-            out.push(device);
-            Ok(())
-        })?;
+        walk_files(
+            &mut SourceReader::default(),
+            &root,
+            "",
+            "toml",
+            0,
+            &mut |rel, text| {
+                let mut device: Device = toml::from_str(&text)?;
+                // Honour the on-disk location as the canonical name. Old single-
+                // segment files keep their existing name (rel == device.name);
+                // nested files get the folder-qualified path so iomap mapping
+                // can target the right device unambiguously.
+                device.name = rel.to_string();
+                out.push(device);
+                Ok(())
+            },
+        )?;
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
     }
 
     pub fn read_device(&self, name: &str) -> Result<Device, StoreError> {
-        validate_path(name)?;
-        let path = self.root.join("devices").join(format!("{name}.toml"));
-        reject_project_symlinks(&self.root, &path)?;
-        if !path.exists() {
-            return Err(StoreError::DeviceNotFound(name.into()));
-        }
-        let text = fs::read_to_string(&path)?;
-        let mut device: Device = toml::from_str(&text)?;
-        device.name = name.into();
-        Ok(device)
+        DocumentFile::read(&self.document_path("devices", name)?)?.device(name)
     }
 
     pub fn write_device(&self, device: &Device) -> Result<(), StoreError> {
-        validate_path(&device.name)?;
-        let leaf_name = leaf_segment(&device.name).to_string();
-        let path = self
-            .root
-            .join("devices")
-            .join(format!("{}.toml", device.name));
-        reject_project_symlinks(&self.root, &path)?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        // Serialised form stores just the leaf — the folder path is implicit
-        // from the file location, and double-encoding it would confuse old
-        // top-level loaders. The list/read paths overwrite `name` with the
-        // full path again.
-        let on_disk = Device {
-            name: leaf_name,
-            config: device.config.clone(),
-        };
-        write_atomic(path, toml::to_string_pretty(&on_disk)?)?;
-        Ok(())
+        self.save_document(Document::Device(device), None)
+            .map(|_| ())
     }
 
-    pub fn create_device(&self, name: &str, protocol: Protocol) -> Result<Device, StoreError> {
-        validate_path(name)?;
-        let path = self.root.join("devices").join(format!("{name}.toml"));
-        reject_project_symlinks(&self.root, &path)?;
-        if path.exists() {
-            return Err(StoreError::AlreadyExists(name.into()));
-        }
-        let config = default_config_for(protocol);
+    pub fn create_device(
+        &self,
+        name: &str,
+        protocol: Protocol,
+    ) -> Result<(Device, DocumentVersion), StoreError> {
         let device = Device {
             name: name.into(),
-            config,
+            config: default_config_for(protocol),
         };
-        self.write_device(&device)?;
-        Ok(device)
+        let revision = self.insert_document(Document::Device(&device))?;
+        Ok((device, revision))
     }
 
     pub fn delete_device(&self, name: &str) -> Result<(), StoreError> {
+        let _guard = library_transaction::try_write_guard(&self.root)?;
         validate_path(name)?;
         let path = self.root.join("devices").join(format!("{name}.toml"));
         reject_project_symlinks(&self.root, &path)?;
@@ -732,56 +662,38 @@ impl ProjectStore {
         }
         reject_project_symlinks(&self.root, &root)?;
         let mut out = Vec::new();
-        walk_files(&root, "", "toml", 0, &mut |rel, text| {
-            let mut edge: Edge = toml::from_str(&text)?;
-            edge.name = rel.to_string();
-            validate_edge_target(&edge)?;
-            out.push(edge);
-            Ok(())
-        })?;
+        walk_files(
+            &mut SourceReader::default(),
+            &root,
+            "",
+            "toml",
+            0,
+            &mut |rel, text| {
+                let mut edge: Edge = toml::from_str(&text)?;
+                edge.name = rel.to_string();
+                validate_edge_target(&edge)?;
+                out.push(edge);
+                Ok(())
+            },
+        )?;
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
     }
 
     pub fn read_edge(&self, name: &str) -> Result<Edge, StoreError> {
-        validate_path(name)?;
-        let path = self.root.join("edges").join(format!("{name}.toml"));
-        reject_project_symlinks(&self.root, &path)?;
-        if !path.exists() {
-            return Err(StoreError::EdgeNotFound(name.into()));
-        }
-        let text = fs::read_to_string(&path)?;
-        let mut edge: Edge = toml::from_str(&text)?;
-        edge.name = name.into();
-        validate_edge_target(&edge)?;
-        Ok(edge)
+        DocumentFile::read(&self.document_path("edges", name)?)?.edge(name)
     }
 
     pub fn write_edge(&self, edge: &Edge) -> Result<(), StoreError> {
-        validate_path(&edge.name)?;
-        validate_edge_target(edge)?;
-        let leaf_name = leaf_segment(&edge.name).to_string();
-        let path = self.root.join("edges").join(format!("{}.toml", edge.name));
-        reject_project_symlinks(&self.root, &path)?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let on_disk = Edge {
-            name: leaf_name,
-            ..edge.clone()
-        };
-        write_atomic(path, toml::to_string_pretty(&on_disk)?)?;
-        Ok(())
+        self.save_document(Document::Edge(edge), None).map(|_| ())
     }
 
-    pub fn create_edge(&self, name: &str, host: &str) -> Result<Edge, StoreError> {
+    pub fn create_edge(
+        &self,
+        name: &str,
+        host: &str,
+    ) -> Result<(Edge, DocumentVersion), StoreError> {
         validate_path(name)?;
-        validate_ssh_target("host", host, false)?;
-        let path = self.root.join("edges").join(format!("{name}.toml"));
-        reject_project_symlinks(&self.root, &path)?;
-        if path.exists() {
-            return Err(StoreError::AlreadyExists(name.into()));
-        }
         let edge = Edge {
             name: name.into(),
             host: host.into(),
@@ -791,11 +703,12 @@ impl ProjectStore {
             runtime_port: 13001,
             notes: String::new(),
         };
-        self.write_edge(&edge)?;
-        Ok(edge)
+        let revision = self.insert_document(Document::Edge(&edge))?;
+        Ok((edge, revision))
     }
 
     pub fn delete_edge(&self, name: &str) -> Result<(), StoreError> {
+        let _guard = library_transaction::try_write_guard(&self.root)?;
         validate_path(name)?;
         let path = self.root.join("edges").join(format!("{name}.toml"));
         reject_project_symlinks(&self.root, &path)?;
@@ -832,6 +745,7 @@ impl ProjectStore {
     }
 
     fn create_folder(&self, subdir: &str, path: &str) -> Result<(), StoreError> {
+        let _guard = library_transaction::try_write_guard(&self.root)?;
         validate_path(path)?;
         let dir = self.root.join(subdir).join(path);
         reject_project_symlinks(&self.root, &dir)?;
@@ -855,6 +769,7 @@ impl ProjectStore {
     /// alike should delete contents explicitly first so an accidental
     /// recursive wipe isn't possible via a single API call.
     fn delete_folder(&self, subdir: &str, path: &str) -> Result<(), StoreError> {
+        let _guard = library_transaction::try_write_guard(&self.root)?;
         validate_path(path)?;
         let dir = self.root.join(subdir).join(path);
         reject_project_symlinks(&self.root, &dir)?;
@@ -872,20 +787,11 @@ impl ProjectStore {
     // ---------------- IO Mapping ----------------
 
     pub fn read_iomap(&self) -> Result<IoMap, StoreError> {
-        let path = self.root.join("iomap.toml");
-        reject_project_symlinks(&self.root, &path)?;
-        if !path.exists() {
-            return Ok(IoMap::default());
-        }
-        let text = fs::read_to_string(&path)?;
-        Ok(toml::from_str(&text)?)
+        DocumentFile::read(&self.document_path("iomap", "")?)?.iomap()
     }
 
     pub fn write_iomap(&self, iomap: &IoMap) -> Result<(), StoreError> {
-        let path = self.root.join("iomap.toml");
-        reject_project_symlinks(&self.root, &path)?;
-        write_atomic(path, toml::to_string_pretty(iomap)?)?;
-        Ok(())
+        self.save_document(Document::IoMap(iomap), None).map(|_| ())
     }
 
     // ---------------- Tasks (project-level scheduling) ----------------
@@ -894,20 +800,11 @@ impl ProjectStore {
     /// distinction matters: a fresh open of an old project needs to know
     /// the file is missing so it can offer migration.
     pub fn read_tasks(&self) -> Result<Option<Tasks>, StoreError> {
-        let path = self.root.join("tasks.toml");
-        reject_project_symlinks(&self.root, &path)?;
-        if !path.exists() {
-            return Ok(None);
-        }
-        let text = fs::read_to_string(&path)?;
-        Ok(Some(toml::from_str(&text)?))
+        DocumentFile::read(&self.document_path("tasks", "")?)?.tasks()
     }
 
     pub fn write_tasks(&self, tasks: &Tasks) -> Result<(), StoreError> {
-        let path = self.root.join("tasks.toml");
-        reject_project_symlinks(&self.root, &path)?;
-        write_atomic(path, toml::to_string_pretty(tasks)?)?;
-        Ok(())
+        self.save_document(Document::Tasks(tasks), None).map(|_| ())
     }
 
     // ---------------- Alarms (alarms.toml) ----------------
@@ -915,23 +812,12 @@ impl ProjectStore {
     /// Read alarms.toml. Missing file = no alarms configured (the
     /// default for projects that haven't authored any yet).
     pub fn read_alarms(&self) -> Result<crate::types::AlarmConfig, StoreError> {
-        let path = self.root.join("alarms.toml");
-        reject_project_symlinks(&self.root, &path)?;
-        if !path.exists() {
-            return Ok(crate::types::AlarmConfig::default());
-        }
-        let text = fs::read_to_string(&path)?;
-        let config: crate::types::AlarmConfig = toml::from_str(&text)?;
-        validate_alarm_ids(&config)?;
-        Ok(config)
+        DocumentFile::read(&self.document_path("alarms", "")?)?.alarms()
     }
 
     pub fn write_alarms(&self, alarms: &crate::types::AlarmConfig) -> Result<(), StoreError> {
-        validate_alarm_ids(alarms)?;
-        let path = self.root.join("alarms.toml");
-        reject_project_symlinks(&self.root, &path)?;
-        write_atomic(path, toml::to_string_pretty(alarms)?)?;
-        Ok(())
+        self.save_document(Document::Alarms(alarms), None)
+            .map(|_| ())
     }
 
     // ---------------- Northbound (northbound.toml) ----------------
@@ -939,23 +825,15 @@ impl ProjectStore {
     /// Read northbound.toml. Missing file = northbound disabled (the
     /// common case for projects that don't publish to a platform).
     pub fn read_northbound(&self) -> Result<crate::types::NorthboundConfig, StoreError> {
-        let path = self.root.join("northbound.toml");
-        reject_project_symlinks(&self.root, &path)?;
-        if !path.exists() {
-            return Ok(crate::types::NorthboundConfig::default());
-        }
-        let text = fs::read_to_string(&path)?;
-        Ok(toml::from_str(&text)?)
+        DocumentFile::read(&self.document_path("northbound", "")?)?.northbound()
     }
 
     pub fn write_northbound(
         &self,
         config: &crate::types::NorthboundConfig,
     ) -> Result<(), StoreError> {
-        let path = self.root.join("northbound.toml");
-        reject_project_symlinks(&self.root, &path)?;
-        write_atomic(path, toml::to_string_pretty(config)?)?;
-        Ok(())
+        self.save_document(Document::Northbound(config), None)
+            .map(|_| ())
     }
 
     /// Auto-migrate an old project from per-POU inline CONFIGURATION to a
@@ -983,8 +861,9 @@ impl ProjectStore {
         let mut seen_task_names = std::collections::HashSet::<String>::new();
         let mut seen_instance_names = std::collections::HashSet::<String>::new();
 
+        let mut reader = PouReader::new(self);
         for path in &pou_paths {
-            let pou = self.read_pou_unlocked(path)?;
+            let pou = reader.read(path)?;
             if pou.language != PouLanguage::St {
                 continue;
             }
@@ -1025,10 +904,10 @@ impl ProjectStore {
         let result = Tasks { tasks, programs };
         // Persist tasks.toml BEFORE stripping inline CONFIGURATION blocks so a
         // crash or failed write never leaves the project with neither.
-        self.write_tasks(&result)?;
+        self.save_unlocked(Document::Tasks(&result), None)?;
         let mut stripped: Vec<String> = Vec::with_capacity(pending_strips.len());
         for (path, stripped_source) in pending_strips {
-            self.write_pou_source(&path, &stripped_source)?;
+            self.save_unlocked(Document::Pou(&path, &stripped_source), None)?;
             stripped.push(path);
         }
         Ok(MigrationReport::Migrated {
@@ -1590,15 +1469,7 @@ fn walk_pou_paths(
         if !ftype.is_file() {
             continue;
         }
-        let slug_stem = if let Some(s) = name.strip_suffix(".ld.json") {
-            s
-        } else if let Some(s) = name.strip_suffix(".fbd.json") {
-            s
-        } else if let Some(s) = name.strip_suffix(".sfc.json") {
-            s
-        } else if let Some(s) = name.strip_suffix(".st") {
-            s
-        } else {
+        let Some(slug_stem) = pous::stem(name) else {
             continue;
         };
         let slug = if prefix.is_empty() {
@@ -1606,6 +1477,9 @@ fn walk_pou_paths(
         } else {
             format!("{prefix}/{slug_stem}")
         };
+        if out.len() >= MAX_SOURCE_FILES {
+            return Err(StoreError::SourceLimit("4,096 files"));
+        }
         out.push(slug);
     }
     Ok(())
@@ -1614,6 +1488,7 @@ fn walk_pou_paths(
 /// Recursively walk every file under `root` whose extension matches `ext`,
 /// invoking `cb(rel_path_without_ext, contents)` for each.
 fn walk_files(
+    reader: &mut SourceReader,
     root: &Path,
     prefix: &str,
     ext: &str,
@@ -1648,7 +1523,7 @@ fn walk_files(
             } else {
                 format!("{prefix}/{name}")
             };
-            walk_files(&path, &next_prefix, ext, depth + 1, cb)?;
+            walk_files(reader, &path, &next_prefix, ext, depth + 1, cb)?;
         } else if ftype.is_file() && path.extension().and_then(|s| s.to_str()) == Some(ext) {
             let stem = match path.file_stem().and_then(|s| s.to_str()) {
                 Some(s) => s,
@@ -1659,7 +1534,7 @@ fn walk_files(
             } else {
                 format!("{prefix}/{stem}")
             };
-            let contents = fs::read_to_string(&path)?;
+            let contents = reader.read(&path)?;
             cb(&rel, contents)?;
         }
     }
@@ -1958,7 +1833,7 @@ mod ssh_target_tests {
 
         // The PUT path and the read path are separate doors; both must shut,
         // because edges/*.toml also travels with a shared project.
-        let mut edge = s.create_edge("ok", "grey0").unwrap();
+        let (mut edge, _) = s.create_edge("ok", "grey0").unwrap();
         edge.host = evil.into();
         assert!(s.write_edge(&edge).is_err(), "write_edge must refuse");
 
@@ -1978,7 +1853,7 @@ mod ssh_target_tests {
     fn an_option_shaped_ssh_user_is_refused_too() {
         let dir = tempfile::tempdir().unwrap();
         let s = store(dir.path());
-        let mut edge = s.create_edge("bench", "grey0").unwrap();
+        let (mut edge, _) = s.create_edge("bench", "grey0").unwrap();
         // `user@host` is one argument, so a leading '-' on the user half
         // makes the whole destination option-shaped.
         edge.ssh_user = "-oProxyCommand=id".into();
@@ -2011,13 +1886,13 @@ mod ssh_target_tests {
         .iter()
         .enumerate()
         {
-            let mut e = s.create_edge(&format!("e{i}"), good).expect(good);
+            let (mut e, _) = s.create_edge(&format!("e{i}"), good).expect(good);
             e.ssh_user = "operator".into();
             s.write_edge(&e).expect(good);
             assert_eq!(s.read_edge(&format!("e{i}")).expect(good).host, *good);
         }
         // An empty ssh_user means "let ssh decide" and stays legal.
-        let mut e = s.create_edge("anon", "grey0").unwrap();
+        let (mut e, _) = s.create_edge("anon", "grey0").unwrap();
         e.ssh_user = String::new();
         s.write_edge(&e).unwrap();
     }
@@ -2098,7 +1973,11 @@ mod tests {
             "iomap" => store.write_iomap(&iomap_with(2_000)),
             other => panic!("unknown torn-write target {other}"),
         };
-        println!("WRITE_RETURNED {result:?}");
+        assert!(
+            matches!(&result, Err(StoreError::Io(e)) if e.raw_os_error() == Some(libc::EFBIG)),
+            "expected a file size error writing {which}, got {result:?}"
+        );
+        println!("WRITE_RETURNED EFBIG");
     }
 
     /// A save that dies partway — process killed, disk full, power lost —
@@ -2124,8 +2003,8 @@ mod tests {
         let original_source = store.read_pou_source("main").unwrap();
         store.write_iomap(&iomap_with(12)).unwrap();
 
+        let original_map = fs::read(root.join("iomap.toml")).unwrap();
         let exe = std::env::current_exe().unwrap();
-        let mut children = Vec::new();
         for which in ["pou", "iomap"] {
             let out = std::process::Command::new("/bin/sh")
                 .arg("-c")
@@ -2140,52 +2019,23 @@ mod tests {
                 .env(TORN_FILE_ENV, which)
                 .output()
                 .unwrap();
-            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-            // The injection must actually have happened: the child was
-            // killed, or its write reported the failure.
+            use std::os::unix::process::ExitStatusExt;
             assert!(
-                !out.status.success() || stdout.contains("WRITE_RETURNED Err"),
-                "the size limit did not stop the {which} write: {:?}\n{stdout}",
-                out.status
+                out.status.signal() == Some(libc::SIGXFSZ)
+                    || (out.status.success()
+                        && String::from_utf8_lossy(&out.stdout).contains("WRITE_RETURNED EFBIG")),
+                "the file size limit did not stop the {which} write: {out:?}"
             );
-            children.push(format!("{which}: {:?}", out.status));
         }
 
-        let pous_before = vec!["main".to_string()];
-        let source = store.read_pou_source("main").unwrap();
-        let iomap = store
-            .read_iomap()
-            .map(|m| m.mappings.len())
-            .map_err(|e| e.to_string().lines().next().unwrap_or_default().to_string());
-        let source_report = if source == original_source {
-            "intact".to_string()
-        } else {
-            format!(
-                "{} bytes instead of the original {}, ending {:?}",
-                source.len(),
-                original_source.len(),
-                &source[source.len().saturating_sub(24)..]
-            )
-        };
-        assert!(
-            source == original_source && matches!(iomap, Ok(12)),
-            "a save that did not complete damaged the project —
-               pous/main.st: {source_report}
-               iomap.toml read back as: {iomap:?} (12 mappings were saved)
-               children: {children:?}"
-        );
-        // A killed save can leave its temporary behind; it is a dot-file,
-        // and the project must not pick it up as a POU.
-        let leftovers: Vec<_> = fs::read_dir(root.join("pous"))
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|n| n.ends_with(".tmp"))
-            .collect();
-        assert!(
-            !leftovers.is_empty(),
-            "expected the killed save's temporary to remain"
-        );
-        assert_eq!(store.list_pou_paths().unwrap(), pous_before);
+        assert_eq!(store.read_pou_source("main").unwrap(), original_source);
+        assert_eq!(fs::read(root.join("iomap.toml")).unwrap(), original_map);
+        assert_eq!(store.read_iomap().unwrap().mappings.len(), 12);
+
+        // EFBIG can let cleanup finish before SIGXFSZ terminates the
+        // child. Exercise orphan filtering in both possible outcomes.
+        fs::write(root.join("pous/.main.st.123.0.tmp"), b"PROGRAM partial").unwrap();
+        assert_eq!(store.list_pou_paths().unwrap(), ["main"]);
         ProjectStore::open(root.clone()).expect("project still opens");
     }
 
@@ -2302,7 +2152,7 @@ mod tests {
         // Fresh read sees the tightened policy…
         let fresh = store.read_governance().unwrap();
         assert_eq!(fresh.write_mode, WriteMode::Allowlist);
-        assert_eq!(fresh.rules[0].max, Some(10.0));
+        assert_eq!(fresh.rules[0].max, Some(10.0.into()));
         // …while the cached copy documents why per-run callers must not
         // rely on it.
         assert!(store.governance().is_default());

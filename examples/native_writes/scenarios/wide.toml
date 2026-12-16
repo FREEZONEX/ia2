@@ -1,0 +1,94 @@
+description = "Typed scalar writes preserve every bit and clamp only the requested instance."
+
+[[steps]]
+set = { var = "left.Outside", value = "18446744073709551614" }
+
+[[steps]]
+expect = { var = "left.Outside", op = "eq", value = "18446744073709551614" }
+
+[[steps]]
+expect = { var = "right.Outside", op = "eq", value = 9007199254740993 }
+
+[[steps]]
+set = { var = "right.Low", value = -9223372036854775808 }
+
+[[steps]]
+expect = { var = "right.Low", op = "eq", value = -9223372036854775808 }
+
+[[steps]]
+set = { var = "right.WideFlags", value = "LWORD#16#FFFF_FFFF_FFFF_FFFE" }
+
+[[steps]]
+expect = { var = "right.WideFlags", op = "eq", value = "18446744073709551614" }
+
+[[steps]]
+set = { var = "right.Guarded", value = "ULINT#9007199254740993" }
+
+[[steps]]
+expect = { var = "right.Guarded", op = "eq", value = 9007199254740992 }
+
+[[steps]]
+set = { var = "right.Sample", value = 1.0000000000000002 }
+
+[[steps]]
+expect = { var = "right.Sample", op = "gt", value = 1.0 }
+
+[[steps]]
+set = { var = "right.Sample", value = "LREAL#-2.0000000000000004" }
+
+[[steps]]
+expect = { var = "right.Sample", op = "eq", value = -2.0 }
+
+[[steps]]
+set = { var = "right.Sample", value = "LREAL#-1.25e-1" }
+
+[[steps]]
+expect = { var = "right.Sample", op = "eq", value = -0.125 }
+
+[[steps]]
+set = { var = "right.Delay", value = "LT#1d_2H_3m_4s_5ms_6us_7ns" }
+
+[[steps]]
+expect = { var = "right.Delay", op = "eq", value = 93784005006007 }
+
+[[steps]]
+set = { var = "left.ExactCeiling", value = "18446744073709551615" }
+
+[[steps]]
+expect = { var = "left.ExactCeiling", op = "eq", value = 9007199254740995 }
+
+[[steps]]
+set = { var = "left.LotId", value = 0 }
+
+[[steps]]
+expect = { var = "left.LotId", op = "eq", value = 9007199254740993 }
+
+[[steps]]
+set = { var = "left.LotId", value = "18446744073709551615" }
+
+[[steps]]
+expect = { var = "left.LotId", op = "eq", value = "18446744073709551614" }
+
+[[steps]]
+set = { var = "left.SignedPoint", value = -9223372036854775808 }
+
+[[steps]]
+expect = { var = "left.SignedPoint", op = "eq", value = -9007199254740995 }
+
+[[steps]]
+set = { var = "left.SignedPoint", value = 0 }
+
+[[steps]]
+expect = { var = "left.SignedPoint", op = "eq", value = -9007199254740993 }
+
+[[steps]]
+set = { var = "left.FloatLimit", value = 0.0 }
+
+[[steps]]
+expect = { var = "left.FloatLimit", op = "eq", value = 9007199254740994.0 }
+
+[[steps]]
+set = { var = "left.FloatLimit", value = 1.0e30 }
+
+[[steps]]
+expect = { var = "left.FloatLimit", op = "eq", value = 9007199254740994.0 }

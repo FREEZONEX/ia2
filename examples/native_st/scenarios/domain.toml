@@ -1,0 +1,29 @@
+description = "Reference access, input defaults and subranges match across calls and whole-array copies."
+
+[[steps]]
+expect = { var = "withDefault", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "withArgument", op = "eq", value = 5 }
+
+[[steps]]
+set = { var = "raw", value = 15 }
+
+[[steps]]
+expect = { var = "withArgument", op = "eq", value = 20 }
+
+[[steps]]
+expect = { var = "withDefault", op = "eq", value = 17 }
+
+[[steps]]
+expect = { var = "initialLevel", op = "eq", value = 15 }
+
+[[steps]]
+expect = { var = "finalLevel", op = "eq", value = 20 }
+
+# A narrow cast before checking the domain would change 65537 to 1.
+[[steps]]
+set = { var = "raw", value = 65537 }
+
+[[steps]]
+expect_fault = { contains = "OutOfRange", within_ms = 2000 }

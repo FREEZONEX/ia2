@@ -73,20 +73,7 @@ impl GearShared {
     /// engage flag accepts Bool or any numeric (nonzero = engaged) so REAL
     /// or INT PLC vars can drive it too.
     pub fn write(&self, param: GearParam, value: &ChannelValue) {
-        let as_f64 = match *value {
-            ChannelValue::Bool(b) => {
-                if b {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
-            ChannelValue::U16(v) => v as f64,
-            ChannelValue::U32(v) => v as f64,
-            ChannelValue::I32(v) => v as f64,
-            ChannelValue::Real(v) => v as f64,
-            ChannelValue::F64(v) => v,
-        };
+        let as_f64 = value.to_f64();
         // Reject non-finite values at the door for ALL params (including
         // Engage/RatioApply, where `NaN != 0.0` would otherwise evaluate true
         // and unexpectedly engage motion).
@@ -437,7 +424,12 @@ impl GearEngine {
     }
 
     /// Publish engine state and encode the held target for the wire.
-    fn emit(&self) -> i32 {
+    fn emit(&mut self) -> i32 {
+        // The tick that clamps travel or rejects non-finite motion
+        // already holds the follower. Report disengagement on that tick.
+        if self.trip {
+            self.was_engaged = false;
+        }
         self.shared
             .engaged_fb
             .store(self.was_engaged, Ordering::Relaxed);
@@ -475,6 +467,12 @@ impl GearRouting {
 
     pub fn write(&self, channel: &str, value: &ChannelValue) -> Option<Result<(), IoError>> {
         self.writes.get(channel).map(|(shared, param)| {
+            if !value.to_f64().is_finite() {
+                return Err(IoError::TypeMismatch {
+                    channel: channel.into(),
+                    value: *value,
+                });
+            }
             shared.write(*param, value);
             Ok(())
         })

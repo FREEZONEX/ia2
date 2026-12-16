@@ -5,12 +5,13 @@
 //! domain semantics. See `MEMORY/principles.md` § "CLI is the headline
 //! agent interface".
 //!
-//!   Meta-primitives (any resource, present and future):
-//!     cs ls [path]              enumerate (no arg = kinds overview)
-//!     cs get <path>             read      (POU paths print raw source)
-//!     cs set <path> [--from]    create-or-replace (upsert)
-//!     cs rm  <path>             delete    (trailing `/` = folder)
-//!     cs api <METHOD> <path>    raw escape hatch — full API parity
+//! ```text
+//! cs ls [path]              Enumerate resources or kinds.
+//! cs get <path>             Read a resource or print the POU source.
+//! cs set <path> [--from]    Create or replace a resource.
+//! cs rm  <path>             Delete a resource. A trailing slash names a folder.
+//! cs api <METHOD> <path>    Send an HTTP request.
+//! ```
 //!
 //!   Domain verbs (semantics a generic verb shouldn't blur):
 //!     check · transpile · symbols · run · stop · runtime … ·
@@ -207,13 +208,16 @@ pub(crate) enum Command {
         /// JSON body file, or `-` for stdin.
         #[arg(long)]
         from: Option<String>,
+        /// Send this document's strong ETag, quoted or @FILE.
+        #[arg(long, value_name = "ETAG")]
+        if_match: Option<String>,
         /// Extra query params, repeatable: `--query tail=500`.
         #[arg(long = "query", value_name = "K=V")]
         query: Vec<String>,
     },
 
-    /// Validate sources. Primary tool for the edit-validate-fix loop —
-    /// cheap (no codegen), call it liberally.
+    /// Check sources offline with the same compiler used by both runtimes.
+    /// The check creates no executable and starts no device connection.
     ///
     /// Targets, mixable:
     ///   * POU files (`pous/*.st`, `motor.ld.json`) — checked TOGETHER,
@@ -236,7 +240,7 @@ pub(crate) enum Command {
     },
 
     /// Show the Structured Text a graphical POU compiles to (LD / FBD /
-    /// SFC are lowered to ST before reaching ironplc). `--with-map`
+    /// SFC are lowered to ST before reaching ia2-st). `--with-map`
     /// adds the line→element source map as JSON.
     Transpile {
         /// Graphical POU (`.ld.json` / `.fbd.json` / `.sfc.json`).
@@ -298,6 +302,9 @@ pub(crate) enum Command {
     Deploy {
         /// Edge name (entry in the open project's edge list).
         name: String,
+        /// Reject a changed destination. Use the edge document's ETag or @FILE.
+        #[arg(long, value_name = "ETAG")]
+        if_match: Option<String>,
     },
 
     /// Quick reachability probe of an edge (ssh + curl). Exit 0 if
@@ -414,7 +421,7 @@ pub(crate) enum RuntimeCmd {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum SimCmd {
-    /// Execute one scenario file against the running server.
+    /// Execute one scenario on the selected server or from a local project.
     Run {
         /// Scenario TOML (see `cs sim run --help` head comment or the
         /// skill's sim reference for the step vocabulary).
@@ -422,7 +429,21 @@ pub(crate) enum SimCmd {
         /// Run one PROGRAM instead of the whole tasks.toml schedule.
         #[arg(long)]
         program: Option<String>,
-        /// Record every polled snapshot to this JSONL file.
+        /// Run in logical time with isolated VMs and optional EtherCAT _sim models.
+        #[arg(long = "virtual", conflicts_with_all = ["keep_running", "no_run"])]
+        virtual_time: bool,
+        /// With --virtual, load this directory locally without contacting a server.
+        #[arg(long, requires = "virtual_time", conflicts_with_all = ["project", "server"])]
+        project_dir: Option<PathBuf>,
+        /// Record named variables at every completed virtual release of their task.
+        #[arg(
+            long,
+            requires = "virtual_time",
+            value_delimiter = ',',
+            value_name = "NAME,..."
+        )]
+        watch: Vec<String>,
+        /// Write live snapshots or virtual --watch rows to a separate regular JSONL file.
         #[arg(long)]
         trace: Option<String>,
         /// Leave the program running after the scenario finishes.
@@ -672,9 +693,17 @@ fn main() {
             method,
             path,
             from,
+            if_match,
             query,
         } => match parse_query(&query).map_err(UsageError::wrap) {
-            Ok(q) => cmd_api(&client, &method, &path, from.as_deref(), &q),
+            Ok(q) => cmd_api(
+                &client,
+                &method,
+                &path,
+                from.as_deref(),
+                &q,
+                if_match.as_deref(),
+            ),
             Err(e) => Err(e),
         },
         Command::Check { targets, explain } => cmd_check_dispatch(&client, &targets, json, explain),
@@ -687,6 +716,9 @@ fn main() {
             scenario,
             program,
             trace,
+            virtual_time,
+            project_dir,
+            watch,
             keep_running,
             no_run,
         }) => cmd_sim_run(
@@ -695,12 +727,15 @@ fn main() {
                 scenario: &scenario,
                 program: program.as_deref(),
                 trace: trace.as_deref(),
+                virtual_time,
+                project_dir: project_dir.as_deref(),
+                watch: &watch,
                 keep_running,
                 no_run,
             },
             json,
         ),
-        Command::Deploy { name } => cmd_deploy(&client, &name, json),
+        Command::Deploy { name, if_match } => cmd_deploy(&client, &name, json, if_match.as_deref()),
         Command::Probe { name } => cmd_probe(&client, &name, json),
         Command::Hmi(HmiCmd::Op {
             path,

@@ -1,0 +1,70 @@
+description = "Calendar arithmetic, negative timestamps and selection with skipped effects"
+
+[[steps]]
+expect = { var = "folded", op = "is_true" }
+
+[[steps]]
+expect = { var = "leapDays", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "negative", op = "is_true" }
+
+[[steps]]
+expect = { var = "previous", op = "is_true" }
+
+[[steps]]
+expect = { var = "combined", op = "is_true" }
+
+[[steps]]
+expect = { var = "elapsedMs", op = "eq", value = -1 }
+
+[[steps]]
+expect = { var = "quotient", op = "eq", value = 7 }
+
+[[steps]]
+expect = { var = "visits", op = "eq", value = 0 }
+
+[[steps]]
+expect = { var = "result", op = "eq", value = -1 }
+
+[[steps]]
+expect = { var = "lengthSeen", op = "eq", value = 3 }
+
+[[steps]]
+set = { var = "offsetMs", value = 0 }
+
+[[steps]]
+expect = { var = "midnight", op = "is_true" }
+
+[[steps]]
+expect = { var = "previous", op = "is_false" }
+
+[[steps]]
+expect = { var = "combined", op = "is_true" }
+
+[[steps]]
+set = { var = "divisor", value = 2 }
+
+[[steps]]
+expect = { var = "quotient", op = "eq", value = 21 }
+
+[[steps]]
+expect = { var = "visits", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "result", op = "eq", value = 99 }
+
+[[steps]]
+expect = { var = "lengthSeen", op = "eq", value = 2 }
+
+[[steps]]
+set = { var = "offsetMs", value = 86400000 }
+
+[[steps]]
+expect = { var = "elapsedMs", op = "eq", value = 86400000 }
+
+[[steps]]
+expect = { var = "midnight", op = "is_true" }
+
+[[steps]]
+expect = { var = "combined", op = "is_true" }

@@ -317,7 +317,7 @@ fn comparisons_exclude_mixed_profiles_and_multiple_parameter_changes() {
 
 #[tokio::test]
 async fn v2_exports_are_scored_or_excluded_by_the_v1_api() {
-    use ironplc_bridge::axis_capture::{
+    use ia2_engine::axis_capture::{
         Capture, Command, EndReason, Exchange, Feedback, InputQuality, PdoField, ReplayImport,
         Scope, SlaveIdentity,
     };
@@ -440,7 +440,7 @@ async fn v2_exports_are_scored_or_excluded_by_the_v1_api() {
     );
 
     let mut reverse = import(true, true);
-    reverse.profile = Some(ironplc_bridge::axis_replay::Profile::Single {
+    reverse.profile = Some(ia2_engine::axis_replay::Profile::Single {
         command_rpm: -5.0,
         steady_slots: 120,
         settle_ns: 1_000_000_000,

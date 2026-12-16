@@ -1,17 +1,26 @@
-//! WebSocket bridge to a per-connection ironplc LSP child process.
+//! WebSocket bridge to a per-connection IA2 LSP child process.
 
+use super::{access, ApiError, ProjectName};
+use crate::{
+    events::{AppEvent, MutationDetail},
+    state::AppState,
+};
+use project::{DocumentVersion, PouLanguage, ProjectStore};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 
 use axum::{
-    extract::ws::{Message, WebSocket, WebSocketUpgrade},
+    extract::{
+        ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade},
+        Query, State,
+    },
     response::IntoResponse,
 };
 use futures_util::{SinkExt, StreamExt as FuturesStreamExt};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::Semaphore;
+use tokio::sync::{broadcast, Semaphore};
 
 /// Maximum concurrent `lsp-launcher` child processes so a reconnect loop or
 /// misbehaving browser cannot exhaust process/memory resources on the PLC host.
@@ -22,6 +31,10 @@ fn lsp_slots() -> &'static Arc<Semaphore> {
     SLOTS.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_LSP_SESSIONS)))
 }
 
+/// A project change is a normal IDE refresh, independent of service
+/// restarts. WebKit maps 1012 to an empty Close, so use an application code.
+const SOURCES_CHANGED: u16 = 4001;
+
 /// Ceiling on one LSP message body from the child. Semantic tokens for a
 /// large POU are measured in kilobytes; 16 MiB is far above anything real and
 /// far below "allocate whatever the stream claims".
@@ -31,11 +44,109 @@ const MAX_LSP_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// arrives, so a child emitting none would grow it without limit.
 const MAX_LSP_HEADER_BYTES: usize = 8 * 1024;
 
-/// Upgrade to WebSocket and bridge to a freshly-spawned ironplc LSP
-/// process. WS frames are LSP JSON-RPC bodies (no Content-Length header);
-/// the proxy adds/strips headers when talking to stdio.
-pub async fn lsp(ws: WebSocketUpgrade) -> impl IntoResponse {
-    ws.on_upgrade(handle_lsp_ws)
+#[derive(serde::Deserialize)]
+pub struct Selection {
+    project: Option<String>,
+}
+
+pub async fn lsp(
+    State(state): State<AppState>,
+    header: ProjectName,
+    Query(query): Query<Selection>,
+    ws: WebSocketUpgrade,
+) -> Result<impl IntoResponse, ApiError> {
+    if let (Some(a), Some(b)) = (header.as_deref(), query.project.as_deref()) {
+        if a != b {
+            return Err(ApiError::BadRequest(
+                "conflicting LSP project selectors".into(),
+            ));
+        }
+    }
+    // A library editor without a selector is deliberately isolated. Never
+    // inject the most recently activated project's sources into that socket.
+    let project = query.project.or(header.0);
+    Ok(ws
+        .max_message_size(MAX_LSP_BODY_BYTES)
+        .max_frame_size(MAX_LSP_BODY_BYTES)
+        .on_upgrade(move |socket| handle_lsp_ws(socket, state, project)))
+}
+
+struct ProjectInput {
+    manifest: Vec<u8>,
+    sources: Vec<String>,
+}
+
+fn project_input(store: &ProjectStore) -> Result<ProjectInput, ApiError> {
+    // Match pouDocumentUri in the IDE, including encodeURIComponent's
+    // punctuation. This path is relative to the project, never the OS.
+    const ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'/')
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'!')
+        .remove(b'~')
+        .remove(b'*')
+        .remove(b'\'')
+        .remove(b'(')
+        .remove(b')');
+    let mut entries = Vec::new();
+    let mut sources = Vec::new();
+    for pou in store.read_pous()? {
+        if pou.language != PouLanguage::St {
+            continue;
+        }
+        let path = percent_encoding::utf8_percent_encode(&pou.path, ESCAPE);
+        let uri = format!("file:///{path}.st");
+        if uri.len() > 8192 {
+            return Err(ApiError::PayloadTooLarge("LSP URI too long".into()));
+        }
+        let etag = DocumentVersion::content_etag(pou.source.as_bytes());
+        entries.push((uri, etag));
+        sources.push(pou.source);
+    }
+    let manifest = serde_json::to_vec(&entries).map_err(|e| ApiError::Internal(e.to_string()))?;
+    if manifest.len() > MAX_LSP_BODY_BYTES {
+        return Err(ApiError::PayloadTooLarge(
+            "LSP source manifest too large".into(),
+        ));
+    }
+    Ok(ProjectInput { manifest, sources })
+}
+
+async fn invalidated(project: Option<String>, mut events: broadcast::Receiver<AppEvent>) {
+    let Some(name) = project else {
+        return std::future::pending().await;
+    };
+    while let Ok(event) = events.recv().await {
+        if let AppEvent::Mutation(change) = event {
+            if change.project == name
+                && matches!(
+                    change.detail,
+                    MutationDetail::PouUpdated { .. }
+                        | MutationDetail::PouCreated { .. }
+                        | MutationDetail::PouDeleted { .. }
+                        | MutationDetail::LibraryImported { .. }
+                        | MutationDetail::LibraryRemoved { .. }
+                        | MutationDetail::ProjectOpened { .. }
+                        | MutationDetail::ProjectClosed
+                        | MutationDetail::ProjectCreated { .. }
+                )
+            {
+                break;
+            }
+        }
+    }
+    // Also restart after broadcast lag. A missed save could change bindings.
+}
+
+async fn write_frame(
+    out: &mut (impl tokio::io::AsyncWrite + Unpin),
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let header = format!("Content-Length: {}\r\n\r\n", bytes.len());
+    out.write_all(header.as_bytes()).await?;
+    out.write_all(bytes).await
 }
 
 fn lsp_launcher_path() -> PathBuf {
@@ -48,22 +159,49 @@ fn lsp_launcher_path() -> PathBuf {
     path
 }
 
-async fn handle_lsp_ws(mut socket: WebSocket) {
+async fn handle_lsp_ws(mut socket: WebSocket, state: AppState, project: Option<String>) {
     let Ok(_permit) = lsp_slots().clone().try_acquire_owned() else {
         tracing::warn!(
             limit = MAX_CONCURRENT_LSP_SESSIONS,
             "refusing LSP websocket: concurrent session ceiling reached"
         );
         let _ = socket
-            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+            .send(Message::Close(Some(CloseFrame {
                 code: 1013, // try again later
                 reason: "too many concurrent LSP sessions".into(),
             })))
             .await;
         return;
     };
+    // Subscribe before reading, closing the change-between-read-and-watch
+    // gap. Neither the project guard nor AppState lives in the child.
+    let events = state.event_tx.subscribe();
+    let closing = state.closing.clone();
+    let snapshot = if let Some(name) = &project {
+        let selector = ProjectName(Some(name.clone()));
+        match access::inspect(state, selector, project_input).await {
+            Ok(input) => Some(input),
+            Err(e) => {
+                tracing::warn!(?e, "cannot read selected LSP project");
+                let _ = socket
+                    .send(Message::Close(Some(CloseFrame {
+                        code: close_code::POLICY,
+                        reason: "selected project sources unavailable".into(),
+                    })))
+                    .await;
+                return;
+            }
+        }
+    } else {
+        drop(state);
+        None
+    };
     let cmd = lsp_launcher_path();
-    let mut child = match Command::new(&cmd)
+    let mut command = Command::new(&cmd);
+    if snapshot.is_some() {
+        command.arg("--project-input");
+    }
+    let mut child = match command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -79,7 +217,7 @@ async fn handle_lsp_ws(mut socket: WebSocket) {
             // rather than a bare disconnect. The editor keeps working
             // either way; diagnostics come from /api/check.
             let _ = socket
-                .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                .send(Message::Close(Some(CloseFrame {
                     code: 1011, // internal error
                     // Close reasons allow only 123 UTF-8 bytes; the full path
                     // is already in the server log and may be arbitrarily long.
@@ -96,31 +234,28 @@ async fn handle_lsp_ws(mut socket: WebSocket) {
     let stdout = child.stdout.take().expect("stdout");
     let (mut ws_tx, mut ws_rx) = FuturesStreamExt::split(socket);
 
-    // WS → child stdin: add LSP Content-Length framing.
-    let to_child = async move {
-        while let Some(msg) = FuturesStreamExt::next(&mut ws_rx).await {
-            let Ok(msg) = msg else { break };
-            let text = match msg {
-                Message::Text(t) => t.to_string(),
-                Message::Close(_) => break,
-                _ => continue,
-            };
-            let body = text.as_bytes();
-            let header = format!("Content-Length: {}\r\n\r\n", body.len());
-            if stdin.write_all(header.as_bytes()).await.is_err() {
-                break;
-            }
-            if stdin.write_all(body).await.is_err() {
-                break;
-            }
-            if stdin.flush().await.is_err() {
-                break;
+    let to_child = async {
+        // Only the bridge writes the prelude. Even an empty snapshot must
+        // precede any initialize packet supplied by the client.
+        if let Some(input) = snapshot {
+            write_frame(&mut stdin, &input.manifest).await?;
+            for text in input.sources {
+                write_frame(&mut stdin, text.as_bytes()).await?;
             }
         }
+        while let Some(Ok(msg)) = FuturesStreamExt::next(&mut ws_rx).await {
+            match msg {
+                Message::Text(t) => write_frame(&mut stdin, t.as_bytes()).await?,
+                Message::Close(_) => return std::io::Result::Ok(true),
+                _ => continue,
+            }
+            stdin.flush().await?;
+        }
+        Ok(false)
     };
 
     // child stdout → WS: strip LSP Content-Length framing.
-    let from_child = async move {
+    let from_child = async {
         let mut reader = BufReader::new(stdout);
         loop {
             match read_lsp_frame(&mut reader).await {
@@ -138,11 +273,33 @@ async fn handle_lsp_ws(mut socket: WebSocket) {
         }
     };
 
-    tokio::select! {
-        _ = to_child => {}
-        _ = from_child => {}
-    }
+    let end = tokio::select! {
+        biased;
+        _ = closing.cancelled() => Some((close_code::AWAY, "server shutting down")),
+        _ = invalidated(project, events) => Some((SOURCES_CHANGED, "project sources changed")),
+        peer = to_child => if matches!(peer, Ok(true)) { None } else { Some((close_code::ERROR, "LSP input ended")) },
+        _ = from_child => Some((close_code::NORMAL, "language service exited")),
+    };
     let _ = child.kill().await;
+    // tungstenite queues the peer's Close reply. Flushing it before
+    // dropping the split socket prevents an abnormal EOF in the editor.
+    let finish = async {
+        if let Some((code, reason)) = end {
+            let close = Message::Close(Some(CloseFrame {
+                code,
+                reason: reason.into(),
+            }));
+            if ws_tx.send(close).await.is_ok() {
+                while let Some(Ok(message)) = FuturesStreamExt::next(&mut ws_rx).await {
+                    if matches!(message, Message::Close(_)) {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = ws_tx.flush().await;
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), finish).await;
 }
 
 /// Read one LSP frame from a child's stdout: headers, then exactly

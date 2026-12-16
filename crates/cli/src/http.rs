@@ -1,4 +1,4 @@
-//! HTTP plumbing shared by every online subcommand: a no-proxy `ureq`
+//! HTTP plumbing shared by every online subcommand: a direct HTTP
 //! agent, JSON/text verb helpers that PRESERVE the server's error body,
 //! the `--project` routing header, and exit-code mapping.
 //!
@@ -11,6 +11,12 @@
 //!   * transport (refused / timeout / DNS) → exit 3
 
 use anyhow::{Context, Result};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Bytes;
+use hyper::{header, Request};
+use hyper_util::client::legacy::{connect::HttpConnector, Client as HttpClient};
+use hyper_util::rt::{TokioExecutor, TokioTimer};
+use std::{sync::OnceLock, time::Duration};
 
 /// Base URL + routing context for one CLI invocation. Built once in
 /// `main` from the global `--server` / `--project` flags and threaded
@@ -19,6 +25,7 @@ use anyhow::{Context, Result};
 pub(crate) struct Client {
     pub server: String,
     pub project: Option<String>,
+    run_id: Option<String>,
 }
 
 /// A failed HTTP call, with everything the agent needs to fix it.
@@ -32,7 +39,7 @@ pub(crate) enum ApiError {
         code: u16,
         body: String,
     },
-    /// No HTTP conversation happened (connection refused, timeout…).
+    /// A complete response was not received. The server may have applied a write.
     Transport {
         method: &'static str,
         url: String,
@@ -60,11 +67,16 @@ impl std::fmt::Display for ApiError {
                 method,
                 url,
                 detail,
-            } => write!(
-                f,
-                "{method} {url}: {detail}\n(is the server running? start it with `ia2-server` \
-                 or `cargo run -p server`)"
-            ),
+            } => {
+                write!(f, "{method} {url}: {detail}")?;
+                if *method != "GET" {
+                    write!(
+                        f,
+                        "\nNo complete receipt. Check the actual state before retrying."
+                    )?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -112,7 +124,28 @@ pub(crate) enum Body<'a> {
 
 impl Client {
     pub fn new(server: String, project: Option<String>) -> Self {
-        Self { server, project }
+        Self {
+            server,
+            project,
+            run_id: None,
+        }
+    }
+
+    /// Limit subsequent observations and commands to the same program.
+    pub fn for_run(&self, response: &serde_json::Value) -> Result<Self> {
+        let id = response
+            .get("run_id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+            .context("no run_id in the server response, refusing unguarded commands")?;
+        Ok(Self {
+            run_id: Some(id.to_owned()),
+            ..self.clone()
+        })
+    }
+
+    pub fn is_scoped(&self) -> bool {
+        self.run_id.is_some()
     }
 
     /// Absolute URL for an API path (`/api/...`).
@@ -125,7 +158,18 @@ impl Client {
     }
 
     pub fn post(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
-        self.request("POST", path, Body::Json(body), None)
+        self.post_as(path, body)
+    }
+
+    /// Decode large structured replies directly. A temporary JSON object
+    /// tree would duplicate every row before deserializing the report.
+    pub fn post_as<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<T> {
+        let (bytes, _) = self.request_bytes("POST", path, Body::Json(body), None, &[])?;
+        decode(&bytes, path)
     }
 
     pub fn delete(&self, path: &str) -> Result<serde_json::Value> {
@@ -158,6 +202,21 @@ impl Client {
             .map(|(body, _)| body)
     }
 
+    /// Optional conditional action. Omission preserves the old raw request.
+    pub fn request_matched(
+        &self,
+        method: &str,
+        path: &str,
+        body: Body<'_>,
+        timeout: Option<std::time::Duration>,
+        if_match: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let version = if_match.map(read_if_match).transpose()?;
+        let condition = version.as_deref().map(|value| ("If-Match", value));
+        self.request_versioned(method, path, body, timeout, condition.as_slice())
+            .map(|(value, _)| value)
+    }
+
     /// Return the version of this specific response, never a shared cache.
     pub fn request_versioned(
         &self,
@@ -167,6 +226,45 @@ impl Client {
         timeout: Option<std::time::Duration>,
         headers: &[(&str, &str)],
     ) -> Result<(serde_json::Value, Option<String>)> {
+        let (bytes, etag) = self.request_bytes(method, path, body, timeout, headers)?;
+        Ok((decode(&bytes, path)?, etag))
+    }
+
+    /// Keep the CLI's pretty rendering for ordinary resources. A checkpoint
+    /// contains both the original file and its decoded values. Validate that
+    /// envelope in place without constructing another copy of every slot.
+    pub fn print_reply(
+        &self,
+        method: &str,
+        path: &str,
+        body: Body<'_>,
+        if_match: Option<&str>,
+        etag_file: Option<&std::path::Path>,
+    ) -> Result<i32> {
+        use std::io::Write;
+        let version = if_match.map(read_if_match).transpose()?;
+        let condition = version.as_deref().map(|value| ("If-Match", value));
+        let (bytes, etag) = self.request_bytes(method, path, body, None, condition.as_slice())?;
+        if checkpoint_export(method, path) {
+            let value: &serde_json::value::RawValue = decode(&bytes, path)?;
+            save_response_etag(etag_file, etag)?;
+            let mut output = std::io::stdout().lock();
+            writeln!(output, "{}", value.get())?;
+            return Ok(0);
+        }
+        let value: serde_json::Value = decode(&bytes, path)?;
+        save_response_etag(etag_file, etag)?;
+        print_json(&value)
+    }
+
+    fn request_bytes(
+        &self,
+        method: &str,
+        path: &str,
+        body: Body<'_>,
+        timeout: Option<Duration>,
+        headers: &[(&str, &str)],
+    ) -> Result<(Bytes, Option<String>)> {
         let url = self.url(path);
         // `method` lives for the whole error's lifetime; leak-free
         // static mapping for the common verbs.
@@ -179,75 +277,100 @@ impl Client {
             other => anyhow::bail!("unsupported HTTP method `{other}`"),
         };
 
-        let mut req = http_agent().request(method_static, &url);
-        if let Some(t) = timeout {
-            req = req.timeout(t);
-        }
+        let mut req = Request::builder().method(method_static).uri(&url);
         if let Some(p) = &self.project {
             let encoded =
                 percent_encoding::utf8_percent_encode(p, percent_encoding::NON_ALPHANUMERIC);
             req = req
-                .set("X-IA2-Project", &encoded.to_string())
-                .set("X-IA2-Project-Encoding", "percent");
+                .header("X-IA2-Project", encoded.to_string())
+                .header("X-IA2-Project-Encoding", "percent");
         }
-        // Attribution convention (ADR-0002): mutating requests carry
-        // their operator's origin so the server's takeover overlay and
-        // the edge's audit ring can tell `cs` apart from unattributed
-        // writers. Inside `cs agent run`, a cs-origin mutating request
-        // also refreshes the session's liveness and the banner stays on
-        // the session label; outside a session the server labels the
-        // action "… — cs (no session)" rather than suppressing it.
-        req = req.set("X-IA2-Origin", "cs");
-        for (key, value) in headers {
-            req = req.set(key, value);
+        // ADR-0002 requires CLI write attribution on both HTTP hosts.
+        if let Some(id) = &self.run_id {
+            req = req.header("X-IA2-Run-Id", id);
         }
-
-        let outcome = match body {
-            Body::None => req.call(),
-            Body::Json(v) => req.set("Content-Type", "application/json").send_json(v),
-            Body::Text(s) => req.set("Content-Type", "text/plain").send_string(s),
-        };
-
-        let resp = match outcome {
-            Ok(resp) => resp,
-            Err(ureq::Error::Status(code, resp)) => {
-                // THE load-bearing line: read the server's error body
-                // instead of discarding it. This is what turns
-                // "HTTP 422" into "missing field `application`".
-                let body = resp.into_string().unwrap_or_default();
-                return Err(ApiError::Status {
-                    method: method_static,
-                    url,
-                    code,
-                    body,
-                }
-                .into());
+        req = req.header("X-IA2-Origin", "cs");
+        for &(key, value) in headers {
+            req = req.header(key, value);
+        }
+        let payload = match body {
+            Body::None => Bytes::new(),
+            Body::Json(v) => {
+                req = req.header(header::CONTENT_TYPE, "application/json");
+                Bytes::from(serde_json::to_vec(v)?)
             }
-            Err(ureq::Error::Transport(t)) => {
-                return Err(ApiError::Transport {
-                    method: method_static,
-                    url,
-                    detail: t.to_string(),
-                }
-                .into());
+            Body::Text(s) => {
+                req = req.header(header::CONTENT_TYPE, "text/plain");
+                Bytes::copy_from_slice(s.as_bytes())
             }
         };
-
-        // 2xx. Most endpoints answer JSON; tolerate empty bodies.
-        let etag = resp
-            .header("ETag")
-            .or_else(|| resp.header("X-IA2-Version"))
+        let request = req
+            .body(Full::new(payload))
+            .context("building HTTP request")?;
+        let response = send(request, timeout.unwrap_or(Duration::from_secs(30))).map_err(|e| {
+            let connecting = e
+                .downcast_ref::<hyper_util::client::legacy::Error>()
+                .is_some_and(|error| error.is_connect());
+            ApiError::Transport {
+                method: method_static,
+                url: url.clone(),
+                detail: if connecting {
+                    format!("{e:#}\n(is the server running?)")
+                } else {
+                    format!("{e:#}")
+                },
+            }
+        })?;
+        let (parts, bytes) = response.into_parts();
+        if !parts.status.is_success() {
+            return Err(ApiError::Status {
+                method: method_static,
+                url,
+                code: parts.status.as_u16(),
+                body: String::from_utf8_lossy(&bytes).into_owned(),
+            }
+            .into());
+        }
+        let etag = parts
+            .headers
+            .get(header::ETAG)
+            .or_else(|| parts.headers.get("X-IA2-Version"))
+            .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        let text = resp
-            .into_string()
-            .with_context(|| format!("reading response from {url}"))?;
-        if text.trim().is_empty() {
-            return Ok((serde_json::Value::Null, etag));
-        }
-        serde_json::from_str(&text)
-            .with_context(|| format!("decoding JSON from {url} (got: {})", truncate(&text, 200)))
-            .map(|body| (body, etag))
+        Ok((bytes, etag))
     }
+}
+
+fn decode<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8], path: &str) -> Result<T> {
+    let text =
+        std::str::from_utf8(bytes).with_context(|| format!("decoding response from {path}"))?;
+    serde_json::from_str(if text.trim().is_empty() { "null" } else { text })
+        .with_context(|| format!("decoding JSON from {path} (got: {})", truncate(text, 200)))
+}
+
+fn checkpoint_export(method: &str, path: &str) -> bool {
+    method == "GET"
+        && matches!(
+            path.split_once('?').map_or(path, |(route, _)| route),
+            "/api/runtime/retain/checkpoint" | "/retain/checkpoint"
+        )
+}
+
+pub(crate) fn save_response_etag(
+    file: Option<&std::path::Path>,
+    etag: Option<String>,
+) -> Result<()> {
+    if let Some(file) = file {
+        let tag = etag.ok_or_else(|| {
+            UsageError::wrap(anyhow::anyhow!(
+                "this resource/server does not provide an ETag"
+            ))
+        })?;
+        write_etag_file(file, &tag)
+            .with_context(|| format!("writing {}", file.display()))
+            .map_err(UsageError::wrap)?;
+    }
+    Ok(())
 }
 
 fn truncate(s: &str, n: usize) -> String {
@@ -264,7 +387,11 @@ fn truncate(s: &str, n: usize) -> String {
 /// Pretty-print a serialisable value as JSON on stdout and return the
 /// clean-success exit code.
 pub(crate) fn print_json<T: serde::Serialize>(v: &T) -> Result<i32> {
-    println!("{}", serde_json::to_string_pretty(v)?);
+    use std::io::{BufWriter, Write};
+    let mut out = BufWriter::with_capacity(64 * 1024, std::io::stdout().lock());
+    serde_json::to_writer_pretty(&mut out, v)?;
+    out.write_all(b"\n")?;
+    out.flush()?;
     Ok(0)
 }
 
@@ -289,7 +416,11 @@ pub(crate) fn read_if_match(argument: &str) -> Result<String> {
         argument.to_owned()
     };
     let value = value.trim();
-    if !value.starts_with('"') || !value.ends_with('"') || value.len() < 2 {
+    if !value
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .is_some_and(|s| s.bytes().all(|b| matches!(b, b'!' | b'#'..=b'~')))
+    {
         return Err(UsageError::wrap(anyhow::anyhow!(
             "--if-match requires a quoted strong ETag from `cs get --etag-file FILE`"
         )));
@@ -328,18 +459,93 @@ pub(crate) fn url_encode(s: &str) -> String {
     out
 }
 
-/// Build a no-proxy ureq Agent. ureq 2.x auto-picks up `HTTP_PROXY` /
-/// `HTTPS_PROXY` env vars at request time, which routes our localhost
-/// API traffic through the user's developer proxy (Clash etc.). An
-/// explicit Agent with no proxy keeps API calls direct.
-pub(crate) fn http_agent() -> &'static ureq::Agent {
-    use std::sync::OnceLock;
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
+/// Share a small connection pool across calls from a command and its
+/// heartbeat. Connect directly to the selected host. No proxy environment,
+/// redirects or transport retries can redirect or duplicate a mutation.
+struct Transport {
+    io: tokio::runtime::Runtime,
+    http: HttpClient<HttpConnector, Full<Bytes>>,
+}
+
+impl Transport {
+    fn new() -> std::io::Result<Self> {
+        let io = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let http = HttpClient::builder(TokioExecutor::new())
+            .pool_timer(TokioTimer::new())
+            .pool_idle_timeout(Duration::from_secs(10))
+            .pool_max_idle_per_host(2)
+            .retry_canceled_requests(false)
+            .build_http();
+        Ok(Self { io, http })
+    }
+}
+
+fn send(request: Request<Full<Bytes>>, deadline: Duration) -> Result<hyper::Response<Bytes>> {
+    static AGENT: OnceLock<std::io::Result<Transport>> = OnceLock::new();
+    // Only successful checkpoint exports carry up to 64 MiB of escaped
+    // JSON plus another structured copy and the receipt.
+    let export = checkpoint_export(request.method().as_str(), request.uri().path());
+    let agent = AGENT
+        .get_or_init(Transport::new)
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("starting HTTP client: {e}"))?;
+    agent.io.block_on(async {
+        tokio::time::timeout(deadline, async {
+            let (parts, stream) = agent.http.request(request).await?.into_parts();
+            let mib = if export && parts.status.is_success() {
+                192
+            } else {
+                32
+            };
+            let body = read_response(stream, mib).await?;
+            Ok(hyper::Response::from_parts(parts, body))
+        })
+        .await
+        .context("HTTP deadline exceeded")?
     })
+}
+
+async fn read_response(stream: hyper::body::Incoming, mib: usize) -> Result<Bytes> {
+    use hyper::body::Body;
+    let limit = mib * 1024 * 1024;
+    let expected = stream.size_hint().exact().unwrap_or_default();
+    if expected > limit as u64 {
+        anyhow::bail!("HTTP response exceeds {mib} MiB");
+    }
+    let mut stream = Limited::new(stream, limit);
+    let mut bytes = Vec::new();
+    while let Some(frame) = stream.frame().await {
+        let frame = frame.map_err(|err| {
+            if err.is::<http_body_util::LengthLimitError>() {
+                anyhow::anyhow!("HTTP response exceeds {mib} MiB")
+            } else {
+                anyhow::anyhow!("reading HTTP response: {err}")
+            }
+        })?;
+        if let Ok(data) = frame.into_data() {
+            if bytes.is_empty() && stream.is_end_stream() {
+                return Ok(data);
+            }
+            if bytes.is_empty() {
+                bytes.try_reserve_exact(expected as usize)?;
+            }
+            bytes.extend_from_slice(&data);
+        }
+    }
+    Ok(bytes.into())
+}
+
+pub(crate) fn heartbeat(server: &str, session: &str, command: Option<&str>, timeout_ms: u64) {
+    let client = Client::new(server.to_owned(), None);
+    let payload = serde_json::json!({ "command": command, "session": session });
+    let _ = client.request(
+        "POST",
+        "/api/agent/heartbeat",
+        Body::Json(&payload),
+        Some(Duration::from_millis(timeout_ms)),
+    );
 }
 
 #[cfg(test)]

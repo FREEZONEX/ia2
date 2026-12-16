@@ -5,7 +5,7 @@
 //! state isn't "operating" and shouldn't trigger the overlay. That rule
 //! lives here and nowhere else.
 
-use crate::http::http_agent;
+use crate::http::heartbeat;
 use crate::{Command, HmiCmd, LibraryCmd, ProjectCmd, RuntimeCmd};
 
 /// Env var holding the active session id between `cs agent enter` and
@@ -50,8 +50,11 @@ pub(crate) fn announce_label(cmd: &Command) -> Option<String> {
 
         Command::Run { .. } => Some("run".into()),
         Command::Stop => Some("stop".into()),
+        Command::Sim(crate::SimCmd::Run {
+            virtual_time: true, ..
+        }) => None,
         Command::Sim(crate::SimCmd::Run { scenario, .. }) => Some(format!("sim run {scenario}")),
-        Command::Deploy { name } => Some(format!("deploy {name}")),
+        Command::Deploy { name, .. } => Some(format!("deploy {name}")),
 
         Command::Hmi(h) => match h {
             HmiCmd::Op { path, .. } => Some(format!("hmi op {path}")),
@@ -96,11 +99,5 @@ pub(crate) fn announce_agent(server: &str, command_label: &str) {
     let session = std::env::var(SESSION_ENV)
         .ok()
         .unwrap_or_else(|| session_id().to_string());
-    let _ = http_agent()
-        .post(&format!("{server}/api/agent/heartbeat"))
-        .timeout(std::time::Duration::from_millis(300))
-        .send_json(serde_json::json!({
-            "command": command_label,
-            "session": session,
-        }));
+    heartbeat(server, &session, Some(command_label), 300);
 }

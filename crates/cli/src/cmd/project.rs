@@ -11,7 +11,7 @@ use crate::http::{print_json, Client};
 
 pub(crate) fn cmd_project_check(path: &Path, json: bool) -> Result<i32> {
     let store = open_project(path)?;
-    let outcome = ironplc_bridge::compile_project(&store);
+    let outcome = ia2_engine::compile_project(&store);
     let (ok, message): (bool, String) = match outcome {
         Ok(_) => (true, "clean".into()),
         Err(e) => (false, format!("{e:#}")),
@@ -23,7 +23,7 @@ pub(crate) fn cmd_project_check(path: &Path, json: bool) -> Result<i32> {
             "project": store.name(),
             "message": message,
         });
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        crate::http::print_json(&value)?;
     } else if ok {
         eprintln!("✓ project {} compiles cleanly", store.name());
     } else {
@@ -56,7 +56,7 @@ pub(crate) fn cmd_project_info(path: &Path, json: bool) -> Result<i32> {
                 "host": &e.host,
             })).collect::<Vec<_>>(),
         });
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        crate::http::print_json(&value)?;
     } else {
         println!("project: {}", store.name());
         println!("root:    {}", store.root().display());
@@ -103,7 +103,7 @@ pub(crate) fn cmd_project_close(client: &Client) -> Result<i32> {
 
 /// Open a project store at `path`. Resolves `.` to the current working
 /// directory so `cs project check` (no args) does the right thing.
-fn open_project(path: &Path) -> Result<ProjectStore> {
+pub(super) fn open_project(path: &Path) -> Result<ProjectStore> {
     let abs = if path.as_os_str() == "." {
         std::env::current_dir().context("resolving current directory")?
     } else {

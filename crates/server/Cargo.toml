@@ -8,24 +8,25 @@ publish.workspace = true
 [dependencies]
 axum.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 parking_lot.workspace = true
 tokio-stream.workspace = true
 futures-util.workspace = true
 tower.workspace = true
 tower-http.workspace = true
 serde = { workspace = true, features = ["rc"] }
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 percent-encoding.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 ts-rs.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
-sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
 clap.workspace = true
 
-ia2-http-guard = { path = "../http-guard" }
-ironplc-bridge = { path = "../ironplc-bridge" }
+ia2-http = { path = "../http" }
+ia2-engine = { path = "../engine" }
 iomap-ethercat = { path = "../iomap-ethercat" }
 project = { path = "../project" }
 iomap-modbus = { path = "../iomap-modbus" }

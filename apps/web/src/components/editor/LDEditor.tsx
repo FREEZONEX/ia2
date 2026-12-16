@@ -1,11 +1,13 @@
 import { Plus, RotateCw } from "@/components/ui/icons"
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useEffectEvent, useMemo, useState } from "react"
+import { describeLd } from "./shared/locations"
 import { DiagnosticsBanner } from "@/components/editor/DiagnosticsBanner"
 import { indexDiagnostics, type DiagnosticKey } from "@/components/editor/shared/diagnostics"
 import { EditorHeader } from "@/components/editor/shared/EditorHeader"
 import {
   ParseErrorView,
   useProgramEditor,
+  type DiagramEditorProps,
   type ParseResult,
 } from "@/components/editor/shared/useProgramEditor"
 import { Button } from "@/components/ui/button"
@@ -15,6 +17,7 @@ import type { LdLocation } from "@/types/generated/LdLocation"
 import {
   addRung,
   addVariable,
+  findFbCall,
   parseProgram,
   removeVariable,
   serializeProgram,
@@ -35,16 +38,9 @@ export function LDEditor({
   readOnly = false,
   className,
   path,
-}: {
-  value: string
-  onChange: (next: string) => void
-  readOnly?: boolean
-  className?: string
-  /** Store slug this buffer came from — keeps the project-aware check
-   *  from double-counting the on-disk copy. */
-  path?: string
-}) {
-  const { parsed, diagnostics, online, commit } =
+  reveal,
+}: DiagramEditorProps) {
+  const { parsed, diagnostics, checkNotice, online, commit } =
     useProgramEditor<LdProgram>({
       value,
       onChange,
@@ -74,6 +70,23 @@ export function LDEditor({
   useEffect(() => {
     setSel(null)
   }, [value])
+
+  const jump = (loc?: LdLocation | null) => {
+    if (!loc || parsed.kind !== "ok") return
+    if (loc.kind === "variable") return setSel({ kind: "variable", name: loc.name })
+    const rungIdx = parsed.program.rungs.findIndex(r => r.id === loc.rung_id)
+    if (rungIdx < 0) return
+    if (loc.kind === "fb_call") {
+      const path = findFbCall(parsed.program.rungs[rungIdx].logic, loc.instance)
+      if (path) return setSel({ kind: "node", rungIdx, path })
+    }
+    setSel(loc.kind === "coil"
+      ? { kind: "coil", rungIdx, coilIdx: loc.coil_index }
+      : { kind: "rung", rungIdx })
+  }
+  // An edit must not replay a jump for a previous revision.
+  const follow = useEffectEvent(jump)
+  useEffect(() => { follow(reveal?.ld_location) }, [reveal])
 
   // Every hook runs before the parse-error return below. Hooks after an
   // early return change the hook count whenever the source flips between
@@ -113,31 +126,12 @@ export function LDEditor({
         }
       />
 
+      {checkNotice}
       {diagnostics.length > 0 && (
         <DiagnosticsBanner
           diagnostics={diagnostics}
-          formatLocation={(d) => describeLocation(d.ld_location)}
-          onJump={(d) => {
-            // Jump to the rung containing the diagnostic. We don't dive
-            // into the LD logic tree yet (that would require a node
-            // path); landing on the rung is enough to show the user
-            // where to look.
-            const loc = d.ld_location
-            if (!loc) return
-            if (loc.kind === "rung") {
-              const i = prog.rungs.findIndex((r) => r.id === loc.rung_id)
-              if (i >= 0) setSel({ kind: "rung", rungIdx: i })
-            } else if (loc.kind === "coil") {
-              const i = prog.rungs.findIndex((r) => r.id === loc.rung_id)
-              if (i >= 0)
-                setSel({ kind: "coil", rungIdx: i, coilIdx: loc.coil_index })
-            } else if (loc.kind === "fb_call") {
-              const i = prog.rungs.findIndex((r) => r.id === loc.rung_id)
-              if (i >= 0) setSel({ kind: "rung", rungIdx: i })
-            } else if (loc.kind === "variable") {
-              setSel({ kind: "variable", name: loc.name })
-            }
-          }}
+          formatLocation={(d) => describeLd(d.ld_location)}
+          onJump={(d) => jump(d.ld_location)}
         />
       )}
 
@@ -203,21 +197,6 @@ function ldDiagnosticKey(d: CheckDiagnostic): DiagnosticKey {
   }
   if (loc.kind === "variable") return { variable: loc.name }
   return null
-}
-
-/** Format an LdLocation for human display. Used in the banner. */
-function describeLocation(loc: LdLocation | null | undefined): string {
-  if (!loc) return "—"
-  switch (loc.kind) {
-    case "rung":
-      return `rung ${loc.rung_id}`
-    case "coil":
-      return `rung ${loc.rung_id} · coil ${loc.coil_index}`
-    case "fb_call":
-      return `rung ${loc.rung_id} · ${loc.instance}(…)`
-    case "variable":
-      return `var ${loc.name}`
-  }
 }
 
 function safeParse(source: string): ParseResult<LdProgram> {

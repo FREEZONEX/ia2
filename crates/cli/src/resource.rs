@@ -39,7 +39,7 @@ pub(crate) const KINDS: &[(&str, &str)] = &[
     ),
     (
         "edges",
-        "deploy targets (+ edges/<n>/probe|status|logs|scan|system|audit|engineering-state)",
+        "deploy targets (+ edges/<n>/probe|status|timing|history[/previous]|logs|scan|system|audit|engineering-state)",
     ),
     ("hmi", "operator screens (JSON docs; see also `cs hmi op`)"),
     ("iomap", "variable ↔ device.channel bindings (one doc)"),
@@ -50,7 +50,7 @@ pub(crate) const KINDS: &[(&str, &str)] = &[
     ("device-catalog", "known-device templates (ls)"),
     (
         "runtime",
-        "runtime/{operations,status,snapshot,forces,history,alarms,alarms-journal,engineering-state}",
+        "runtime/{operations,status,timing,snapshot,forces,history[/previous],alarms,alarms-journal,retain,engineering-state}",
     ),
     ("hmi-symbols", "HMI symbol palette contract (get)"),
 ];
@@ -62,6 +62,8 @@ pub(crate) const KINDS: &[(&str, &str)] = &[
 const EDGE_SUBREADS: &[&str] = &[
     "probe",
     "status",
+    "timing",
+    "history",
     "logs",
     "scan",
     "system",
@@ -293,7 +295,7 @@ pub(crate) fn resolve_get(path: &str) -> Result<Plan> {
             Plan::Get { path: format!("/api/runtime/{joined}"), render: Render::Json }
         }
         "runtime" => match joined.as_str() {
-            "status" | "snapshot" | "forces" | "history" | "alarms" | "alarms-journal"
+            "status" | "timing" | "snapshot" | "forces" | "history" | "history/previous" | "alarms" | "alarms-journal"
             | "retain" | "retain/checkpoint" | "engineering-state" => {
                 Plan::Get {
                     path: format!("/api/runtime/{joined}"),
@@ -301,7 +303,7 @@ pub(crate) fn resolve_get(path: &str) -> Result<Plan> {
                 }
             }
             other => bail!(
-                "`cs get runtime/{other}`: expected runtime/status, snapshot, forces, history, alarms, alarms-journal, retain, retain/checkpoint or engineering-state"
+                "`cs get runtime/{other}`: expected runtime/status, timing, snapshot, forces, history[/previous], alarms, alarms-journal, retain, retain/checkpoint or engineering-state"
             ),
         },
         "pous" => {
@@ -342,9 +344,15 @@ pub(crate) fn resolve_get(path: &str) -> Result<Plan> {
             if rest.is_empty() {
                 bail!("name an edge: `cs get edges/<name>` (list with `cs ls edges`)");
             }
-            let last = rest.last().map(String::as_str).unwrap_or_default();
-            if rest.len() > 1 && EDGE_SUBREADS.contains(&last) {
-                let name = rest[..rest.len() - 1].join("/");
+            let subread = match rest.as_slice() {
+                [prefix @ .., history, previous] if !prefix.is_empty() && history == "history" && previous == "previous" =>
+                    Some((prefix, "history/previous")),
+                [prefix @ .., last] if !prefix.is_empty() && EDGE_SUBREADS.contains(&last.as_str()) =>
+                    Some((prefix, last.as_str())),
+                _ => None,
+            };
+            if let Some((prefix, last)) = subread {
+                let name = prefix.join("/");
                 // `scan` reads the discovery endpoint.
                 let (route, render) = match last {
                     "scan" => ("discover".to_string(), Render::EdgeScan),

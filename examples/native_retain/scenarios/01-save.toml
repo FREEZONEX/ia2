@@ -1,0 +1,59 @@
+description = "Seed two private counters. A same-named public count is intentionally transient."
+
+[[steps]]
+set = { var = "resetBoth", value = true }
+
+[[steps]]
+expect = { var = "idle", op = "is_false" }
+
+[[steps]]
+set = { var = "resetBoth", value = false }
+
+[[steps]]
+expect = { var = "idle", op = "is_true" }
+
+[[steps]]
+set = { var = "leftPulse", value = true }
+
+[[steps]]
+expect = { var = "leftCount", op = "eq", value = 1 }
+
+[[steps]]
+set = { var = "leftPulse", value = false }
+
+[[steps]]
+expect = { var = "idle", op = "is_true" }
+
+[[steps]]
+set = { var = "leftPulse", value = true }
+
+[[steps]]
+expect = { var = "leftCount", op = "eq", value = 2 }
+
+[[steps]]
+set = { var = "rightPulse", value = true }
+
+[[steps]]
+expect = { var = "rightCount", op = "eq", value = 1 }
+
+[[steps]]
+set = { var = "count", value = 888 }
+
+[[steps]]
+expect = { var = "count", op = "eq", value = 888 }
+
+# The reset belongs to this run. Restart must not revive an active pulse.
+[[steps]]
+set = { var = "momentary", value = true, pulse_ms = 60000 }
+
+[[steps]]
+set = { var = "overridden", value = true, pulse_ms = 60000 }
+
+[[steps]]
+set = { var = "overridden", value = true }
+
+[[steps]]
+expect = { var = "momentary", op = "is_true" }
+
+[[steps]]
+expect = { var = "overridden", op = "is_true" }

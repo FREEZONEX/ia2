@@ -4,6 +4,22 @@ A follower servo whose `target_position` is generated **inside the EtherCAT
 cyclic loop**, strictly SYNC0-aligned, by the runtime's gear engine — not in
 the PLC scan plane. Runs under `nic = "_sim"` with **no hardware**.
 
+## Reproduce the trip and reset
+
+Open this project on a matching local server. Keep the explicit `_sim`
+NIC. Run the command in this directory.
+
+```bash
+cs --project eg_gear_incycle sim run scenarios/rearm.toml --virtual --json
+```
+
+The PLC commands −2 counts per bus tick. At tick 10 the model reaches
+−20 counts, latches the trip and clears engagement. Increasing the limit
+leaves the trip in place. The reset requires a low engagement request.
+The run ends at 232 ms with 117 scans and 116 axis updates.
+Use the default clock with `scenarios/channel-contract.toml` to include
+the live watchdog. Neither check measures a physical servo.
+
 ## Why in-cycle
 
 The stock ("A-tier") way to do an electronic gear is to compute the follower

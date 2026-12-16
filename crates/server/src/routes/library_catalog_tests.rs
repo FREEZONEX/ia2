@@ -44,15 +44,10 @@ impl Fixture {
              bit_length = 32\ndata_type = 'DINT'\npdi_byte_offset = 4\n",
         )
         .unwrap();
-        let state = AppState::new(
-            iomap_modbus::DemoSlave::new(),
-            String::new(),
-            Some(registry),
-            None,
-        );
+        let state = AppState::new(Some(registry), None);
         for name in projects {
             let store = project::ProjectStore::create(dir.path().join(name), name).unwrap();
-            state.projects.lock().insert_and_activate(store);
+            state.projects.lock().insert_and_activate(store).unwrap();
         }
         let events = state.event_tx.subscribe();
         let app = Router::new()

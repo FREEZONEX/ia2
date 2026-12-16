@@ -1,12 +1,11 @@
 # Local regression
 
 Use a separate checkout for each validation run. The full gate needs Python
-3.8 or later, the system `ps` on macOS or procps on Linux, the Rust
-toolchain, Node, and the pnpm version declared in `package.json`. Prepare
+3.8 or later, the system `ps` on macOS or procps on Linux, Rust 1.95 or
+newer, Node, and the pnpm version declared in `package.json`. Prepare
 locked dependencies before going offline.
 
 ```sh
-git submodule update --init --recursive
 cargo fetch --locked
 pnpm install --frozen-lockfile
 python3 scripts/offline-regression.py
@@ -15,24 +14,151 @@ python3 scripts/offline-regression.py
 `just ci` invokes the same script. The full suite checks agent adaptation,
 the runner's own fixtures, rustfmt and Clippy. It builds the debug server
 before workspace tests, which generate the Web types and discover the CLI
-and storage integration tests. It then builds the four release binaries,
-type-checks and builds the Web app, runs its tests, and checks the Git diff.
+and storage integration tests. It then builds the four release binaries, exercises the native compiler,
+server and edge on private loopback listeners, type-checks and builds the Web app, runs its tests, and checks the Git diff.
 
 Use `just release-check` or `python3 scripts/offline-regression.py --suite release`
-for release validation on macOS or Linux. It adds the WebKit operator panel,
+for release validation on macOS or Linux. It adds the scan-trace feature tests, the WebKit operator panel,
 engineering workbench, and shared HMI checks to the full suite. Install the
 browser for the locked Playwright version before running the offline gate.
-Both suites build the debug LSP launcher beside the debug server for the
+The release gate builds the debug LSP launcher beside the debug server for the
 engineering editor. Use `--suite browser` to build these debug binaries,
 the runtime and Web assets and run the browser checks and diff check.
 
+Use `--suite native` to build all four release binaries, run real HTTP and CLI
+scenarios and exercise the instrumented scan host. The acceptance script
+uses a temporary HOME, an empty project list and loopback ports assigned by
+the OS. It runs the scenarios in each listed example plus the process
+library scenario, checking after each that the runtime stopped and forces
+are clear. Before starting a project it reads back device configurations
+through `cs ls devices`. The two Modbus fixtures use a private demo listener and a
+reserved port with no listener, respectively. EtherCAT fixtures use only
+`_sim`. Other fixtures have no field devices. The simulated cases include
+a late bus frame, watchdog latching, an unavailable device, an infinite
+loop, and a required checkpoint missing on first start. It checks paused
+and failed checkpoint writes, alarm and mapping admission, cache invalidation,
+command receipts and history recovery. Two additional IDE processes share
+a temporary project. The check compares eight document versions against raw
+file hashes and accepts exactly one writer per pair. A busy project can
+return 503. Retrying the stale edit must then get 412. The same process
+check verifies that creating a project preserves conflicting files.
+Three successive IDE starts verify
+root identity, same-name collisions and recovery of an empty project list.
+A condition true only on scan one must yield both raise and return entries
+on each host with 4,096 configured alarms. Another server starts with an
+occupied demo port. The check verifies that it reports no demo address,
+handles SIGTERM while an SSE client remains connected and saves the last
+acknowledged RETAIN value. An edge runtime with both SSE streams open
+is stopped separately via `POST /stop` and SIGINT. These checks read the
+final checkpoint from the temporary project and confirm clean exit.
+Both hosts pause, apply a plain write and a pulse, then register a force
+without stepping. The final file must preserve the plain write and save
+the pulse as zero even though the force has yet to reach the VM.
+A separate startup check connects one loopback Modbus adapter, holds the
+next one's seed read open (30 s timeout) and watches a third listener.
+On `POST /stop` and SIGTERM it requires the first simulated coil to
+return to zero, no connection to the third listener and prompt exit.
+For each host, a local Modbus peer separately acknowledges the final
+zero, rejects it and withholds its reply. The check observes the actual
+request and socket close. It verifies the edge exit code, the IDE's
+pending and final receipts and their removal on replacement.
+The watchdog check runs a 50 ms task on each host and injects five
+80 ms stalls. A loopback slave records the scan number written to 256
+registers. Its last ordinary value must identify the fourth miss. Every
+address must receive a zero at inhibition and again at shutdown. Repeat
+with `python3 -B scripts/acceptance_watchdog.py target/release/server target/release/ia2-runtime`.
+Both hosts also run with an undrained console pipe. The check fills the
+logging queue with 288 zero-duration injections, verifies visible loss,
+trips the watchdog and confirms the simulated coil returns to zero before
+exit. The edge's in-memory log must still contain the watchdog reason.
+The document checks also serve both UI entries, verify cache and range
+requests, refuse pipes and links in place of files and read repaired
+assets on the same live processes.
+You can repeat just the lifecycle checks with
+`python3 -B scripts/acceptance_shutdown.py target/release/server target/release/ia2-runtime`.
+
 Use `--suite cli` for the real server and CLI sim tests,
 `--suite rust` for workspace tests, and `--suite web` for types, Web
-build and Web tests. The `fmt` and `clippy` suites run only their named
+build and Web tests. To generate only the TypeScript declarations, run
+`cargo test --locked --workspace --lib --bins export_bindings_`.
+The [export tests](https://docs.rs/ts-rs/10.1.0/ts_rs/) run in the crate
+that defines each type. Selecting just the server leaves out types such
+as `CheckDiagnostic` and `FbdBlock` on a clean checkout.
+
+The `fmt` and `clippy` suites run only their named
 check. Prepare dependencies separately for these suites as well. Cargo
 runs offline using the selected checkout's target directory by default.
 Use separate target directories and checkouts for concurrent runs.
 `RUST_TEST_THREADS` can limit test concurrency and appears in the report.
+
+### Two clocks for the same scenario
+
+The [station pulse](../examples/native_writes/scenarios/pulse.toml)
+runs first on the normal clock. During the handover check it also runs
+with `--virtual` while a successor owns the live VMs. The check requires
+the same live run ID, an idle live enable input and exactly 86 private
+invocations through logical time 800 ms. It also rejects a rounded
+integer comparison and a virtual stall request.
+
+The [gear rearm scenario](../examples/eg_gear_incycle/scenarios/rearm.toml)
+also runs with a private logical clock. Its first travel trip occurs after
+ten 2 ms gear ticks. The check requires 117 PLC releases including time zero
+and 116 gear ticks by 232 ms. The default clock still runs both gear
+scenarios, including the original watchdog assertions.
+
+The pulse also runs from a local project directory with an unreachable
+server address. The check compares all 81 HTTP and JSONL samples,
+including nulls for the 200 ms task, exact 64-bit values and WSTRING.
+The run must reject invalid selections and report a full trace buffer.
+
+[Fault scenarios](../examples/native_faults) check the saved versions,
+UTF-16 columns, evaluated operands and the full LD → FBD → SFC → ST
+call order on both clocks. The private edge variant traps on its first
+scan, with operands and no output sample. WebKit checks
+the selected instance, block, action and operator. It also checks draft
+protection and changed files. Repeated virtual requests in one project
+exercise edits with the same file size and modification time, a new
+task period, a changed write policy and a new alarm.
+
+### Linux thread admission
+
+This optional check uses Linux executables built for the container's CPU
+and libc. Run from a staging directory with `scripts/`, `examples/` and
+the Linux server and runtime binaries. The process refuses to occupy thread slots
+outside a disconnected, disposable 20-task container.
+
+```sh
+docker run --rm --network none --pull never --pids-limit 20 --cpus 2 \
+  --memory 1024m -v "$PWD:/source:ro" -w /source python:3.13-slim \
+  python3 -Bu scripts/acceptance_capacity.py target/debug/server target/debug/ia2-runtime
+```
+
+The check first abandons a queued open and verifies that a later compile
+cannot reopen that project. It then varies the remaining thread count
+from zero to three, checking the scan registration, RETAIN writer,
+snapshot publisher and subsequent restart. A separate launch with room
+only for the scanner must refuse the I/O thread before making even the
+first loopback connection. Each restart must advance
+scans and produce a final checkpoint. One further check exhausts the thread
+allowance after an edge has connected to a loopback demo. Before Stop,
+an injected overrun must trip the watchdog, obtain a device acknowledgement
+and reset the simulated coil.
+
+### Adapter timing
+
+Run `python3 -B scripts/bench-failsafe.py --binary target/release/ia2-runtime
+--devices 64` on a quiet host. It creates one temporary project with
+a 50 ms task and one connection per configured Modbus device, all to a
+private loopback simulator. It deliberately injects six 65 ms stalls.
+It requires one zero per connection on the watchdog pass and another
+on Stop. The two Stop latencies end at the first and last request read
+by the simulator. They exclude the reply and process exit. This does
+not measure physical actuation. The watchdog span starts at its first
+observed write and excludes detection.
+
+For large runs, check the process file descriptor limit and leave time
+for the OS to recycle TCP ports between pairs. A missing seed or any
+missing, repeated or unrecognized write invalidates the sample.
 
 ## Evidence
 
@@ -43,8 +169,11 @@ that step's log. `summary.json` records the actual exit codes, UTC+8
 timestamps, ignored or filtered test output, checkout identity, tool
 versions and dependency lock hashes. Use `--base COMMIT` to record a fixed
 comparison base. The diff step checks against this base, or against HEAD
-when no base is available. A dirty run records its Git status and tracked
-diff hash.
+when no base is available. A dirty run records its Git status, the tracked
+diff hash and a second hash that includes non-ignored new files. A temporary
+copy of the index marks those files with [intent to add](https://git-scm.com/docs/git-add#Documentation/git-add.txt---intent-to-add)
+for both the whitespace check and the second hash. The user's staging area
+remains untouched. A change to the checkout identity during the run fails the gate.
 
 A failed step stops the suite and leaves later steps marked `NOT_RUN`.
 SIGINT and SIGTERM stop the active command's private session, including
@@ -52,9 +181,25 @@ the test servers' process groups. The runner sends SIGTERM first and
 escalates to SIGKILL if active processes remain. The interrupted step
 records `FAIL`, its end time, the signal, the command's original exit
 status (or a `status_error`), and the cleanup attempts and outcome.
+Before sending a signal, a failed process listing is retried once.
+Escalation checks current group membership again. If the last poll ran
+out of time, the runner requests one final listing to confirm exit.
 Cleanup passes after the session has no active processes. The runner exits
 130 for SIGINT or 143 for SIGTERM. Each invocation runs the selected suite
 from the start.
+
+## Language service timing
+
+Run `python3 -B scripts/bench-lsp.py target/release/lsp-launcher` from
+the checkout root. Each case starts a private stdio session and verifies
+the URI, revision and error codes of every response. The first number
+includes sending the project, initialization and opening the document.
+After ten warm-up edits the script measures 401 full-text changes, from
+writing the ready frame to receiving the complete diagnostic reply.
+Edits change a value or an unresolved identifier. The workloads include
+the 45-file control library, a dependent caller, a large program and
+1,024 separate zone blocks. Browser rendering and WebSocket transport
+are outside this measurement.
 
 ## CLI integration server
 
@@ -90,6 +235,215 @@ IA2_TEST_SERVER_LOG_DIR="$PWD/target/startup-fault-evidence" \
   cargo test --locked -p ia2-cli --test sim_e2e test_server_fixtures:: -- --nocapture
 ```
 
+### Native compiler and VM stress runs
+
+The `native` suite executes the process library and the `native_*` projects
+on an isolated server. The `native_data` project checks multidimensional
+arrays, open reference parameters, copying nested structures, a lazy
+selection and a final out-of-bounds trap. `native_selection` covers
+short-circuit operands, powers with negative exponents, MUX over text,
+records and side-effecting functions, and both index limits. It also checks
+both loop directions, operand evaluation counts, early exits, zero and
+out-of-range strides, and a counter that would wrap. `native_bulk` exercises two
+captures with independent triggers, changed defaults, wraparound, sparse
+edits and full copies. The [transfer scenario](../examples/native_bulk/scenarios/transfer.toml)
+checks that temporary arrays restore their explicit prefix and zero tail
+on every scan, including a marker between arrays.
+The [calibration scenario](../examples/native_bulk/scenarios/calibration.toml)
+changes coefficients between scans, rescales in place in reverse order
+and checks aliasing, separate REAL and LREAL roundings and the first
+out-of-range input.
+
+[`native_math`](../examples/native_math) runs an invalid square root
+through the alarm path, then checks a corrected input. The IDE and edge
+checks compare the raw words for both zero signs, NaNs, a sine and
+constant and dynamic powers. The monitor must expose null numeric
+readings for the invalid roots.
+
+`native_labels` follows nested arrays of STRING and WSTRING through
+repeated defaults, copies, indexed calls, swapped inputs, output pins,
+function returns and the next scan's temporary reset. It also checks
+capacity mismatches, an oversized allocation and a live out-of-bounds trap.
+
+`native_strings` checks constant results, indexed Latin-1 values, BMP
+characters, empty matches, named arguments, truncation, a bad position
+and the budget fault from repeated searches over 65,535 characters.
+
+`native_refs` binds indexed structures and nested fields to mutable
+and read-only arguments. It checks aliasing during a call, address
+capture across side effects, open arrays, a loop counter passed by
+reference, Unicode text and a deliberate bounds fault.
+`native_channels` exercises a 2×3 array of blocks. The selector and
+one of the inputs modify state. The scenario also checks a dynamic
+text output, indirect timer inputs and independent standard counters.
+The edge opens a copy of the IDE checkpoint with a new row and column
+inserted *before* the original six elements. The gate compares all
+twelve saved keys and values.
+
+`native_process` runs 256 channels of scaling and hysteresis without I/O.
+It checks the first frame and the cumulative result at scan 256.
+On an isolated Linux guest, `scripts/bench-periodic.py` and
+`scripts/soak-edge.py` accept `--linux-rt-priority N` (1 through 20).
+Compare with the same command and no option. Both check the reported
+priority in addition to the program's results. Missing scheduling
+permission must yield a fault before the first scan. The [scheduling
+notes](edge-deploy.md#experimental-scan-diagnostics-offline-preparation)
+describe the kernel limits.
+
+`python3 -B scripts/bench-periodic.py --vectors` generates the expected
+values from a separate integer model. Use `--binary target/release/ia2-runtime`
+in place of `--vectors` to check live snapshots and record scan timing.
+On macOS, `--macos-precedence 0` measures inherited scheduling and
+`--macos-precedence 16` requests the default scan thread importance.
+The tool checks the effective policy and reports the timer and watchdog
+receipt on an unexpected runtime state. Use `--macos-budget-us` separately.
+
+`native_recipes` restores 42 values from an IDE checkpoint into a revised
+edge project. It changes both array strides, reorders fields and enlarges
+a nested array. The gate verifies all 91 raw values, including a ULINT
+above 2^63 and a negative LREAL. Changing a leaf type or adding a string
+field must leave the prior checkpoint intact.
+
+`native_instances` schedules two PROGRAMs whose instance names differ
+after Unicode lowercasing. A write allowed on one must return 403 on the
+other. The gate verifies bare-name ambiguity, force aliases, checkpoint
+keys, generated HMI bindings and a failed scenario for a missing owner.
+With `--web` a real WebKit panel must keep invalid references unknown
+across incremental updates of the adjacent valid rows.
+
+`native_tasks` runs two counters under one 10 ms task. One program also
+computes a digest. The scenario delays one release by 17 ms and
+checks that both programs continue. The IDE and edge checks independently
+compare the two counters within each snapshot and each durable checkpoint
+after both instances report a miss.
+
+The two `native_writes` instances run at 10 ms and 200 ms. On both hosts
+the gate pauses their tasks and compares each timing count with the
+program's own counter after 5, 1 and 3 steps. It checks start-delay
+and duration distributions, per-instance misses against the paused
+status, the CLI result and the rejection of an old run ID after replacement.
+
+`native_writes` checks exact integer limits, time
+and floating-point literals, audit and clamp receipts. When curl is
+available the script replaces SSH with a loopback-only fixture to check
+the CLI, IDE proxy and edge HTTP service together. No remote host or
+SSH session is involved. Separate negative checks send
+invalid shapes to the IDE, try to read an old frame after a write and
+attempt to control a replacement run with a stale run ID.
+
+Two IDE processes check pathless types, globals and a partial buffer,
+then introduce and repair a conflicting declaration used by a caller.
+They edit the same eight document types and compete on
+the same versions. The run fills all sixteen document download slots
+with stalled readers, confirms a save can finish, observes HTTP 429
+at capacity, then reads the new bytes. It checks oversized files and,
+on Unix, a named pipe where the manifest should be. The IDE and
+edge also share temporary HMI files. The gate replaces a title without
+changing size or mtime, corrupts the root node, checks the different
+index policies, exhausts the screen read budget and verifies recovery.
+
+A separate loopback listener holds forward startup until detach, edge
+edits, deletion, project closure and competing attaches take effect.
+It checks child exit and stale conditional detaches. When curl is available,
+the same isolated IDE connects to a private HTTP listener through the SSH stand-in.
+Eight stalled reads exercise admission, an independent command and
+recovery. The listener returns exact JSON, whitespace, HTTP errors,
+malformed JSON and invalid UTF-8 through real curl. If OpenSSH is
+installed, `ssh -G -F /dev/null` parses the captured options without
+connecting. The WebKit path receives the scanner's own run ID through
+the forwarded stream and checks detachment by a different client.
+
+A private installation exercises the server's tar producer and actual
+Bash installer. Only a temporary command directory supplies the service
+stand-ins. One packer emits a valid archive and then exits unsuccessfully.
+Two simultaneous publishers exercise exclusion and rollback. The observer
+sees three stale status replies before switching to a new local process.
+The previous process must continue serving its own panel and release name.
+These checks make no real SSH connection and do not test systemd.
+
+The optional drivers below use the public Rust compiler and VM interfaces with
+reproducible input. The commands below put optimized binaries with debug
+assertions and overflow checks in a separate directory.
+
+```sh
+CARGO_TARGET_DIR="$PWD/target/stress" \
+  RUSTFLAGS="-C overflow-checks=yes -C debug-assertions=yes" \
+  cargo build --release --offline --locked -p ia2-st --examples
+target/stress/release/examples/mutate 1000000 15384012
+target/stress/release/examples/verify_scans 1000000 63864927
+target/stress/release/examples/verify_buffers 1000000 125737
+target/stress/release/examples/verify_sweeps 100000 2026121304
+target/stress/release/examples/verify_blocks 1000000 928447
+target/stress/release/examples/verify_text 1000000 20261213
+target/stress/release/examples/verify_loops 10000 20261213
+```
+
+`verify_blocks` drives the same three-channel [bank](../examples/native_blocks)
+as `cs sim run`. An independent model accumulates elapsed time between
+calls to each channel and compares 19 raw slots on every simulated scan.
+The driver skips calls, changes timers and counter presets mid-cycle,
+varies simultaneous inputs and invokes the same instance twice at one
+timestamp. The command ticket distinguishes a call from a repeated scan.
+
+`verify_buffers` checks every element of three 513-word arrays against
+plain Rust arrays after every simulated scan. It varies the two capture
+triggers, fixed header and trailer edits, writes to either buffer, write counts from 0 to 513 and wraparound.
+
+`verify_sweeps` checks seven 367-element arrays, three sums and one
+exit counter on each scan. It compiles twelve scalar variants and varies
+start, end, stride and capture timing. Ten numeric variants also vary
+both coefficients and compare in-place and out-of-place scaling against
+scalar arithmetic. Every word is compared exactly, including the raw
+payloads of copied NaNs and the fixed encodings of computed NaNs.
+The first argument counts scans
+**per type**. [ChannelBank](../examples/native_bulk/pous/sweep.st)
+also exercises accumulator and counter aliases, invalid bounds and
+zero stride through the simulator.
+[Interleave](../examples/native_bulk/scenarios/interleave.toml) changes
+a rack from every third wire to every fifth, starting one wire later.
+It checks an untouched gap, the two exit counters, a load alarm and a
+descending REAL sum whose low bit would be lost in ascending order.
+The last step sets a zero pitch and requires a `ZeroStep` fault.
+The fault acceptance run compares the typed `BY` operand in these loops
+with the scalar traversal and the [ramp sum](../examples/native_selection/scenarios/ramp_step.toml).
+Optimizing a loop must preserve its step type and fault site.
+
+`verify_text` checks twelve visible outputs against Rust slices, sliding
+windows and splices. It first exhausts 2,088,705 pairs of binary strings
+over two BMP characters (lengths 0–12 and 0–7). It then generates the
+requested number of additional pairs up to 63 characters. The prefix
+of alternating characters forces repeated candidate collisions.
+
+`verify_loops` compiles nine loop forms at all eight integer widths.
+For each program the first argument gives the number of scans to compare
+with a separate model computing one iteration at a time. Check the exit
+counter and sum on success or the first trap for invalid operands. The
+generator includes empty loops, extrema, wraparound and signed divisors.
+
+`mutate` edits one seed one to three times, then parses, checks, builds,
+executes and renders whatever passes each stage. A rejected source or a
+retired VM on an invalid operation is expected. A panic fails the run
+and prints the one-trial seed. Iterations can repeat inputs. This gives
+no coverage estimate. `verify_scans` compares each signal against a
+separate Rust implementation of the [fixture](../crates/st/examples/workloads/cycle.st)
+using the same input stream and a simulated clock. Increase the first
+argument to extend either run. Keep this separate from scheduled edge
+tests with real timers, which measure host jitter too.
+
+### Live monitor and language service
+
+After building the Web app and release binaries, run
+`python3 -B scripts/ia2_local.py release --web`. The `release` suite includes
+this step. It serves the built IDE from the isolated server, starts
+`native_writes`, and inspects live SSE data using WebKit. It verifies
+read-only and force-only tags, large integers, unit rendering, chart gaps,
+unsigned write receipts, governance clamping and a delayed write across a
+run replacement. WebSocket LSP edits cover UTF-16 positions, cross-file
+references to an array of structures, typed enum values, named parameters,
+a local masked by a field of the same spelling, and changes to dependencies.
+No HTTP responses or WebSocket messages are mocked.
+The runner can save `native-monitor.png` under `IA2_BROWSER_EVIDENCE_DIR`.
+
 ### Device-free browser checks in WebKit
 
 After the locked Web dependencies are installed, run
@@ -107,8 +461,14 @@ and debug binaries in `target/debug`. The gate honors `CARGO_TARGET_DIR`.
 - `pnpm --dir apps/web test:workbench` checks the source editor's LSP
   WebSocket during project opening. It records the matching initialize
   response and the client's initialized notification in `workbench.log`.
-  The server loads its sibling `lsp-launcher`. The journey then takes an
-  editor draft across the navigation breakpoint, saves a renamed task
+  The server loads its sibling `lsp-launcher`. Pressing F12 on the condition
+  must move the cursor to its BOOL declaration. A second F12 jumps to a
+  sibling with a Unicode name, and double-clicking a reference in Peek
+  returns to the caller. The check covers saved and shadowed revisions,
+  duplicate declarations, callee errors, oversized updates, a 65th
+  document, an external edit during navigation, and the 4001
+  refresh after a sibling save. It carries an unsaved draft across the
+  navigation breakpoint, saves a renamed task
   instance, and runs, pauses and stops the schedule. A second project
   window checks that the global Stop action names the running project.
 - `pnpm --dir apps/web test:hmi-hosts` uses the same screen in the IDE and
@@ -128,15 +488,65 @@ browsers, missing libraries and failed assertions return a nonzero step
 status and fail the selected gate. Later steps are marked `NOT_RUN` in
 `summary.json` if an earlier step failed.
 
+### Optional MQTT broker check
+
+With `mosquitto`, `mosquitto_pub` and `mosquitto_sub` on PATH, run
+`python3 -B scripts/acceptance_mqtt.py target/release/ia2-runtime`.
+The script starts a private broker on loopback and copies the device-free
+`native_writes` project into a temporary home. It exercises real QoS 1
+messages, retained write rejection, run identity, alarm-independent
+snapshot loss after a deliberate VM trap, broker restarts before and
+after that trap, and the final offline announcement. It checks the
+write outcomes through the separate HTTP audit ring. It does not use
+an existing broker.
+
 ### Optional performance comparisons
 
 After the release build, run on an idle host with the same power settings.
-Both checks start private loopback processes and use device-free projects.
+The checks start private loopback processes and use device-free projects.
 
 ```sh
 python3 scripts/measure-scan.py --binary target/release/ia2-runtime --seconds 5 --period-ms 1 2 5
 pnpm --dir apps/web test:monitor-load
+python3 scripts/bench-monitor.py --tags 8192 --readers 12 --frames 90 target/release/ia2-runtime
 ```
+
+The last command opens 12 event streams and 12 independent clients requesting
+`/status` every 100 ms. It reports child CPU time (including startup and
+shutdown), status response headers (`status_p50_us` and `status_p99_us`),
+complete response times (`full_p50_us` and `full_p99_us`), publisher drops,
+tap faults and scan overruns. `--samples` also returns `samples_us` in client
+and request order. Each pair measures elapsed time to the headers and to
+the complete body in whole microseconds. Subtract within each pair to time
+the remaining read. JSON decoding is outside both intervals.
+It checks status and snapshot agreement in each client's first and last
+messages. With `--changing`, all tags advance every scan. This exercises
+rendering when no row can be reused. Each reader of full images also
+checks every first and last sample's raw DINT and display text against
+the scan count plus its row index. To alternate builds, give two binary
+paths and `--pairs 5`. Both need bound-address reporting. Older snapshots
+without a sequence are checked for order by scan count. Missing sequence or
+drop counters are reported as `null`, so those runs cannot prove gap-free
+delivery. Use `--panel` to verify and measure compact status, with `--delta`
+when measuring the HMI's two transport choices together. The default uses
+one process per reader. `--client-mode threads` also measures the Python
+interpreter's contention under load. Use `--retain` for a project with
+retained values, or `--streams-only --frames 320` to measure just the
+event streams. Repeat with `--delta` to measure incremental transmission.
+That mode reconstructs all images and checks the tick value in every one.
+The `event_bytes` and `status_bytes` fields count decoded JSON.
+Use `--gzip` to negotiate compression. The `event_wire_bytes` and
+`status_wire_bytes` fields count HTTP body bytes read, including SSE
+delimiters and any gzip framing. They exclude HTTP headers, chunk lengths,
+TLS, SSH and network overhead. Sampling ends before the stream closes.
+Complete status timings include decompression when enabled. Compare
+compression on and off with the same reader count, tag count and
+subscription. A sparse tick counter favors incremental delivery.
+
+The native acceptance run pairs a plain full stream with a gzip incremental
+stream. It checks each row and the exact metadata at common sequence numbers
+after a live write, then checks reconnection. WebKit also suppresses one
+event during delivery and verifies recovery and the next real write.
 
 For an older package, pass its absolute server and Web paths followed by
 `--measure-only` to `test:monitor-load`. The WebKit run scrolls 1,000 changing

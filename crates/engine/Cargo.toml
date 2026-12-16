@@ -1,0 +1,43 @@
+[package]
+name = "ia2-engine"
+rust-version = "1.95"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+scan-trace = ["dep:libc"]
+
+[dependencies]
+libc = { version = "0.2", optional = true }
+ia2-st = { path = "../st" }
+
+tokio.workspace = true
+async-trait.workspace = true
+serde = { workspace = true, features = ["rc"] }
+serde_json = { workspace = true, features = ["raw_value"] }
+blake3 = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+thiserror.workspace = true
+tracing.workspace = true
+ts-rs.workspace = true
+# FutureExt::catch_unwind — the scan loop wraps run_loop_async in a
+# panic guard so a panic inside the VM glue still triggers failsafe.
+futures-util.workspace = true
+# The historian is shared by the IDE server and the edge runtime; a lock that
+# does not poison keeps one panicking caller from taking every later one down.
+parking_lot.workspace = true
+indexmap = "2"
+arc-swap = "1.9"
+
+iocore = { path = "../iocore" }
+project = { path = "../project" }
+iomap-modbus = { path = "../iomap-modbus" }
+iomap-ethercat = { path = "../iomap-ethercat" }
+iomap-opcua = { path = "../iomap-opcua" }
+iomap-canopen = { path = "../iomap-canopen" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tempfile = "3"

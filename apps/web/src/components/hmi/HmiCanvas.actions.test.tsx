@@ -19,7 +19,7 @@ const base: HmiDoc = {
 let host: HmiHost
 let clock: number
 const update = (scan = 1, permit: boolean | null = true, typeName = "REAL", level = "2.5") => {
-  liveFeedStore.setSnapshot({ timestamp_us: BigInt(scan * 2000), scan_count: BigInt(scan), vars: [
+  liveFeedStore.setSnapshot({ run_id: "original", timestamp_us: BigInt(scan * 2000), scan_count: BigInt(scan), vars: [
     { name: "level", type_name: typeName, value: level, bits: 0 },
     ...(permit === null ? [] : [{ name: "permit", type_name: "BOOL", value: permit ? "TRUE" : "FALSE", bits: permit ? 1 : 0 }]),
   ] })
@@ -208,7 +208,7 @@ describe("HMI write revalidation", () => {
     await openConfirm()
     act(() => update(2, true, "REAL", "99"))
     fireEvent.click(screen.getByRole("button", { name: "Confirm" }))
-    await waitFor(() => expect(host.write).toHaveBeenCalledWith("level", 5, "REAL", undefined))
+    await waitFor(() => expect(host.write).toHaveBeenCalledWith("level", 5, "REAL", undefined, "original"))
     expect(host.write).toHaveBeenCalledTimes(1)
   })
 
@@ -247,7 +247,7 @@ describe("HMI write revalidation", () => {
     render(canvas())
     await openConfirm()
     fireEvent.click(screen.getByRole("button", { name: "Confirm" }))
-    await waitFor(() => expect(host.write).toHaveBeenCalledWith("permit", 1, "BOOL", 100))
+    await waitFor(() => expect(host.write).toHaveBeenCalledWith("permit", 1, "BOOL", 100, "original"))
     expect(host.write).toHaveBeenCalledTimes(1)
   })
 

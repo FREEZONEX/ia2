@@ -1,0 +1,5 @@
+[[alarms]]
+id = "domain"
+variable = "invalid"
+condition = "is_true"
+message = "Check the input to the square root."

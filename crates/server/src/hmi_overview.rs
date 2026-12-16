@@ -2,7 +2,7 @@
 //! PROGRAM instance, and keep the command separate from feedback.
 
 use crate::error::ApiError;
-use ironplc_bridge::VariableInfo;
+use ia2_engine::VariableInfo;
 use project::{
     Direction, HmiAction, HmiBinding, HmiDoc, HmiNode, HmiNodeKind as Kind, HmiSeries,
     HmiShapeKind as Shape, HmiTextStyle as TextStyle, Mapping, ProjectStore,
@@ -115,95 +115,77 @@ struct Program<'a> {
     tags: Vec<Tag<'a>>,
 }
 
+struct Signals<'a> {
+    programs: Vec<Program<'a>>,
+    /// Aligned with the input mappings, also used by device cards.
+    keys: Vec<String>,
+}
+
 /// Program names and file slugs can differ. Instance names, including
 /// their spelling, must match the runtime for multi-program snapshots.
-fn programs<'a>(
-    store: &ProjectStore,
-    mappings: &'a [Mapping],
-) -> Result<Vec<Program<'a>>, ApiError> {
-    let tasks = store.read_tasks()?.unwrap_or_default();
+fn programs<'a>(store: &ProjectStore, mappings: &'a [Mapping]) -> Result<Signals<'a>, ApiError> {
     let mut counts = HashMap::new();
+    let mut programs = vec![];
     let mut instances = HashSet::new();
     let mut aliases = HashMap::new();
-    let mut programs = vec![];
-    for pou in store.read_pous()? {
-        if project::is_library_slug(&pou.path) {
-            continue;
+    super::signals::visit_programs(store, |path, instance, alias, vars| {
+        instances.insert(instance.to_lowercase());
+        if let Some(program) = alias {
+            aliases.insert(program.to_ascii_lowercase(), instance.to_lowercase());
         }
-        let declarations = if pou.language == project::PouLanguage::St {
-            ironplc_bridge::extract_program_variables(&pou.source)
-        } else {
-            ironplc_bridge::extract_pou_declarations(&pou.source, pou.language)
-                .into_iter()
-                .filter(|d| d.type_ == project::PouType::Program)
-                .map(|d| {
-                    (
-                        d.name,
-                        ironplc_bridge::extract_symbols(&pou.source, pou.language),
-                    )
-                })
-                .collect()
-        };
-        for (name, vars) in declarations {
-            let mut scheduled: Vec<_> = tasks
-                .programs
-                .iter()
-                .filter(|pi| pi.program.eq_ignore_ascii_case(&name))
-                .map(|pi| pi.instance.clone())
-                .collect();
-            // Programs can also be run in isolation before they are scheduled.
-            if scheduled.is_empty() {
-                scheduled.push(name);
-            } else if scheduled.len() == 1 {
-                aliases.insert(name.to_ascii_lowercase(), scheduled[0].to_ascii_lowercase());
-            }
-            for instance in scheduled {
-                instances.insert(instance.to_ascii_lowercase());
-                let tags = vars
-                    .iter()
-                    .filter(|v| {
-                        v.direction != "fb_instance"
-                            && (v.type_name.eq_ignore_ascii_case("BOOL")
-                                || numericish(&v.type_name))
-                    })
-                    .map(|v| {
-                        *counts.entry(v.name.clone()).or_insert(0) += 1;
-                        Tag {
-                            var: v.clone(),
-                            binding: v.name.clone(),
-                            meta: None,
-                            writable: matches!(
-                                v.direction.as_str(),
-                                "local" | "internal" | "output" | "in_out"
-                            ),
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                if !tags.is_empty() {
-                    programs.push(Program {
-                        slug: pou.path.replace('/', "_"),
-                        instance,
-                        tags,
-                    });
-                }
-            }
+        // A text variable or FB in another program can also make
+        // a scalar name ambiguous, even without its own widget.
+        for v in vars {
+            *counts.entry(v.name.to_ascii_lowercase()).or_insert(0) += 1;
         }
-    }
+        let tags = vars
+            .iter()
+            .filter(|v| {
+                v.direction != "fb_instance"
+                    && (v.type_name.eq_ignore_ascii_case("BOOL") || numericish(&v.type_name))
+            })
+            .map(|v| Tag {
+                var: v.clone(),
+                binding: v.name.clone(),
+                meta: None,
+                writable: matches!(
+                    v.direction.as_str(),
+                    "local" | "internal" | "output" | "in_out"
+                ),
+            })
+            .collect::<Vec<_>>();
+        if !tags.is_empty() {
+            programs.push(Program {
+                slug: path.replace('/', "_"),
+                instance: instance.to_owned(),
+                tags,
+            });
+        }
+    })?;
+    let single = if instances.len() == 1 {
+        instances.iter().next()
+    } else {
+        None
+    };
 
     // Index once. Even if a variable also feeds output channels, one
     // input mapping is enough to forbid a generated write control.
+    let keys = mappings
+        .iter()
+        .map(|m| {
+            if m.application.is_empty() {
+                return project::tag_key(&m.variable).into_owned();
+            }
+            // At design time older maps can use a PROGRAM name before
+            // wiring its only instance. A real instance always wins.
+            let app = m.application.to_lowercase();
+            let key = instances.get(&app).or_else(|| aliases.get(&app)).or(single);
+            project::qualified_tag_key(key.unwrap_or(&app), &m.variable)
+        })
+        .collect::<Vec<_>>();
     let mut index = HashMap::new();
-    for m in mappings {
-        let app = m.application.to_ascii_lowercase();
-        let key = (
-            if instances.contains(&app) {
-                app
-            } else {
-                aliases.get(&app).cloned().unwrap_or_default()
-            },
-            m.variable.as_str(),
-        );
-        let entry = index.entry(key).or_insert(m);
+    for (key, m) in keys.iter().zip(mappings) {
+        let entry = index.entry(key.as_str()).or_insert(m);
         if m.direction == Direction::Input {
             *entry = m;
         }
@@ -211,12 +193,14 @@ fn programs<'a>(
     for p in &mut programs {
         for t in &mut p.tags {
             let name = t.var.name.as_str();
-            let shared = counts[name] > 1;
+            let bare = name.to_ascii_lowercase();
+            let shared = counts[&bare] > 1;
             if shared {
                 t.binding = format!("{}.{name}", p.instance);
             }
-            let exact = index.get(&(p.instance.to_ascii_lowercase(), name)).copied();
-            let fallback = index.get(&(String::new(), name)).copied();
+            let key = project::qualified_tag_key(&p.instance, name);
+            let exact = index.get(key.as_str()).copied();
+            let fallback = index.get(bare.as_str()).copied();
             t.meta = exact.or_else(|| fallback.filter(|_| !shared));
             t.writable &= !exact
                 .into_iter()
@@ -224,7 +208,7 @@ fn programs<'a>(
                 .any(|m| m.direction == Direction::Input);
         }
     }
-    Ok(programs)
+    Ok(Signals { programs, keys })
 }
 
 #[derive(Default)]
@@ -804,25 +788,25 @@ pub(super) fn build_generated(store: &ProjectStore, title: &str) -> Result<HmiDo
     let mut canvas = Canvas::default();
     canvas.add("alarms".into(), Kind::Alarmbar {}, [PAD, 16, WIDTH, 32]);
     let iomap = store.read_iomap()?;
-    let programs = programs(store, &iomap.mappings)?;
+    let Signals { programs, keys } = programs(store, &iomap.mappings)?;
     let top = canvas.overview(&programs, 64);
     let mut columns = [top; 3];
 
     let mut devices = BTreeMap::new();
-    for m in &iomap.mappings {
+    for (m, key) in iomap.mappings.iter().zip(&keys) {
         devices
             .entry(m.device.as_str())
             .or_insert_with(Vec::new)
-            .push(m);
+            .push((m, key));
     }
     let mut by_name = HashMap::new();
     let mut trend = vec![];
     for p in &programs {
         for t in &p.tags {
-            by_name.insert(
-                (p.instance.to_ascii_lowercase(), t.var.name.as_str()),
-                (p.instance.as_str(), t),
-            );
+            by_name.insert(project::qualified_tag_key(&p.instance, &t.var.name), t);
+            if !t.binding.contains('.') {
+                by_name.insert(t.binding.to_ascii_lowercase(), t);
+            }
             if !t.boolean() && !is_setpointish(&t.var.name) && trend.len() < 3 {
                 trend.push(HmiSeries {
                     variable: t.binding.clone(),
@@ -915,14 +899,14 @@ pub(super) fn build_generated(store: &ProjectStore, title: &str) -> Result<HmiDo
                     &mut columns,
                     rows.len(),
                 );
-                for (i, m) in rows.iter().enumerate() {
-                    let tag =
-                        by_name.get(&(m.application.to_ascii_lowercase(), m.variable.as_str()));
-                    let application = tag.map(|(instance, _)| *instance).unwrap_or(&m.application);
-                    let binding = if application.is_empty() {
+                for (i, &(m, key)) in rows.iter().enumerate() {
+                    let tag = by_name.get(key).copied();
+                    let binding = if let Some(t) = tag {
+                        t.binding.clone()
+                    } else if m.application.is_empty() {
                         m.variable.clone()
                     } else {
-                        format!("{application}.{}", m.variable)
+                        format!("{}.{}", m.application, m.variable)
                     };
                     let label = m.description.clone().unwrap_or_else(|| {
                         let direction = if m.direction == Direction::Input {
@@ -934,7 +918,7 @@ pub(super) fn build_generated(store: &ProjectStore, title: &str) -> Result<HmiDo
                     });
                     let id = format!("dev_{}_{}", device.name, m.variable.to_ascii_lowercase());
                     let rect = [x, y + i as i32 * ROW, COL - 32, 28];
-                    if tag.is_some_and(|(_, t)| t.boolean()) {
+                    if tag.is_some_and(|t| t.boolean()) {
                         canvas.indicator(
                             id,
                             label,

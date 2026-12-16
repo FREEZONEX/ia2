@@ -254,10 +254,10 @@ pub(crate) fn cmd_get(
         }
         Plan::Get { path, render } => {
             let full = append_query(&path, query);
-            let v = get_document(client, &full, etag_file)?;
             if json || render == Render::Json {
-                return print_json(&v);
+                return client.print_reply("GET", &full, Body::None, None, etag_file);
             }
+            let v = get_document(client, &full, etag_file)?;
             match render {
                 Render::EdgeLogs => render_edge_logs(&v),
                 Render::EdgeScan => render_edge_scan(&v),
@@ -275,12 +275,7 @@ fn get_document(
     etag_file: Option<&std::path::Path>,
 ) -> Result<serde_json::Value> {
     let (body, etag) = client.request_versioned("GET", path, Body::None, None, &[])?;
-    if let Some(file) = etag_file {
-        let etag =
-            etag.ok_or_else(|| usage("this resource/server does not provide an ETag".into()))?;
-        write_etag_file(file, &etag)
-            .map_err(|e| usage(format!("writing {}: {e}", file.display())))?;
-    }
+    crate::http::save_response_etag(etag_file, etag)?;
     Ok(body)
 }
 

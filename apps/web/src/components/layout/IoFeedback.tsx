@@ -15,6 +15,12 @@ function useFeedback<T>(snapshot: VarSnapshot | null | undefined, read: (frame: 
   )
 }
 
+// A single-program mapping may carry an old application label. The
+// runtime ignores it in this one case and selects the sole unit.
+function mappedName(frame: VarSnapshot | null, application: string, variable: string) {
+  return !application || frame?.instances?.length === 1 ? variable : `${application}.${variable}`
+}
+
 type FeedbackProps = { snapshot?: VarSnapshot | null; fresh: boolean }
 
 export function DeviceLink({ device, snapshot, fresh }: FeedbackProps & { device: string }) {
@@ -35,7 +41,7 @@ export function PlcReading({
   application, variable, mapping, snapshot, fresh,
 }: FeedbackProps & { application: string; variable: string; mapping?: Mapping }) {
   const value = useFeedback(snapshot, (frame) =>
-    variable ? snapshotVariable(frame, `${application}.${variable}`) : null,
+    variable ? snapshotVariable(frame, mappedName(frame, application, variable)) : null,
   )
   if (!value) return mapping ? <span className="text-muted-foreground">—</span> : null
 
@@ -70,7 +76,7 @@ export function InputSignal({ mapping, d, snapshot }: {
   snapshot?: VarSnapshot | null
 }) {
   const live = useFeedback(snapshot, (frame) => {
-    const input = snapshotVariable(frame, `${mapping.application}.${mapping.variable}`)?.input
+    const input = snapshotVariable(frame, mappedName(frame, mapping.application, mapping.variable))?.input
     return input?.device === mapping.device && input.channel === mapping.channel &&
       !input.stale && frame?.device_health?.some((h) => h.name === mapping.device && h.healthy)
   })

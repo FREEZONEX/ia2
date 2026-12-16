@@ -21,7 +21,7 @@ export const keywords = [
   "REPEAT", "UNTIL", "END_REPEAT",
   "EXIT", "CONTINUE", "RETURN",
   "TRUE", "FALSE",
-  "NOT", "AND", "OR", "XOR", "MOD", "DIV",
+  "NOT", "AND", "AND_THEN", "OR", "OR_ELSE", "XOR", "MOD", "DIV",
   "REF_TO", "REF", "NULL",
 ]
 
@@ -38,11 +38,12 @@ export const typeKeywords = [
 ]
 
 export const builtins = [
-  "ABS", "SQRT", "LN", "LOG", "EXP",
+  "ABS", "SQRT", "LN", "LOG", "EXP", "EXPT",
+  "TRUNC", "ROUND", "FLOOR", "CEIL", "LOWER_BOUND", "UPPER_BOUND",
   "SIN", "COS", "TAN", "ASIN", "ACOS", "ATAN",
   "MIN", "MAX", "LIMIT", "MUX", "SEL",
   "LEN", "LEFT", "RIGHT", "MID", "CONCAT", "INSERT", "DELETE", "REPLACE", "FIND",
-  "TON", "TOF", "TP", "R_TRIG", "F_TRIG", "CTU", "CTD", "CTUD",
+  "TON", "TOF", "TP", "R_TRIG", "F_TRIG", "SR", "RS", "CTU", "CTD", "CTUD",
   "SHL", "SHR", "ROL", "ROR",
 ]
 

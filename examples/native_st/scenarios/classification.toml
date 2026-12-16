@@ -1,0 +1,163 @@
+description = "Spaced labels with gaps, nested ranges and the ULINT upper boundary. Evaluate a side-effecting selector once."
+
+[[steps]]
+expect = { var = "grade", op = "eq", value = 0 }
+
+[[steps]]
+expect = { var = "band", op = "eq", value = 10 }
+
+[[steps]]
+expect = { var = "route", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "visits", op = "eq", value = 1 }
+
+[[steps]]
+set = { var = "item", value = -3 }
+
+[[steps]]
+expect = { var = "grade", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "band", op = "eq", value = 40 }
+
+[[steps]]
+expect = { var = "visits", op = "eq", value = 1 }
+
+[[steps]]
+set = { var = "item", value = -2 }
+
+[[steps]]
+expect = { var = "grade", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "band", op = "eq", value = 20 }
+
+[[steps]]
+expect = { var = "visits", op = "eq", value = 1 }
+
+[[steps]]
+set = { var = "item", value = -1 }
+
+[[steps]]
+expect = { var = "grade", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "band", op = "eq", value = 20 }
+
+[[steps]]
+expect = { var = "visits", op = "eq", value = 1 }
+
+[[steps]]
+set = { var = "item", value = 1 }
+
+[[steps]]
+expect = { var = "grade", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "band", op = "eq", value = 30 }
+
+[[steps]]
+expect = { var = "visits", op = "eq", value = 1 }
+
+[[steps]]
+set = { var = "item", value = 4 }
+
+[[steps]]
+expect = { var = "grade", op = "eq", value = 3 }
+
+[[steps]]
+expect = { var = "band", op = "eq", value = 30 }
+
+[[steps]]
+expect = { var = "visits", op = "eq", value = 1 }
+
+[[steps]]
+set = { var = "item", value = 5 }
+
+[[steps]]
+expect = { var = "grade", op = "eq", value = 0 }
+
+[[steps]]
+expect = { var = "band", op = "eq", value = 30 }
+
+[[steps]]
+expect = { var = "visits", op = "eq", value = 1 }
+
+[[steps]]
+set = { var = "item", value = -999 }
+
+[[steps]]
+expect = { var = "route", op = "eq", value = 0 }
+
+[[steps]]
+expect = { var = "grade", op = "eq", value = 0 }
+
+[[steps]]
+expect = { var = "band", op = "eq", value = 40 }
+
+[[steps]]
+expect = { var = "visits", op = "eq", value = 1 }
+
+[[steps]]
+set = { var = "item", value = -1000 }
+
+[[steps]]
+expect = { var = "route", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "grade", op = "eq", value = 4 }
+
+[[steps]]
+expect = { var = "band", op = "eq", value = 40 }
+
+[[steps]]
+expect = { var = "visits", op = "eq", value = 1 }
+
+[[steps]]
+set = { var = "item", value = -2147483648 }
+
+[[steps]]
+expect = { var = "grade", op = "eq", value = 4 }
+
+[[steps]]
+expect = { var = "band", op = "eq", value = 40 }
+
+[[steps]]
+expect = { var = "visits", op = "eq", value = 1 }
+
+[[steps]]
+set = { var = "item", value = 2147483647 }
+
+[[steps]]
+expect = { var = "grade", op = "eq", value = 5 }
+
+[[steps]]
+expect = { var = "band", op = "eq", value = 30 }
+
+[[steps]]
+expect = { var = "visits", op = "eq", value = 1 }
+
+[[steps]]
+set = { var = "item", value = 2000 }
+
+[[steps]]
+expect = { var = "route", op = "eq", value = 3 }
+
+[[steps]]
+set = { var = "item", value = 1000 }
+
+[[steps]]
+expect = { var = "route", op = "eq", value = 0 }
+
+[[steps]]
+set = { var = "item", value = 4000 }
+
+[[steps]]
+expect = { var = "route", op = "eq", value = 4 }
+
+[[steps]]
+set = { var = "item", value = 4001 }
+
+[[steps]]
+expect = { var = "route", op = "eq", value = 0 }

@@ -7,7 +7,9 @@ wait_ms = 100
 expect_watchdog = { tripped = false, during_ms = 300 }
 
 [[steps]]
-inject = { scan_stall_ms = 25 }
+# Trigger the latch at the threshold. The loopback acceptance check
+# also identifies the last ordinary write by its scan number.
+inject = { scan_stall_ms = 25, scans = 5 }
 
 [[steps]]
 expect_watchdog = { tripped = true, within_ms = 3000 }

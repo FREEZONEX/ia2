@@ -1,107 +1,222 @@
 //! Runtime-monitor routes — the IDE server's half of the shared
 //! online-debug surface. The SEMANTICS (pulse reset, force
 //! bookkeeping, mode ops, wire shapes) live once in
-//! `ironplc_bridge::monitor`; the edge runtime mounts the same ops on
+//! `ia2_engine::monitor`; the edge runtime mounts the same ops on
 //! its own router. This file is only the IDE-side axum glue.
 
 use axum::extract::{Path as AxumPath, State};
 use axum::Json;
-use ironplc_bridge::{DeviceHealth, ProgramHandle, RuntimeMode, VarSnapshot};
+use ia2_engine::{DebugValue, ProgramHandle};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::error::ApiError;
-use crate::routes::ProjectName;
-use crate::state::{AppState, RunningInfo};
+use crate::routes::{access, ProjectName};
+use crate::state::{AppState, RunOwner, RunningProgram};
 
 // ============================================================
 //  Runtime — synchronous queries + variable writes
 // ============================================================
 
-fn check_owner(project: &ProjectName, owner: &str) -> Result<(), ApiError> {
-    if project.as_deref().is_some_and(|name| name != owner) {
-        return Err(ApiError::Conflict(format!(
-            "runtime belongs to project '{owner}'"
-        )));
-    }
-    Ok(())
+/// Optional run selector for clients that need a consistent observation
+/// across several requests, including same-project replacements.
+pub struct RunTarget {
+    project: ProjectName,
+    id: Option<String>,
 }
 
-// Caches outlive Stop. Keep the owner stable through the read or alarm
-// acknowledgement so a concurrent run can't substitute another project.
+use ia2_http::{requested_run, RUN_HEADER};
+
+impl RunTarget {
+    fn parse(headers: &axum::http::HeaderMap) -> Result<Self, ApiError> {
+        let id = requested_run(headers)
+            .map_err(|reason| ApiError::BadRequest(reason.into()))?
+            .map(str::to_owned);
+        Ok(Self {
+            project: crate::routes::parse_project_header(headers)?,
+            id,
+        })
+    }
+
+    pub(crate) fn for_stop(headers: &axum::http::HeaderMap) -> Result<Option<Self>, ApiError> {
+        headers
+            .contains_key(RUN_HEADER)
+            .then(|| Self::parse(headers))
+            .transpose()
+    }
+
+    fn check(&self, project: &str, id: &str) -> Result<(), ApiError> {
+        if self.project.as_deref().is_some_and(|name| name != project) {
+            return Err(ApiError::Conflict(format!(
+                "runtime belongs to project '{project}'"
+            )));
+        }
+        if self.id.as_deref().is_some_and(|expected| expected != id) {
+            return Err(ApiError::Conflict(
+                "run replaced, X-IA2-Run-Id no longer matches".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_owner(&self, owner: Option<&RunOwner>) -> Result<(), ApiError> {
+        match owner {
+            Some(run) => self.check(&run.project, &run.id),
+            None if self.id.is_some() => Err(ApiError::Conflict("run no longer exists".into())),
+            None => Ok(()),
+        }
+    }
+
+    fn live<'a>(&self, run: Option<&'a RunningProgram>) -> Result<&'a ProgramHandle, ApiError> {
+        let run = run.ok_or_else(|| ApiError::Conflict("no program running".into()))?;
+        self.check(&run.project_name, run.handle.run_id())?;
+        if self.id.is_some() {
+            if let Some(fault) = run.handle.fault() {
+                return Err(ApiError::Conflict(format!("run faulted: {fault}")));
+            }
+        }
+        Ok(&run.handle)
+    }
+}
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for RunTarget {
+    type Rejection = ApiError;
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, ApiError> {
+        Self::parse(&parts.headers)
+    }
+}
+
+// Unscoped reads may inspect stopped data. An explicitly named run must
+// still be live. Take locks in start order (slot, owner), then pin the
+// cache generation through the actual read or acknowledgement.
 fn telemetry<'a>(
     state: &'a AppState,
-    project: &ProjectName,
-) -> Result<parking_lot::RwLockReadGuard<'a, Option<String>>, ApiError> {
+    target: &RunTarget,
+) -> Result<parking_lot::RwLockReadGuard<'a, Option<RunOwner>>, ApiError> {
+    let slot = target.id.as_ref().map(|_| state.program.lock());
     let owner = state.telemetry_owner.read();
-    if let Some(name) = owner.as_deref() {
-        check_owner(project, name)?;
+    target.check_owner(owner.as_ref())?;
+    if let Some(slot) = slot {
+        if slot.is_none() {
+            let reason = owner
+                .as_ref()
+                .and_then(|run| run.last_error.as_deref())
+                .unwrap_or("program stopped");
+            return Err(ApiError::Conflict(format!("run ended: {reason}")));
+        }
+        target.live(slot.as_ref())?;
     }
     Ok(owner)
 }
 
-/// Most recent VarSnapshot from the running bridge, or `null` when
-/// nothing has been snapshotted in the current session (no run, or
-/// project was just closed). Lets agents poll one-shot without
-/// subscribing to /api/events SSE.
+#[derive(Deserialize)]
+pub struct SampleQuery {
+    after: Option<u64>,
+    #[serde(default)]
+    next: bool,
+    #[serde(default)]
+    wait_ms: u64,
+}
+
+/// A guarded read can wait for a strictly later sample. Subscribe before
+/// reading and recheck ownership on every wakeup, including a timeout.
+/// Guarded readers can request the next retained sample in publication order.
 pub async fn runtime_snapshot(
     State(state): State<AppState>,
-    project: ProjectName,
-) -> Result<Json<Option<std::sync::Arc<VarSnapshot>>>, ApiError> {
+    project: RunTarget,
+    coding: ia2_http::Coding,
+    axum::extract::Query(query): axum::extract::Query<SampleQuery>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    let Some(sample) = wait_for_sample(&state, &project, query).await? else {
+        return Ok(coding.json(axum::body::Bytes::from_static(b"null")));
+    };
+    let data = sample.json(coding).await;
+    // The blocking pool may have taken time. Do not deliver a snapshot
+    // of a replaced run to a guarded reader queued during that interval.
     let _owner = telemetry(&state, &project)?;
-    Ok(Json(state.last_snapshot.lock().clone()))
+    Ok(match data {
+        Ok(packet) => coding.json(packet),
+        Err(error) => error.into_response(),
+    })
+}
+
+async fn wait_for_sample(
+    state: &AppState,
+    project: &RunTarget,
+    query: SampleQuery,
+) -> Result<Option<crate::state::SnapshotFrame>, ApiError> {
+    use tokio::time::{timeout_at, Duration, Instant};
+    static WAITERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(128);
+    if query.wait_ms > 5_000 || (query.wait_ms != 0 && query.after.is_none()) {
+        return Err(ApiError::BadRequest(
+            "wait_ms requires after and must be 0..5000".into(),
+        ));
+    }
+    let Some(after) = query.after else {
+        if query.next {
+            return Err(ApiError::BadRequest("next requires after".into()));
+        }
+        let _owner = telemetry(state, project)?;
+        return Ok(state.last_snapshot.borrow().as_ref().cloned());
+    };
+    if project.id.is_none() {
+        return Err(ApiError::BadRequest("after requires X-IA2-Run-Id".into()));
+    }
+    let mut samples = state.last_snapshot.subscribe();
+    let deadline = Instant::now() + Duration::from_millis(query.wait_ms);
+    let mut permit = None;
+    loop {
+        {
+            let _owner = telemetry(state, project)?;
+            let sample = samples.borrow_and_update();
+            if let Some(frame) = sample.after(after, query.next) {
+                return Ok(Some(frame.clone()));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+        }
+        if permit.is_none() {
+            permit = Some(WAITERS.try_acquire().map_err(|_| {
+                ApiError::TooManyRequests("Too many pending snapshot reads".into())
+            })?);
+        }
+        // A sender lives in `state` throughout the request.
+        let _ = timeout_at(deadline, samples.changed()).await;
+    }
 }
 
 // ============================================================
 //  History + alarms — served by the shared monitor layer
 // ============================================================
 
-#[derive(Debug, Deserialize)]
-pub struct HistoryQuery {
-    /// Comma-separated variable names; empty/missing = all recorded.
-    #[serde(default)]
-    pub vars: String,
-    #[serde(default)]
-    pub from_us: u64,
-    /// 0 = no upper bound.
-    #[serde(default)]
-    pub to_us: u64,
-    /// Bucket width; defaults to 1000 ms.
-    #[serde(default = "default_step_ms")]
-    pub step_ms: u64,
-}
-
-fn default_step_ms() -> u64 {
-    1000
-}
-
 /// Downsampled history for the named variables (min/max/last buckets).
 /// Backed by the in-memory historian on the IDE server; the edge
-/// runtime serves the same shape from its persisted rings at /history.
-pub async fn runtime_history(
+/// runtime serves the same shape from its current recording at /history.
+pub async fn runtime_history<const PREVIOUS: bool>(
     State(state): State<AppState>,
-    project: ProjectName,
-    axum::extract::Query(q): axum::extract::Query<HistoryQuery>,
-) -> Result<Json<ironplc_bridge::monitor::HistoryResponse>, ApiError> {
-    let _owner = telemetry(&state, &project)?;
-    let vars: Vec<String> = q
-        .vars
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
-    Ok(Json(
-        state.historian.query(&vars, q.from_us, q.to_us, q.step_ms),
-    ))
+    project: RunTarget,
+    axum::extract::Query(q): axum::extract::Query<ia2_engine::monitor::HistoryQuery>,
+) -> axum::response::Response {
+    ia2_http::json::HISTORY
+        .respond(move || {
+            let _owner = telemetry(&state, &project)?;
+            q.resolve(&state.historian, PREVIOUS)
+                .map_err(ApiError::from)
+        })
+        .await
 }
 
 /// Live alarm states (severity-major, standing first). Defined by the
 /// project's alarms.toml; evaluated while a program runs.
 pub async fn runtime_alarms(
     State(state): State<AppState>,
-    project: ProjectName,
-) -> Result<Json<Vec<ironplc_bridge::monitor::AlarmState>>, ApiError> {
+    project: RunTarget,
+) -> Result<Json<Vec<ia2_engine::monitor::AlarmState>>, ApiError> {
     let _owner = telemetry(&state, &project)?;
     Ok(Json(state.alarms.lock().states()))
 }
@@ -109,15 +224,16 @@ pub async fn runtime_alarms(
 /// Acknowledge one alarm. 404 for an unknown id.
 pub async fn runtime_alarm_ack(
     State(state): State<AppState>,
-    project: ProjectName,
+    project: RunTarget,
     headers: axum::http::HeaderMap,
     AxumPath(id): AxumPath<String>,
-) -> Result<Json<ironplc_bridge::monitor::AlarmState>, ApiError> {
+    _body: axum::body::Bytes,
+) -> Result<Json<ia2_engine::monitor::AlarmState>, ApiError> {
     let _owner = telemetry(&state, &project)?;
     // Masking a standing alarm is a mutating operator action —
     // attributed like every other mutating runtime route (ADR-0002).
     state.maybe_attribute_external(origin_of(&headers).as_deref(), format!("ack {id}"));
-    let now_us = ironplc_bridge::monitor::wall_now_us();
+    let now_us = ia2_engine::monitor::wall_now_us();
     state
         .alarms
         .lock()
@@ -139,263 +255,22 @@ fn default_journal_limit() -> usize {
 /// Most-recent-first alarm journal (raised / acked / returned).
 pub async fn runtime_alarm_journal(
     State(state): State<AppState>,
-    project: ProjectName,
+    project: RunTarget,
     axum::extract::Query(q): axum::extract::Query<JournalQuery>,
-) -> Result<Json<Vec<ironplc_bridge::monitor::AlarmJournalEntry>>, ApiError> {
+) -> Result<Json<Vec<ia2_engine::monitor::AlarmJournalEntry>>, ApiError> {
     let _owner = telemetry(&state, &project)?;
     Ok(Json(state.alarms.lock().journal(q.limit)))
 }
 
-#[derive(Debug, Serialize, TS)]
-#[ts(export)]
-pub struct RuntimeStatus {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub retain: Option<ironplc_bridge::retain::RetainStatus>,
-    pub running: bool,
-    /// Owner of the global live program. `project` is the queried project.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub running_project: Option<String>,
-    pub project: Option<String>,
-    /// Program instances declared in tasks.toml (what's actually scheduled).
-    pub program_instances: Vec<String>,
-    /// Device names declared in the project's `devices/` files — configuration,
-    /// not connectivity. See `device_health` for whether they are actually up.
-    pub devices: Vec<String>,
-    /// Live per-device fieldbus health from the running program: `healthy:
-    /// false` means that device's inputs are frozen at last-known values and
-    /// its outputs are being dropped, while the scan loop keeps running and
-    /// `running` stays `true`. Empty when nothing is running.
-    ///
-    /// Without this, a UI built on `/api/runtime/status` cannot distinguish a
-    /// healthy plant from one whose bus died — the variable values alone never
-    /// reveal it (see `DeviceHealth`).
-    pub device_health: Vec<DeviceHealth>,
-    /// Normal output publication is inhibited until this run is restarted.
-    /// The VM may keep computing. This flag does not confirm any device's
-    /// safe-value writes; inspect `failsafe_status` separately.
-    pub watchdog_tripped: bool,
-    pub latch_reason: Option<String>,
-    /// Latest attempts on owned adapters. Acknowledgement is adapter-scoped,
-    /// not wire delivery or physical readback. None before an attempt.
-    pub failsafe_status: Option<ironplc_bridge::FailsafeStatus>,
-    /// Fastest task interval in ms — the cadence at which `scan_count` can
-    /// advance, since it is the max across units. A client judging "is this
-    /// live data current?" needs this: `interval_ms` has no upper bound, and
-    /// on a 5 s-cycle project a 4 s-old value is the newest one that exists,
-    /// so a fixed staleness window would refuse every operator write between
-    /// scans. It says nothing about how long a scan actually takes — the
-    /// overrun watchdog owns that.
-    /// `None` when nothing is running.
-    pub scan_period_ms: Option<u32>,
-    /// Scan deadlines missed since the program started, summed over units, and
-    /// the longest streak any unit is currently on.
-    ///
-    /// The overrun log line fires ONCE per unit and then suppresses itself, so
-    /// after it scrolls away nothing else answers "is this runtime still
-    /// missing deadlines?". `watchdog_tripped` only covers the terminal case.
-    /// A total that climbs between two polls means it is missing them now; the
-    /// streak is the distance to the trip threshold.
-    ///
-    /// This is the ACHIEVED cadence. `scan_period_ms` is the configured one and
-    /// says nothing about whether it is being met.
-    /// Both `None` when nothing is running.
-    pub scan_overruns: Option<u64>,
-    pub consecutive_scan_overruns: Option<u32>,
-    /// Execution time of the most recent scan tick in µs (`None` when stopped).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub last_scan_us: Option<u64>,
-    /// Peak observed scan tick duration in µs since program start (`None` when stopped).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub max_scan_us: Option<u64>,
-    /// Scan count from the most recent snapshot; 0 before the first one.
-    pub scan_count: u64,
-    /// Timestamp_us of the most recent snapshot, or 0.
-    pub last_snapshot_us: u64,
-    pub last_error: Option<String>,
-    /// What kind of run is active (isolated vs scheduled) and which
-    /// PROGRAM(s) it covers. Populated from `AppState.running_info`
-    /// which the /api/run handler writes when it starts a program;
-    /// cleared on /api/stop and on close-project. `None` here just
-    /// means nothing is currently running.
-    pub running_info: Option<RunningInfo>,
-    /// Current scan-loop mode (`running` / `paused` / `step{remaining}`).
-    /// `None` when nothing's running.
-    pub mode: Option<RuntimeMode>,
-    /// Currently-forced variables in `name=value` pairs, sorted by name.
-    /// Empty when no force is active. The shape matches the in-memory
-    /// HashMap snapshot from `ProgramHandle::forces()`.
-    pub forces: Vec<ForceEntry>,
-}
-
-pub use ironplc_bridge::monitor::ForceEntry;
-
-/// One-shot overview of the runtime — designed for agents who want
-/// "what's going on right now" without composing /health + /api/project
-/// + the SSE stream.
-///
-/// Multi-project note: status is scoped to whichever project the
-/// caller named in `X-IA2-Project` (falling back to active). The
-/// `running_info` field reports the globally-running program even if
-/// it doesn't belong to the queried project; the IDE renders this as
-/// "running: <project>/<program>" so the user can see when their
-/// window is observing a sibling project's run.
-pub async fn runtime_status(
-    State(state): State<AppState>,
-    project: ProjectName,
-) -> Json<RuntimeStatus> {
-    // Project-scoped fields: pulled from whichever project the
-    // header (or active fallback) names. Cached by (tasks.toml mtime,
-    // devices/ mtime) + invalidated on mutations so 1 Hz status polling
-    // avoids re-reading and parsing every TOML file on disk.
-    let (project_name, programs, devices) =
-        {
-            let guard = state.projects.lock();
-            let store = match project.as_deref() {
-                Some(name) => guard.get(name),
-                None => guard.active(),
-            };
-            match store {
-                Some(store) => {
-                    let name = store.name().to_string();
-                    let root = store.root();
-                    let tasks_mtime = std::fs::metadata(root.join("tasks.toml"))
-                        .and_then(|m| m.modified())
-                        .ok();
-                    let devices_mtime = std::fs::metadata(root.join("devices"))
-                        .and_then(|m| m.modified())
-                        .ok();
-                    let cached = state.status_meta_cache.lock().get(&name).and_then(
-                        |(tm, dm, progs, devs)| {
-                            (*tm == tasks_mtime && *dm == devices_mtime)
-                                .then(|| (progs.clone(), devs.clone()))
-                        },
-                    );
-                    let (programs, devices) = match cached {
-                        Some(hit) => hit,
-                        None => {
-                            let tasks = store.read_tasks().ok().flatten().unwrap_or_default();
-                            let programs: Vec<String> =
-                                tasks.programs.iter().map(|p| p.instance.clone()).collect();
-                            let devices: Vec<String> = store
-                                .list_devices()
-                                .map(|ds| ds.iter().map(|d| d.name.clone()).collect())
-                                .unwrap_or_default();
-                            state.status_meta_cache.lock().insert(
-                                name.clone(),
-                                (
-                                    tasks_mtime,
-                                    devices_mtime,
-                                    programs.clone(),
-                                    devices.clone(),
-                                ),
-                            );
-                            (programs, devices)
-                        }
-                    };
-                    (Some(name), programs, devices)
-                }
-                None => (None, vec![], vec![]),
-            }
-        };
-    // Read counters and errors from the same generation as running_project.
-    let guard = state.program.lock();
-    let (scan_count, last_snapshot_us) = {
-        let snap = state.last_snapshot.lock();
-        match snap.as_ref() {
-            Some(s) => (s.scan_count, s.timestamp_us),
-            None => (0, 0),
-        }
-    };
-    let last_error = state.last_error.lock().clone();
-    let (
-        running_project,
-        running_info,
-        mode,
-        forces,
-        device_health,
-        watchdog_tripped,
-        latch_reason,
-        failsafe_status,
-        scan_period_ms,
-        scan_overruns,
-        consecutive_scan_overruns,
-        last_scan_us,
-        max_scan_us,
-    ) = {
-        match guard.as_ref() {
-            Some(rp) => (
-                Some(rp.project_name.clone()),
-                state.running_info.lock().clone(),
-                Some(rp.handle.mode()),
-                ironplc_bridge::monitor::force_entries(&rp.handle),
-                rp.handle.device_health(),
-                rp.handle.watchdog_tripped(),
-                rp.handle.latch_reason(),
-                rp.handle.failsafe_status(),
-                Some(rp.handle.scan_period_ms()),
-                Some(rp.handle.scan_overruns()),
-                Some(rp.handle.consecutive_scan_overruns()),
-                Some(rp.handle.last_scan_us()),
-                Some(rp.handle.max_scan_us()),
-            ),
-            None => (
-                None,
-                None,
-                None,
-                vec![],
-                vec![],
-                false,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ),
-        }
-    };
-    drop(guard);
-    let retain = project_name
-        .as_ref()
-        .and_then(|name| state.retain_controls.lock().get(name).cloned())
-        .map(|c| c.status());
-    Json(RuntimeStatus {
-        retain,
-        running: running_project.is_some(),
-        running_project,
-        project: project_name,
-        program_instances: programs,
-        devices,
-        device_health,
-        watchdog_tripped,
-        latch_reason,
-        failsafe_status,
-        scan_period_ms,
-        scan_overruns,
-        consecutive_scan_overruns,
-        last_scan_us,
-        max_scan_us,
-        scan_count,
-        last_snapshot_us,
-        last_error,
-        running_info,
-        mode,
-        forces,
-    })
-}
+mod status;
+use ia2_engine::monitor::ForceEntry;
+pub use status::runtime_status;
 
 #[derive(Debug, Deserialize, TS)]
 #[ts(export)]
 pub struct WriteVariableRequest {
-    /// Raw i32 value to write — the VM's variable-write primitive is
-    /// `write_variable(VarIndex, i32)`, so callers map their domain type
-    /// to an i32 (BOOL → 0/1, USINT/UINT → numeric, etc.).
-    pub value: i32,
+    /// A signed word or a typed IEC scalar matching the declaration.
+    pub value: DebugValue,
     /// Momentary hold: after `pulse_ms` the SERVER writes 0 back. The
     /// reset guarantee lives here — not in a page timer — so a closed
     /// tab or suspended tablet can't leave a momentary command latched
@@ -408,8 +283,9 @@ pub struct WriteVariableRequest {
 #[derive(Debug, Serialize, TS)]
 #[ts(export)]
 pub struct WriteVariableResponse {
+    pub sample_after: u64,
     pub name: String,
-    pub value: i32,
+    pub value: DebugValue,
     /// Set when the value landed in the VM but the device carrying this
     /// variable has a dead transport, so it is NOT reaching the field.
     /// The write is still applied — a Stop that arrives late when the link
@@ -427,7 +303,7 @@ pub struct WriteVariableResponse {
 /// running.
 pub async fn write_runtime_variable(
     State(state): State<AppState>,
-    project: ProjectName,
+    project: RunTarget,
     headers: axum::http::HeaderMap,
     AxumPath(name): AxumPath<String>,
     Json(req): Json<WriteVariableRequest>,
@@ -437,8 +313,9 @@ pub async fn write_runtime_variable(
     // The momentary-pulse reset guarantee lives in the shared monitor
     // core — one implementation for IDE server and edge runtime.
     let outcome =
-        ironplc_bridge::monitor::write_with_pulse(&handle, &name, req.value, req.pulse_ms).await?;
+        ia2_engine::monitor::write_with_pulse(&handle, &name, req.value, req.pulse_ms).await?;
     Ok(Json(WriteVariableResponse {
+        sample_after: outcome.sample_after,
         name,
         value: outcome.value,
         undelivered_device: outcome.undelivered_device,
@@ -455,12 +332,12 @@ pub async fn write_runtime_variable(
 //  loop can validate the variable name before the ack comes back.
 // ============================================================
 
-pub use ironplc_bridge::monitor::{ModeResponse, StepRequest};
+pub use ia2_engine::monitor::{ModeResponse, StepRequest};
 
 #[derive(Debug, Deserialize, TS)]
 #[ts(export)]
 pub struct ForceRequest {
-    pub value: i32,
+    pub value: DebugValue,
 }
 
 /// Origin of a mutating request for attribution (ADR-0002): the
@@ -482,52 +359,49 @@ pub(crate) fn origin_of(headers: &axum::http::HeaderMap) -> Option<String> {
 /// Check an explicit selector and clone the handle in the same critical
 /// section. A run in another window may have replaced the observed one
 /// between the client's status read and this request.
-fn live_program(state: &AppState, project: &ProjectName) -> Result<ProgramHandle, ApiError> {
-    let slot = state.program.lock();
-    let rp = slot
-        .as_ref()
-        .ok_or_else(|| ApiError::Conflict("no program running".into()))?;
-    check_owner(project, &rp.project_name)?;
-    Ok(rp.handle.clone())
+fn live_program(state: &AppState, target: &RunTarget) -> Result<ProgramHandle, ApiError> {
+    target.live(state.program.lock().as_ref()).cloned()
 }
 
 pub async fn runtime_pause(
     State(state): State<AppState>,
-    project: ProjectName,
+    project: RunTarget,
     headers: axum::http::HeaderMap,
+    _body: axum::body::Bytes,
 ) -> Result<Json<ModeResponse>, ApiError> {
     let handle = live_program(&state, &project)?;
     state.maybe_attribute_external(origin_of(&headers).as_deref(), "pause".into());
-    Ok(Json(ironplc_bridge::monitor::pause(&handle)))
+    Ok(Json(ia2_engine::monitor::pause(&handle)))
 }
 
 pub async fn runtime_resume(
     State(state): State<AppState>,
-    project: ProjectName,
+    project: RunTarget,
     headers: axum::http::HeaderMap,
+    _body: axum::body::Bytes,
 ) -> Result<Json<ModeResponse>, ApiError> {
     let handle = live_program(&state, &project)?;
     state.maybe_attribute_external(origin_of(&headers).as_deref(), "resume".into());
-    Ok(Json(ironplc_bridge::monitor::resume(&handle)))
+    Ok(Json(ia2_engine::monitor::resume(&handle)))
 }
 
 pub async fn runtime_step(
     State(state): State<AppState>,
-    project: ProjectName,
+    project: RunTarget,
     headers: axum::http::HeaderMap,
     body: Option<Json<StepRequest>>,
 ) -> Result<Json<ModeResponse>, ApiError> {
     let handle = live_program(&state, &project)?;
     let cycles = body.map(|Json(r)| r.cycles).unwrap_or(1);
     state.maybe_attribute_external(origin_of(&headers).as_deref(), format!("step {cycles}"));
-    Ok(Json(ironplc_bridge::monitor::step(&handle, cycles)))
+    Ok(Json(ia2_engine::monitor::step(&handle, cycles)))
 }
 
 #[derive(Debug, Serialize, TS)]
 #[ts(export)]
 pub struct ForceResponse {
     pub name: String,
-    pub value: i32,
+    pub value: DebugValue,
 }
 
 /// Pin a variable's value. The scan loop applies it on every cycle
@@ -535,7 +409,7 @@ pub struct ForceResponse {
 /// isn't declared in this POU; 409 if nothing's running.
 pub async fn force_runtime_variable(
     State(state): State<AppState>,
-    project: ProjectName,
+    project: RunTarget,
     headers: axum::http::HeaderMap,
     AxumPath(name): AxumPath<String>,
     Json(req): Json<ForceRequest>,
@@ -550,9 +424,10 @@ pub async fn force_runtime_variable(
 /// forced — convenient for idempotent agent retries.
 pub async fn unforce_runtime_variable(
     State(state): State<AppState>,
-    project: ProjectName,
+    project: RunTarget,
     headers: axum::http::HeaderMap,
     AxumPath(name): AxumPath<String>,
+    _body: axum::body::Bytes,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let handle = live_program(&state, &project)?;
     state.maybe_attribute_external(origin_of(&headers).as_deref(), format!("unforce {name}"));
@@ -573,7 +448,7 @@ pub struct InjectScanStallRequest {
 }
 
 fn default_inject_scans() -> u32 {
-    ironplc_bridge::WATCHDOG_OVERRUN_THRESHOLD + 1
+    ia2_engine::WATCHDOG_OVERRUN_THRESHOLD + 1
 }
 
 /// Fault injection: deliberately stall the next N scans so the scan
@@ -584,7 +459,7 @@ fn default_inject_scans() -> u32 {
 /// there is no undo other than restarting the program.
 pub async fn inject_scan_stall(
     State(state): State<AppState>,
-    project: ProjectName,
+    project: RunTarget,
     headers: axum::http::HeaderMap,
     Json(req): Json<InjectScanStallRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -603,15 +478,17 @@ pub async fn inject_scan_stall(
 /// running (rather than 409) — easier for clients to render.
 pub async fn list_runtime_forces(
     State(state): State<AppState>,
-    project: ProjectName,
-) -> Result<Json<Vec<ForceEntry>>, ApiError> {
-    let slot = state.program.lock();
-    if let Some(rp) = slot.as_ref() {
-        check_owner(&project, &rp.project_name)?;
-        Ok(Json(ironplc_bridge::monitor::force_entries(&rp.handle)))
-    } else {
-        Ok(Json(vec![]))
-    }
+    project: RunTarget,
+) -> Result<axum::response::Response, ApiError> {
+    let view = {
+        let slot = state.program.lock();
+        if slot.is_none() && project.id.is_none() {
+            ia2_engine::ForceSnapshot::default()
+        } else {
+            project.live(slot.as_ref())?.force_snapshot()
+        }
+    };
+    Ok(ia2_http::status::response(&view, None, Some(&view), None))
 }
 
 // ============================================================
@@ -642,17 +519,17 @@ pub async fn edge_runtime_route(
     if !ALLOWED.contains(&op.as_str()) {
         return Err(ApiError::BadRequest(format!("unknown runtime op '{op}'")));
     }
+    let run_id = requested_run(&headers).map_err(|e| ApiError::BadRequest(e.into()))?;
     let origin = origin_of(&headers);
     // An unattributed writer reaching the plant THROUGH the IDE still
     // flashes the takeover overlay (ADR-0002).
     state.maybe_attribute_external(origin.as_deref(), format!("{op} on edge {name}"));
-    let edge = crate::routes::with_project(&state, &project, |store| {
-        store.read_edge(&name).map_err(Into::into)
-    })?;
+    let edge = access::edge(state, project, name).await?;
     let payload = body
         .map(|Json(v)| v)
         .unwrap_or_else(|| serde_json::json!({}));
-    let result = crate::edges::proxy_edge_runtime_op(&edge, &op, &payload, origin.as_deref()).await;
+    let result =
+        crate::edges::proxy_edge_runtime_op(&edge, &op, &payload, origin.as_deref(), run_id).await;
     edge_proxy_response(result)
 }
 
@@ -665,15 +542,15 @@ pub async fn edge_alarm_ack_route(
     project: ProjectName,
     headers: axum::http::HeaderMap,
     AxumPath((name, id)): AxumPath<(String, String)>,
+    _body: axum::body::Bytes,
 ) -> Result<axum::response::Response, ApiError> {
     if id.is_empty() {
         return Err(ApiError::BadRequest("alarm id must not be empty".into()));
     }
+    let run_id = requested_run(&headers).map_err(|e| ApiError::BadRequest(e.into()))?;
     let origin = origin_of(&headers);
     state.maybe_attribute_external(origin.as_deref(), format!("ack alarm {id} on edge {name}"));
-    let edge = crate::routes::with_project(&state, &project, |store| {
-        store.read_edge(&name).map_err(Into::into)
-    })?;
+    let edge = access::edge(state, project, name).await?;
     let encoded_id =
         percent_encoding::utf8_percent_encode(&id, percent_encoding::NON_ALPHANUMERIC).to_string();
     let result = crate::edges::proxy_edge_runtime_op(
@@ -681,6 +558,7 @@ pub async fn edge_alarm_ack_route(
         &format!("alarms/{encoded_id}/ack"),
         &serde_json::json!({}),
         origin.as_deref(),
+        run_id,
     )
     .await;
     edge_proxy_response(result)
@@ -690,17 +568,33 @@ pub async fn edge_alarm_ack_route(
 /// re-served as JSON, a non-2xx edge answer is replayed status+body
 /// verbatim, and only transport faults become this server's own 500.
 /// Split out of the handler so the passthrough is unit-testable.
-fn edge_proxy_response(
-    result: Result<serde_json::Value, crate::edges::EdgeRuntimeError>,
+pub(crate) fn edge_proxy_response(
+    result: crate::edges::ProxyReply,
 ) -> Result<axum::response::Response, ApiError> {
     use axum::response::IntoResponse as _;
     match result {
-        Ok(v) => Ok(Json(v).into_response()),
+        Ok((code, body)) => Ok((
+            axum::http::StatusCode::from_u16(code).expect("validated HTTP status"),
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            body,
+        )
+            .into_response()),
         Err(crate::edges::EdgeRuntimeError::Status { code, body }) => {
             let status = axum::http::StatusCode::from_u16(code)
                 .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
-            Ok((status, body).into_response())
+            Ok((
+                status,
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    "text/plain; charset=utf-8",
+                )],
+                body,
+            )
+                .into_response())
         }
+        Err(crate::edges::EdgeRuntimeError::Busy) => Err(ApiError::TooManyRequests(
+            "Too many edge requests in flight".into(),
+        )),
         Err(crate::edges::EdgeRuntimeError::Transport(e)) => Err(ApiError::Internal(e)),
     }
 }
@@ -715,24 +609,21 @@ pub async fn edge_audit_route(
     State(state): State<AppState>,
     project: ProjectName,
     AxumPath(name): AxumPath<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let edge = crate::routes::with_project(&state, &project, |store| {
-        store.read_edge(&name).map_err(Into::into)
-    })?;
-    crate::edges::fetch_edge_json(&edge, "/audit")
-        .await
-        .map(Json)
-        .map_err(ApiError::Internal)
+) -> Result<axum::response::Response, ApiError> {
+    let edge = access::edge(state, project, name).await?;
+    crate::runtime_routes::edge_proxy_response(
+        crate::edges::proxy_edge_runtime_get(&edge, "audit").await,
+    )
 }
 
 /// Read-only diagnostic upload; no write attribution or scan mutation.
 pub async fn runtime_sdo_upload(
     State(state): State<AppState>,
-    project: ProjectName,
-    axum::extract::Query(query): axum::extract::Query<ironplc_bridge::monitor::sdo::UploadQuery>,
+    project: RunTarget,
+    axum::extract::Query(query): axum::extract::Query<ia2_engine::monitor::sdo::UploadQuery>,
 ) -> Result<impl axum::response::IntoResponse, ApiError> {
     let handle = live_program(&state, &project)?;
-    let (status, body) = ironplc_bridge::monitor::sdo::upload(&handle, query).await;
+    let (status, body) = ia2_engine::monitor::sdo::upload(&handle, query).await;
     Ok((
         axum::http::StatusCode::from_u16(status).expect("SDO status code"),
         Json(body),
@@ -743,14 +634,12 @@ pub async fn edge_sdo_upload(
     State(state): State<AppState>,
     project: ProjectName,
     AxumPath(name): AxumPath<String>,
-    axum::extract::Query(query): axum::extract::Query<ironplc_bridge::monitor::sdo::UploadQuery>,
+    axum::extract::Query(query): axum::extract::Query<ia2_engine::monitor::sdo::UploadQuery>,
 ) -> Result<axum::response::Response, ApiError> {
     let address = query
         .address()
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    let edge = crate::routes::with_project(&state, &project, |store| {
-        store.read_edge(&name).map_err(Into::into)
-    })?;
+    let edge = access::edge(state, project, name).await?;
     let device =
         percent_encoding::utf8_percent_encode(&query.device, percent_encoding::NON_ALPHANUMERIC);
     let path = format!(
@@ -764,10 +653,9 @@ pub async fn edge_sdo_upload(
 pub async fn engineering_history(
     State(state): State<AppState>,
     project: ProjectName,
-) -> Result<Json<ironplc_bridge::monitor::engineering::EngineeringHistory>, ApiError> {
-    let directory = crate::routes::with_project(&state, &project, |store| {
-        Ok(store.root().join("state/engineering"))
-    })?;
+) -> Result<Json<ia2_engine::monitor::engineering::EngineeringHistory>, ApiError> {
+    let store = access::owned_store(&state, &project)?;
+    let directory = store.root().join("state/engineering");
     state
         .engineering
         .history(directory)
@@ -779,16 +667,13 @@ pub async fn engineering_history(
 pub async fn engineering_refresh(
     State(state): State<AppState>,
     project: ProjectName,
-    Json(target): Json<ironplc_bridge::monitor::engineering::EngineeringTarget>,
+    Json(target): Json<ia2_engine::monitor::engineering::EngineeringTarget>,
 ) -> Result<axum::response::Response, ApiError> {
     use axum::response::IntoResponse;
     target.validate().map_err(ApiError::BadRequest)?;
-    let (name, directory) = crate::routes::with_project(&state, &project, |store| {
-        Ok((
-            store.name().to_owned(),
-            store.root().join("state/engineering"),
-        ))
-    })?;
+    let store = access::owned_store(&state, &project)?;
+    let name = store.name().to_owned();
+    let directory = store.root().join("state/engineering");
     let handle = {
         let program = state.program.lock();
         let running = program.as_ref().filter(|p| p.project_name == name)
@@ -816,9 +701,7 @@ pub async fn edge_engineering_history(
     project: ProjectName,
     AxumPath(name): AxumPath<String>,
 ) -> Result<axum::response::Response, ApiError> {
-    let edge = crate::routes::with_project(&state, &project, |store| {
-        store.read_edge(&name).map_err(Into::into)
-    })?;
+    let edge = access::edge(state, project, name).await?;
     edge_proxy_response(crate::edges::proxy_edge_runtime_get(&edge, "engineering-state").await)
 }
 
@@ -826,17 +709,16 @@ pub async fn edge_engineering_refresh(
     State(state): State<AppState>,
     project: ProjectName,
     AxumPath(name): AxumPath<String>,
-    Json(target): Json<ironplc_bridge::monitor::engineering::EngineeringTarget>,
+    Json(target): Json<ia2_engine::monitor::engineering::EngineeringTarget>,
 ) -> Result<axum::response::Response, ApiError> {
     target.validate().map_err(ApiError::BadRequest)?;
-    let edge = crate::routes::with_project(&state, &project, |store| {
-        store.read_edge(&name).map_err(Into::into)
-    })?;
+    let edge = access::edge(state, project, name).await?;
     edge_proxy_response(
         crate::edges::proxy_edge_runtime_op(
             &edge,
             "engineering-state/refresh",
             &serde_json::to_value(target).expect("target JSON"),
+            None,
             None,
         )
         .await,
@@ -846,7 +728,7 @@ pub async fn edge_engineering_refresh(
 fn retain_control(
     state: &AppState,
     project: &ProjectName,
-) -> Result<std::sync::Arc<ironplc_bridge::retain::RetainControl>, ApiError> {
+) -> Result<std::sync::Arc<ia2_engine::retain::RetainControl>, ApiError> {
     let name = {
         let projects = state.projects.lock();
         match project.as_deref() {
@@ -860,37 +742,89 @@ fn retain_control(
     state.retain_controls.lock().get(&name).cloned().ok_or_else(|| ApiError::Conflict("no RETAIN result for this project's current server session; start the intended run first".into()))
 }
 
+/// Keep the route explicit. An older edge may silently ignore a new
+/// query flag and return samples from the wrong run.
+pub async fn edge_history<const PREVIOUS: bool>(
+    State(state): State<AppState>,
+    project: ProjectName,
+    AxumPath(name): AxumPath<String>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<ia2_engine::monitor::HistoryQuery>,
+) -> Result<axum::response::Response, ApiError> {
+    use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+    let run = requested_run(&headers).map_err(|e| ApiError::BadRequest(e.into()))?;
+    let route = if PREVIOUS {
+        "history/previous"
+    } else {
+        "history"
+    };
+    let path = format!(
+        "{route}?vars={}&from_us={}&to_us={}&step_ms={}",
+        utf8_percent_encode(&q.vars, NON_ALPHANUMERIC),
+        q.from_us,
+        q.to_us,
+        q.step_ms,
+    );
+    let edge = access::edge(state, project, name).await?;
+    edge_proxy_response(crate::edges::proxy_edge_runtime_get_for_run(&edge, &path, run).await)
+}
+
+pub async fn edge_timing(
+    State(state): State<AppState>,
+    project: ProjectName,
+    AxumPath(name): AxumPath<String>,
+    headers: axum::http::HeaderMap,
+) -> Result<axum::response::Response, ApiError> {
+    let run = requested_run(&headers).map_err(|e| ApiError::BadRequest(e.into()))?;
+    let edge = access::edge(state, project, name).await?;
+    edge_proxy_response(crate::edges::proxy_edge_runtime_get_for_run(&edge, "timing", run).await)
+}
+
+pub async fn runtime_timing(
+    State(state): State<AppState>,
+    target: RunTarget,
+) -> Result<axum::response::Response, ApiError> {
+    let reader = target.live(state.program.lock().as_ref())?.timing();
+    Ok(ia2_http::json::timing(reader).await)
+}
+
 pub async fn runtime_retain(
     State(state): State<AppState>,
     project: ProjectName,
-) -> Result<Json<ironplc_bridge::retain::RetainStatus>, ApiError> {
-    Ok(Json(retain_control(&state, &project)?.status()))
+) -> Result<axum::response::Response, ApiError> {
+    Ok(ia2_http::status::retain(
+        &retain_control(&state, &project)?.status(),
+    ))
 }
 
 pub async fn runtime_retain_checkpoint(
     State(state): State<AppState>,
     project: ProjectName,
-) -> Result<Json<ironplc_bridge::retain::CheckpointExport>, ApiError> {
-    retain_control(&state, &project)?
-        .checkpoint()
-        .map(Json)
-        .ok_or_else(|| {
-            ApiError::Conflict("no durability-confirmed RETAIN checkpoint from this run".into())
+) -> axum::response::Response {
+    ia2_http::json::CHECKPOINT
+        .respond(move || {
+            retain_control(&state, &project)?
+                .checkpoint()
+                .ok_or_else(|| {
+                    ApiError::Conflict(
+                        "no durability-confirmed RETAIN checkpoint from this run".into(),
+                    )
+                })
         })
+        .await
 }
 
 pub async fn runtime_retain_resolve(
     State(state): State<AppState>,
     project: ProjectName,
     headers: axum::http::HeaderMap,
-    Json(request): Json<ironplc_bridge::retain::ResolveRequest>,
-) -> Result<Json<ironplc_bridge::retain::ResolveResult>, ApiError> {
+    Json(request): Json<ia2_engine::retain::ResolveRequest>,
+) -> Result<Json<ia2_engine::retain::ResolveResult>, ApiError> {
     let _gate = state.run_gate.lock().await;
     let control = retain_control(&state, &project)?;
     state.maybe_attribute_external(origin_of(&headers).as_deref(), "resolve RETAIN".into());
-    tokio::task::spawn_blocking(move || control.resolve(&request))
-        .await
-        .map_err(|e| ApiError::Internal(e.to_string()))?
+    ia2_engine::background::run(move || control.resolve(&request))
+        .await?
         .map(Json)
         .map_err(ApiError::Conflict)
 }
@@ -927,7 +861,7 @@ mod edge_proxy_tests {
 
     #[tokio::test]
     async fn edge_success_is_served_as_json() {
-        let ok = edge_proxy_response(Ok(serde_json::json!({ "ok": true }))).unwrap();
+        let ok = edge_proxy_response(Ok((200, r#"{"ok":true}"#.into()))).unwrap();
         assert_eq!(ok.status(), axum::http::StatusCode::OK);
     }
 

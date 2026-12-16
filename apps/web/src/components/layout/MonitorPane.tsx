@@ -12,7 +12,7 @@ import {
   Unlock,
   X,
 } from "@/components/ui/icons"
-import { outputLatchMessage } from "@/lib/output-latch"
+import { outputLatchMessage, projectRuntimeError } from "@/lib/output-latch"
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
 
 import { Button } from "@/components/ui/button"
@@ -47,13 +47,12 @@ import {
 import {
   classifyType,
   colorFor,
-  historyToSamples,
+  backfillTrends,
   isBoolType,
   parseVarValue,
   prettyTime,
   pushHistory,
   pushTimedHistory,
-  seedTimedBuffer,
   stripHexPrefix,
   windowSlice,
   type TimedSample,
@@ -64,9 +63,13 @@ import { ScanOverruns, useScanOverruns } from "./ScanOverruns"
 import { MonitorRows, WINDOW_THRESHOLD } from "./MonitorRows"
 import { ScanDetails, type ScanTiming } from "./ScanDetails"
 import { liveFeedStore, useConnected, useLastSnapshot, useSnapshotFresh } from "@/state/live-feed"
+import { useLiveAlarms } from "@/lib/use-live-alarms"
 import type { AlarmState } from "@/types/generated/AlarmState"
 import type { VarSnapshot } from "@/types/generated/VarSnapshot"
 import type { VarValue } from "@/types/generated/VarValue"
+import type { RuntimeStatus } from "@/types/generated/RuntimeStatus"
+import { FaultStack } from "./FaultStack"
+import { useStoppedSnapshot } from "./use-stopped-snapshot"
 
 /** Maximum history retention (seconds) stored in timed buffers; users can
  *  inspect 30s, 2m, or 5m windows without losing buffered history. */
@@ -86,6 +89,8 @@ function runningKeyOf(running: RunningInfo): string {
   return `remote:${running.edge}`
 }
 
+const localAlarms = { alarms: fetchRuntimeAlarms, ackAlarm: ackRuntimeAlarm }
+
 export function MonitorPane({
   collapsed,
   onToggleCollapse,
@@ -97,20 +102,20 @@ export function MonitorPane({
   focused?: boolean
   onFocus?: () => void
 }) {
-  const { isRunning, running, runningProject, attached, project } = useRuntime()
+  const { isRunning, running, runningProject, attached, project, stoppedRevision } = useRuntime()
   const otherProject = !attached && runningProject && runningProject !== project?.name ? runningProject : null
   const live = useLastSnapshot()
+  const [statusRun, setStatusRun] = useState<string>()
+  const runId = live?.run_id ?? statusRun
+  const differentRun = !!statusRun && !!live?.run_id && live.run_id !== statusRun
+  const [failure, setFailure] = useState<RuntimeStatus | null>(null)
+  const localProject = !attached && !otherProject ? project?.name : undefined
+  const fault = !isRunning && !differentRun && localProject && failure?.project === localProject ? failure : null
+  const faultTrace = fault?.fault_trace
+  const stopped = useStoppedSnapshot(localProject, live, isRunning, statusRun, fault)
+  const lastSnapshot = otherProject ? null : live ?? stopped
   const connected = useConnected()
   const fresh = useSnapshotFresh()
-  // Retain a read-only last frame for inspection after Stop. Never keep
-  // this frame in the shared feed where an HMI could treat it as current.
-  const held = useRef<{ project: string; frame: VarSnapshot } | null>(null)
-  useEffect(() => {
-    if (attached || otherProject || (isRunning && !live) || held.current?.project !== project?.name) held.current = null
-    if (live && project && !attached && !otherProject) held.current = { project: project.name, frame: live }
-  }, [project, live, attached, otherProject, isRunning])
-  const lastSnapshot = otherProject ? null : live ??
-    (!isRunning && !attached && held.current?.project === project?.name ? held.current?.frame ?? null : null)
 
   const [mode, setMode] = useState<"running" | "paused" | "step" | null>(null)
   const [forces, setForces] = useState<Set<string>>(new Set())
@@ -122,7 +127,7 @@ export function MonitorPane({
   const [runtimeFault, setRuntimeFault] = useState<string | null>(null)
   const [scanTiming, setScanTiming] = useState<ScanTiming | null>(null)
   const feedStale = !!project && isRunning && !!live && (!connected || (!fresh && mode !== "paused"))
-  const canWrite = isRunning && !attached && !otherProject && !feedStale && !statusError
+  const canWrite = isRunning && !attached && !otherProject && !feedStale && !statusError && !differentRun
   const [query, setQuery] = useState("")
   const [quickFilter, setQuickFilter] = useState<QuickFilter>("all")
   const [trendWindowS, setTrendWindowS] = useState<number>(MONITOR_MAX_TREND_WINDOW_S)
@@ -131,10 +136,8 @@ export function MonitorPane({
 
   // Alarms state lives in MonitorPane so collapsed headers stay accurate
   // while heavy table/chart DOM stays unmounted when collapsed.
-  const [alarms, setAlarms] = useState<AlarmState[]>([])
-  const [alarmPollError, setAlarmPollError] = useState<string | null>(null)
-  const [alarmAckError, setAlarmAckError] = useState<string | null>(null)
-  const [ackingAlarmId, setAckingAlarmId] = useState<string | null>(null)
+  const { alarms, pollError: alarmPollError, ackError: alarmAckError, acking: ackingAlarmId, ack: ackAlarm } =
+    useLiveAlarms(isRunning && !attached && !otherProject && (live || statusRun) ? localAlarms : null, runId, project?.name)
   const [showAllAlarms, setShowAllAlarms] = useState(false)
 
   const { observation, observe } = useScanOverruns()
@@ -148,7 +151,9 @@ export function MonitorPane({
       const data = await fetchRuntimeStatus()
       if (revision !== revisionRef.current || poll <= appliedPoll.current) return
       appliedPoll.current = poll
-      if (generation !== liveFeedStore.getGeneration()) return
+      // Reconciliation can clear the feed while this GET is in flight.
+      // A stopped program has no regular poll to replace the discarded GET.
+      if (generation !== liveFeedStore.getGeneration()) return true
       liveFeedStore.setScanPeriodMs(data.scan_period_ms, generation)
       observe(data.running ? data : null, `${data.running_project}/${generation}`)
       const retain = data.retain
@@ -158,6 +163,7 @@ export function MonitorPane({
           ? `RETAIN ${retain.recovery.kind}: ${retain.attention ?? retain.recovery.reason} · durable scan ${retain.persistence.last_durable?.scan_count ?? "not yet"} · pending ${retain.persistence.pending_age_ms ?? 0} ms${retain.persistence.writing ? " · saving" : ""}${retain.persistence.queued ? " · queued" : ""} · final ${retain.persistence.final_save}`
           : null,
       )
+      setStatusRun(data.run_id ?? undefined)
       const nextMode = data.mode?.kind
       setMode(
         nextMode === "running" || nextMode === "paused" || nextMode === "step"
@@ -169,8 +175,9 @@ export function MonitorPane({
         .filter((device) => !device.healthy)
         .map((device) => device.name)
       const latch = outputLatchMessage(data)
+      setFailure(!data.running && data.fault_trace ? data : null)
       setRuntimeFault(
-        [data.last_error, latch].filter(Boolean).join(". ") ||
+        [projectRuntimeError(data), latch].filter(Boolean).join(". ") ||
           (failedDevices.length ? `Device connection lost: ${failedDevices.join(", ")}` : null),
       )
       const lastUs = data.last_scan_us != null ? Number(data.last_scan_us) : null
@@ -179,6 +186,7 @@ export function MonitorPane({
         data.running && lastUs != null && maxUs != null ? { lastUs, maxUs, periodMs: data.scan_period_ms } : null,
       )
       setStatusError(null)
+      return data.teardown?.pending === true
     } catch (error) {
       if (revision === revisionRef.current && poll > appliedPoll.current) {
         appliedPoll.current = poll
@@ -190,27 +198,37 @@ export function MonitorPane({
   }, [observe])
 
   // Fetch status immediately on mount and whenever run/attach state changes;
-  // only keep polling at 1 s while actively running locally (zero idle polling
-  // storm when stopped, while preserving RETAIN/fault visibility on stop!).
+  // Keep observing a stopped run until its final device and RETAIN
+  // results arrive. A completed shutdown has no idle polling timer.
   useEffect(() => {
     observe(null)
+    setFailure(null)
+    setRuntimeFault(null)
     if (attached || otherProject) {
       setStatusError(null)
-      setRuntimeFault(null)
       setRetainNotice(null)
       setMode(null)
+      setStatusRun(undefined)
       setForces(new Set())
       setScanTiming(null)
       return
     }
     let cancelled = false
     let timer: ReturnType<typeof setTimeout> | null = null
+    let pending = false
+    let retryMs = 0
     const tick = async () => {
       if (!commandRef.current) {
-        await refreshStatus().catch(() => {})
+        try {
+          pending = (await refreshStatus()) ?? pending
+          retryMs = 0
+        } catch {
+          // A lost status response need not interrupt the SSE connection.
+          retryMs = Math.min(10_000, retryMs * 2 || 1000)
+        }
       }
-      if (!cancelled && isRunning) {
-        timer = setTimeout(() => void tick(), 1000)
+      if (!cancelled && (isRunning || pending || retryMs || commandRef.current)) {
+        timer = setTimeout(() => void tick(), retryMs || (isRunning ? 1000 : 500))
       }
     }
     void tick()
@@ -219,50 +237,7 @@ export function MonitorPane({
       if (timer !== null) clearTimeout(timer)
       revisionRef.current++
     }
-  }, [isRunning, attached, refreshStatus, observe, otherProject, project?.name])
-
-  // Local alarm polling: skipped while stopped or attached to a remote edge;
-  // uses recursive setTimeout so slow responses never pile up.
-  useEffect(() => {
-    if (!isRunning || attached || otherProject) {
-      setAlarms([])
-      setAlarmPollError(null)
-      setAlarmAckError(null)
-      return
-    }
-    let cancelled = false
-    let timer: ReturnType<typeof setTimeout> | null = null
-    const tick = async () => {
-      try {
-        const a = await fetchRuntimeAlarms()
-        if (!cancelled) {
-          setAlarms(a)
-          setAlarmPollError(null)
-        }
-      } catch (error) {
-        if (!cancelled) setAlarmPollError(`Alarm status unavailable: ${String(error)}`)
-      }
-      if (!cancelled) timer = setTimeout(() => void tick(), 2000)
-    }
-    void tick()
-    return () => {
-      cancelled = true
-      if (timer !== null) clearTimeout(timer)
-    }
-  }, [isRunning, attached, otherProject, project?.name])
-
-  const ackAlarm = useCallback(async (id: string) => {
-    setAckingAlarmId(id)
-    setAlarmAckError(null)
-    try {
-      const updated = await ackRuntimeAlarm(id)
-      setAlarms((previous) => previous.map((alarm) => (alarm.id === id ? updated : alarm)))
-    } catch (error) {
-      setAlarmAckError(`Acknowledge failed: ${String(error)}`)
-    } finally {
-      setAckingAlarmId(null)
-    }
-  }, [])
+  }, [isRunning, stoppedRevision, connected, attached, refreshStatus, observe, otherProject, project?.name, live?.run_id])
 
   const command = useCallback(
     async (label: string, action: () => Promise<string | null | void>) => {
@@ -299,15 +274,11 @@ export function MonitorPane({
   const typeRef = useRef<Map<string, string>>(new Map())
   const lastIngestedRef = useRef<VarSnapshot | null>(null)
   const [historyVersion, setHistoryVersion] = useState(0)
-  const [scopeEpoch, setScopeEpoch] = useState(0)
   const [pinned, setPinned] = useState<Set<string>>(new Set())
-  const pinnedRef = useRef(pinned)
-  pinnedRef.current = pinned
-  const seedEpochRef = useRef(0)
 
   // Preserve pinned trends across POU tab switches! Reset history/pins only
   // when switching projects or starting a different running target.
-  const scopeKey = `${project?.name ?? ""}/${attached?.localPort ?? "local"}::${runningKeyOf(running)}`
+  const scopeKey = `${project?.name ?? ""}/${attached?.localPort ?? "local"}::${runningKeyOf(running)}${isRunning && runId ? `/${runId}` : ""}`
   const prevScopeRef = useRef<string>(scopeKey)
   useEffect(() => {
     if (prevScopeRef.current === scopeKey) return
@@ -316,19 +287,16 @@ export function MonitorPane({
     const [prevProj] = prevScopeRef.current.split("::")
     const [curProj, curRun] = scopeKey.split("::")
     prevScopeRef.current = scopeKey
-    seedEpochRef.current++
     if (prevProj !== curProj) {
       historyRef.current.clear()
       timedRef.current.clear()
       typeRef.current.clear()
       lastIngestedRef.current = null
       setPinned(new Set())
-      setScopeEpoch((n) => n + 1)
     } else if (curRun !== "stopped") {
       historyRef.current.clear()
       timedRef.current.clear()
       lastIngestedRef.current = null
-      setScopeEpoch((n) => n + 1)
     }
     setHistoryVersion((n) => n + 1)
   }, [scopeKey])
@@ -356,43 +324,21 @@ export function MonitorPane({
     if (!collapsed) setHistoryVersion((v) => v + 1)
   }, [lastSnapshot, collapsed])
 
-  const seedTrend = useCallback(async (name: string) => {
-    if (attached || otherProject) return
-    const epoch = seedEpochRef.current
-    try {
-      const resp = await fetchRuntimeHistory([name], { stepMs: 1000 })
-      if (epoch !== seedEpochRef.current || !pinnedRef.current.has(name)) return
-      const s = resp.series.find((x) => x.name === name)
-      if (!s) return
-      const existing = timedRef.current.get(name) ?? []
-      timedRef.current.set(
-        name,
-        seedTimedBuffer(existing, historyToSamples(s.points), MONITOR_MAX_TREND_WINDOW_S),
-      )
-      setHistoryVersion((t) => t + 1)
-    } catch {
-      /* history is best-effort; live feed fills forward */
-    }
-  }, [attached, otherProject])
-
+  // Use the frame's own run ID even after Stop, when no live guard
+  // exists. A late reply from a prior project or pin selection is ignored.
+  const historyRunId = lastSnapshot?.run_id
   useEffect(() => {
-    for (const name of pinned) {
-      if (!timedRef.current.has(name)) {
-        timedRef.current.set(name, [])
-        void seedTrend(name)
-      }
-    }
-    for (const name of [...timedRef.current.keys()]) {
-      if (!pinned.has(name)) timedRef.current.delete(name)
-    }
-  }, [pinned, seedTrend, scopeEpoch])
-
-  useEffect(
-    () => () => {
-      seedEpochRef.current++
-    },
-    [],
-  )
+    const buffers = timedRef.current
+    for (const key of buffers.keys()) if (!pinned.has(key)) buffers.delete(key)
+    for (const key of pinned) if (!buffers.has(key)) buffers.set(key, [])
+    const frame = lastIngestedRef.current
+    if (!pinned.size || attached || otherProject || !frame || frame.run_id !== historyRunId) return
+    const windows = new Map(Array.from(pinned, key => [key, MONITOR_MAX_TREND_WINDOW_S] as const))
+    const request = new AbortController()
+    void backfillTrends(fetchRuntimeHistory, frame, windows, buffers, request.signal, !isRunning)
+      .then(changed => { if (changed) setHistoryVersion(v => v + 1) })
+    return () => request.abort()
+  }, [pinned, scopeKey, historyRunId, attached, otherProject, isRunning])
 
   const togglePin = useCallback((name: string) => {
     setPinned((prev) => {
@@ -446,17 +392,17 @@ export function MonitorPane({
       const currentlyForced = forces.has(variable.name)
       void command(`${currentlyForced ? "Unforce" : "Force"} ${variable.name}`, () =>
         currentlyForced
-          ? unforceVariable(variable.name)
-          : forceVariable(variable.name, currentForceValue(variable), variable.type_name),
+          ? unforceVariable(variable.name, runId)
+          : forceVariable(variable.name, currentForceValue(variable), variable.type_name, runId),
       )
     },
-    [forces, command],
+    [forces, command, runId],
   )
 
   const onWriteVar = useCallback(
-    (name: string, typeName: string, value: number) =>
-      command(`Write ${name}`, () => writeVariable(name, value, typeName)),
-    [command],
+    (name: string, typeName: string, value: number | bigint) =>
+      command(`Write ${name}`, () => writeVariable(name, value, typeName, undefined, runId)),
+    [command, runId],
   )
 
   const alarmCount = standingCount(alarms)
@@ -466,6 +412,7 @@ export function MonitorPane({
       commandError,
       statusError,
       runtimeFault,
+      differentRun && "Run changed · waiting for matching status and values",
       feedStale && (connected ? "Scan feedback stale" : "Live feedback disconnected"),
       collapsed ? alarmError : null,
       collapsed && retainAttention ? retainNotice : null,
@@ -499,6 +446,11 @@ export function MonitorPane({
                   {error}
                 </span>
               )}
+              {collapsed && faultTrace && !statusError && (
+                <button type="button" className="whitespace-nowrap underline underline-offset-2" onClick={onToggleCollapse}>
+                  Show call stack
+                </button>
+              )}
             </>
           }
           actions={
@@ -508,7 +460,7 @@ export function MonitorPane({
               )}
               {lastSnapshot && (
                 <span className="whitespace-nowrap font-mono text-xs tabular-nums text-muted-foreground">
-                  {stale && "Last "}scan #{Number(lastSnapshot.scan_count)}
+                  {faultTrace ? "Last published scan" : stale ? "Last scan" : "scan"} #{Number(lastSnapshot.scan_count)}
                 </span>
               )}
               {onFocus && (
@@ -621,10 +573,10 @@ export function MonitorPane({
                 <DebugToolbar
                   mode={mode}
                   pending={pendingCommand}
-                  disabled={!!pendingCommand || !!statusError || !mode}
-                  onPause={() => void command("Pause", pauseRuntime)}
-                  onResume={() => void command("Resume", resumeRuntime)}
-                  onStep={() => void command("Step", () => stepRuntime(1))}
+                  disabled={!!pendingCommand || !!statusError || differentRun || !mode}
+                  onPause={() => void command("Pause", () => pauseRuntime(runId))}
+                  onResume={() => void command("Resume", () => resumeRuntime(runId))}
+                  onStep={() => void command("Step", () => stepRuntime(1, runId))}
                 />
               )}
               {attached && <span className="text-xs text-muted-foreground">Remote values · read only</span>}
@@ -636,6 +588,9 @@ export function MonitorPane({
               className="shrink-0 border-y border-destructive/20 bg-destructive/5 px-4 py-2 text-xs text-destructive"
             >
               {error}
+              {faultTrace && project && !attached && !otherProject && !statusError && (
+                <FaultStack project={project.name} trace={faultTrace} onNavigate={focused ? onFocus : undefined} />
+              )}
             </div>
           )}
           {pendingCommand && (
@@ -679,6 +634,13 @@ export function MonitorPane({
             {otherProject ? (
               <EmptyState className="px-4 py-4" title={`The controller is running ${otherProject}`}
                 description="Open that project to inspect its values and issue debug commands." />
+            ) : faultTrace && !lastSnapshot ? (
+              <EmptyState
+                className="px-4 py-4 [&_h2+div]:mt-1"
+                title={!fault.scan_count ? "No scan was published" : stopped === undefined && statusRun
+                  ? "Loading last published scan" : "Last published scan unavailable"}
+                description="The interrupted scan produced no snapshot."
+              />
             ) : !lastSnapshot ? (
               <EmptyState
                 className="px-4 py-4 [&_h2+div]:mt-1"
@@ -727,7 +689,7 @@ export function MonitorPane({
                 </thead>
                 <MonitorRows variables={visibleVars} renderRow={(variable, key, rowIndex, top) => (
                   <VarRow
-                    key={key}
+                    key={`${runId ?? ""}/${key}`}
                     rowIndex={rowIndex}
                     top={top}
                     v={variable}
@@ -888,7 +850,7 @@ interface VarRowProps {
   canWrite: boolean
   forced: boolean
   onToggleForce: (v: VarValue) => void
-  onWrite: (name: string, typeName: string, value: number) => Promise<boolean>
+  onWrite: (name: string, typeName: string, value: number | bigint) => Promise<boolean>
 }
 
 const VarRow = memo(function VarRow({
@@ -908,10 +870,11 @@ const VarRow = memo(function VarRow({
   const category = classifyType(v.type_name)
   const trendable = category === "numeric" || category === "bool" || category === "bits"
   const inputStale = v.input?.stale === true
-  const writable = canWrite && !inputStale && canWriteMonitorType(v.type_name)
-  const forceable = writable || (canWrite && forced && canWriteMonitorType(v.type_name))
+  const supported = canWrite && canWriteMonitorType(v.type_name)
+  const writable = supported && !inputStale && (!v.access || v.access === "write")
+  const forceable = supported && (forced || (!inputStale && v.access !== "read_only"))
   const handleWrite = useCallback(
-    (value: number) => onWrite(v.name, v.type_name, value),
+    (value: number | bigint) => onWrite(v.name, v.type_name, value),
     [onWrite, v.name, v.type_name],
   )
   return (
@@ -1010,7 +973,7 @@ function ValueCell({
   v: VarValue
   cat: VarCategory
   canWrite: boolean
-  onWrite: (value: number) => Promise<boolean>
+  onWrite: (value: number | bigint) => Promise<boolean>
 }) {
   if (canWrite && cat === "bool") {
     const on = v.value === "TRUE"
@@ -1029,7 +992,7 @@ function ValueCell({
       </button>
     )
   }
-  if (canWrite && cat === "numeric") {
+  if (canWrite && (cat === "numeric" || cat === "bits")) {
     return <NumericEditor name={v.name} typeName={v.type_name} value={v.value} onWrite={onWrite} />
   }
   return (
@@ -1053,7 +1016,7 @@ export function NumericEditor({
   name: string
   typeName: string
   value: string
-  onWrite: (value: number) => Promise<boolean>
+  onWrite: (value: number | bigint) => Promise<boolean>
 }) {
   const [draft, setDraft] = useState(value)
   const [editing, setEditing] = useState(false)
@@ -1078,7 +1041,7 @@ export function NumericEditor({
     <div className="inline-flex max-w-48 flex-col items-end">
       <input
         type="text"
-        inputMode="decimal"
+        inputMode={classifyType(typeName) === "bits" ? "text" : "decimal"}
         aria-label={`Value for ${name}`}
         aria-invalid={!!error}
         value={editing ? draft : value}
@@ -1112,10 +1075,11 @@ export function NumericEditor({
           }
         }}
         className={cn(
-          "h-7 w-24 rounded border border-border/60 bg-background px-2 text-right font-mono text-[13px] tabular-nums hover:border-input focus:border-ring focus:outline-none",
+          "h-7 rounded border border-border/60 bg-background px-2 text-right font-mono text-[13px] tabular-nums hover:border-input focus:border-ring focus:outline-none",
+          /^(LINT|ULINT|LWORD|LREAL)$/i.test(typeName) ? "w-48" : "w-24",
           error && "border-destructive",
         )}
-        title="Enter to write · Escape to cancel"
+        title={`${value} · Enter to write · Escape to cancel`}
       />
       {error && (
         <span role="alert" className="text-xs text-destructive">
@@ -1226,12 +1190,6 @@ function renderValue(cat: VarCategory, v: VarValue): string {
   switch (cat) {
     case "time":
       return prettyTime(v.value)
-    case "bool":
-      return v.value === "TRUE" ? "TRUE" : "FALSE"
-    case "fb":
-      return "instance"
-    case "text":
-      return v.value
     default:
       return v.value
   }

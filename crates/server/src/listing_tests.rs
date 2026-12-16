@@ -1,4 +1,4 @@
-//! A saved source the compiler panics on must not take the listings down:
+//! A saved source with a compiler error must not take the listings down:
 //! the project tree, the file itself and the cross-POU indexes keep
 //! answering, so the file can still be opened and fixed.
 //!
@@ -14,25 +14,22 @@ use tower::ServiceExt;
 
 use crate::{hmi_routes, routes, state::AppState};
 
-/// A direct address with no size letter makes the vendored compiler
-/// (v0.248.0) panic inside its parser. If a later vendor version parses
-/// this source, the requests below succeed for the ordinary reason and
-/// these tests only pin that; none of them asserts that `bad` lists nothing.
-const PANICS_TODAY: &str = "PROGRAM bad\nVAR\n  x AT %I1 : BOOL;\nEND_VAR\nEND_PROGRAM\n";
+/// An unsupported direct address must not make neighboring POUs unreadable.
+const INVALID_ADDRESS: &str = "PROGRAM bad\nVAR\n  x AT %I1 : BOOL;\nEND_VAR\nEND_PROGRAM\n";
 const GOOD: &str = "PROGRAM good\nVAR\n  level : INT;\nEND_VAR\nEND_PROGRAM\n";
 
 fn setup() -> (tempfile::TempDir, Router) {
     let dir = tempfile::tempdir().unwrap();
     let store = project::ProjectStore::create(dir.path().join("p"), "p").unwrap();
-    for (path, source) in [("good", GOOD), ("bad", PANICS_TODAY)] {
+    for (path, source) in [("good", GOOD), ("bad", INVALID_ADDRESS)] {
         store
             .create_pou_file(path, project::PouType::Program, project::PouLanguage::St)
             .unwrap();
         store.write_pou_source(path, source).unwrap();
     }
     store.create_hmi("screen", "Screen").unwrap();
-    let state = AppState::new(iomap_modbus::DemoSlave::new(), String::new(), None, None);
-    state.projects.lock().insert_and_activate(store);
+    let state = AppState::new(None, None);
+    state.projects.lock().insert_and_activate(store).unwrap();
     let app = Router::new()
         .route("/api/project", get(routes::project_tree))
         .route("/api/pous/{path}", get(routes::get_pou))
@@ -77,7 +74,7 @@ async fn listings_when_a_saved_source_panics_the_compiler_then_they_all_answer()
     let (status, _) = answer(
         &app,
         Request::post("/api/symbols")
-            .body(Body::from(PANICS_TODAY))
+            .body(Body::from(INVALID_ADDRESS))
             .unwrap(),
     )
     .await;
@@ -89,7 +86,10 @@ async fn pou_read_when_its_source_panics_the_compiler_then_the_source_comes_back
     let (_dir, app) = setup();
     let pou = get_json(&app, "/api/pous/bad").await;
     assert_eq!(pou["path"], "bad");
-    assert_eq!(pou["source"], PANICS_TODAY, "the file must stay readable");
+    assert_eq!(
+        pou["source"], INVALID_ADDRESS,
+        "the file must stay readable"
+    );
 }
 
 #[tokio::test]

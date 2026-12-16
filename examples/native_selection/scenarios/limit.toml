@@ -1,0 +1,13 @@
+description = "The next value after a full SINT counter must never wrap."
+
+[[steps]]
+set = { var = "firstChannel", value = 127 }
+
+[[steps]]
+expect = { var = "visits", op = "eq", value = 0 }
+
+[[steps]]
+set = { var = "lastChannel", value = 127 }
+
+[[steps]]
+expect_fault = { contains = "OutOfRange", within_ms = 2000 }

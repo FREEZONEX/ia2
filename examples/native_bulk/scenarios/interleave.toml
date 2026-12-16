@@ -1,0 +1,71 @@
+description = "Decode interleaved inputs, reverse the selected group and preserve ordered REAL addition."
+
+[[steps]]
+expect = { var = "afterDecode", op = "eq", value = 258 }
+
+[[steps]]
+expect = { var = "afterReview", op = "eq", value = -3 }
+
+[[steps]]
+expect = { var = "wireOne", op = "eq", value = -1 }
+
+[[steps]]
+expect = { var = "hotWires", op = "eq", value = 19 }
+
+[[steps]]
+expect = { var = "wireSum", op = "eq", value = 43946 }
+
+[[steps]]
+expect = { var = "hotAddresses", op = "eq", value = 4351 }
+
+[[steps]]
+expect = { var = "signature", op = "eq", value = 13136070 }
+
+[[steps]]
+expect = { var = "trimSum", op = "eq", value = 1.0 }
+
+[[steps]]
+expect_alarm = { id = "rack_load", active = true }
+
+[[steps]]
+set = { var = "wirePitch", value = 5 }
+
+[[steps]]
+set = { var = "firstWire", value = 1 }
+
+# Exercise DINT wraparound in the weight and the accumulated product.
+[[steps]]
+set = { var = "rackOffset", value = 2147483647 }
+
+[[steps]]
+expect = { var = "afterDecode", op = "eq", value = 256 }
+
+[[steps]]
+expect = { var = "afterReview", op = "eq", value = -4 }
+
+[[steps]]
+expect = { var = "wireOne", op = "eq", value = 5 }
+
+[[steps]]
+expect = { var = "hotWires", op = "eq", value = 11 }
+
+[[steps]]
+expect = { var = "wireSum", op = "eq", value = 25755 }
+
+[[steps]]
+expect = { var = "hotAddresses", op = "eq", value = 2497 }
+
+[[steps]]
+expect = { var = "signature", op = "eq", value = 9773334 }
+
+[[steps]]
+expect = { var = "trimSum", op = "eq", value = -16777216.0 }
+
+[[steps]]
+expect_alarm = { id = "rack_load", active = false }
+
+[[steps]]
+set = { var = "wirePitch", value = 0 }
+
+[[steps]]
+expect_fault = { contains = "ZeroStep" }

@@ -1,0 +1,24 @@
+[[tasks]]
+name = "sampling"
+interval_ms = 20
+priority = 1
+
+[[tasks]]
+name = "reporting"
+interval_ms = 50
+priority = 2
+
+[[programs]]
+instance = "line"
+program = "Acquisition"
+task = "sampling"
+
+[[programs]]
+instance = "report"
+program = "Summary"
+task = "reporting"
+
+[[programs]]
+instance = "inspection"
+program = "Inspection"
+task = "reporting"

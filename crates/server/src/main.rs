@@ -19,19 +19,15 @@ mod state;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
-use axum::{
-    http::{header, StatusCode},
-    response::{IntoResponse, Response},
-};
 use axum::{
     routing::{get, post},
     Router,
 };
 use clap::Parser;
-use iomap_modbus::{run_demo_slave, DemoSlave};
 use project::{load_last_opened, migrate_legacy_dirs, ProjectStore};
-use tower_http::{services::ServeDir, trace::TraceLayer};
+use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
 use crate::state::AppState;
@@ -55,7 +51,7 @@ const DEFAULT_BIND: &str = "127.0.0.1:3001";
 #[derive(Parser, Debug)]
 #[command(
     name = "ia2-server",
-    about = "HTTP backend for the IA2 IDE (axum + ironplc bridge + iomap)."
+    about = "HTTP backend for the IA2 IDE (axum + ia2-engine + iomap)."
 )]
 struct Cli {
     /// Address to bind. Default: 127.0.0.1:3001.
@@ -100,16 +96,14 @@ struct Cli {
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
+    let (console, _drain) = ia2_http::console::start(std::io::stderr())?;
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| EnvFilter::new("server=debug,tower_http=info,info")),
         )
-        // The desktop shell parses stdout to discover the URL. Anything
-        // tracing emits goes to stderr to keep stdout clean — that's the
-        // default for `tracing_subscriber::fmt()` but pin it explicitly
-        // so a future refactor doesn't accidentally break the shell.
-        .with_writer(std::io::stderr)
+        // The desktop shell discovers the URL on stdout.
+        .with_writer(move || console.clone())
         .init();
 
     // One-time legacy-path migration: rename `~/Documents/controlsoftware`
@@ -117,10 +111,6 @@ async fn main() -> anyhow::Result<()> {
     // directories exist. No-op once migrated; cheap on every start.
     migrate_legacy_dirs();
 
-    // Spin up the demo Modbus slave so users can wire a Modbus device
-    // against it without external hardware. The slave is shared with
-    // AppState so the frontend can peek register/coil values.
-    let demo_slave = DemoSlave::new();
     let demo_addr = cli
         .demo_modbus_addr
         .clone()
@@ -150,30 +140,8 @@ async fn main() -> anyhow::Result<()> {
              --library-dir or IA2_LIBRARY_DIR (`cs library import` will 404)"
         ),
     }
-    let state = AppState::new(
-        demo_slave.clone(),
-        demo_addr.clone(),
-        library_dir,
-        cli.static_dir.clone(),
-    );
+    let state = AppState::new(library_dir, cli.static_dir.clone());
     try_open_last_project(&state);
-
-    if !demo_addr.is_empty() {
-        let slave_for_task = demo_slave.clone();
-        let addr_for_task = demo_addr.clone();
-        tokio::spawn(async move {
-            match addr_for_task.parse() {
-                Ok(addr) => {
-                    if let Err(e) = run_demo_slave(addr, slave_for_task).await {
-                        tracing::error!(%e, addr = %addr_for_task, "demo modbus slave exited");
-                    }
-                }
-                Err(e) => tracing::error!(%e, addr = %addr_for_task, "DEMO_MODBUS_ADDR invalid"),
-            }
-        });
-    } else {
-        tracing::info!("demo modbus slave disabled");
-    }
 
     let mut app = Router::new()
         .route("/health", get(routes::health))
@@ -292,6 +260,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/api/edges/{name}/system", get(routes::system_edge_route))
         .route("/api/edges/{name}/status", get(routes::status_edge_route))
+        .route("/api/edges/{name}/timing", get(runtime_routes::edge_timing))
         // Write-audit ring proxy — the agent-facing "who wrote what"
         // record on a localhost-bound edge, reachable like every
         // sibling edge read (`cs get edges/<n>/audit`).
@@ -330,6 +299,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/symbols", post(routes::symbols))
         .route("/api/axis-replay", axis_replay::route())
         .route("/api/run", post(routes::run))
+        .route(
+            "/api/sim/run",
+            post(routes::simulate).layer(axum::extract::DefaultBodyLimit::max(1024 * 1024)),
+        )
         .route("/api/stop", post(routes::stop))
         .route("/api/events", get(routes::events))
         // Synchronous runtime queries — agent-friendly alternatives to SSE.
@@ -338,6 +311,7 @@ async fn main() -> anyhow::Result<()> {
             get(runtime_routes::runtime_snapshot),
         )
         .route("/api/runtime/status", get(runtime_routes::runtime_status))
+        .route("/api/runtime/timing", get(runtime_routes::runtime_timing))
         .route("/api/runtime/operations", get(operation_routes::discover))
         .route(
             "/api/runtime/operations/{group}",
@@ -400,7 +374,22 @@ async fn main() -> anyhow::Result<()> {
         )
         // Historian + alarm state (shared monitor layer; the edge
         // runtime serves the same shapes at /history and /alarms).
-        .route("/api/runtime/history", get(runtime_routes::runtime_history))
+        .route(
+            "/api/runtime/history",
+            get(runtime_routes::runtime_history::<false>),
+        )
+        .route(
+            "/api/runtime/history/previous",
+            get(runtime_routes::runtime_history::<true>),
+        )
+        .route(
+            "/api/edges/{name}/history",
+            get(runtime_routes::edge_history::<false>),
+        )
+        .route(
+            "/api/edges/{name}/history/previous",
+            get(runtime_routes::edge_history::<true>),
+        )
         .route("/api/runtime/alarms", get(runtime_routes::runtime_alarms))
         .route(
             "/api/runtime/alarms/{id}/ack",
@@ -432,7 +421,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/agent/session/end", post(routes::end_agent_session))
         // LSP bridge — WebSocket-upgraded; the browser-side monaco-
         // languageclient connects here and talks LSP JSON-RPC to a
-        // freshly-spawned ironplc LSP process.
+        // per-connection IA2 language service.
         .route("/api/lsp", get(routes::lsp))
         // Internal: peek + poke the in-process demo Modbus slave.
         .route("/api/_demo/slave", get(routes::demo_slave))
@@ -441,12 +430,6 @@ async fn main() -> anyhow::Result<()> {
             axum::routing::put(routes::poke_demo_slave),
         );
 
-    // Optionally serve the built React app at `/`. ServeDir handles
-    // SPA-style 404→index.html via `not_found_service`, so the
-    // TanStack-router client routes ("/", "/settings", etc.) all
-    // resolve to the same React bundle. API routes shadow `/api/*`
-    // regardless of static-dir state because they were registered
-    // first.
     if let Some(dir) = &cli.static_dir {
         if !dir.is_dir() {
             anyhow::bail!(
@@ -455,34 +438,14 @@ async fn main() -> anyhow::Result<()> {
             );
         }
         let index = dir.join("index.html");
-        if !index.is_file() {
+        if !index.symlink_metadata().is_ok_and(|m| m.is_file()) {
             anyhow::bail!(
                 "--static-dir {:?} has no index.html — expected a Vite build output",
                 dir
             );
         }
         tracing::info!(static_dir = %dir.display(), "serving static UI");
-        // SPA pattern in two layers:
-        //   1. ServeDir resolves real files under the dist tree
-        //      (`/assets/index-XYZ.js`, `/favicon.ico`, etc).
-        //   2. When ServeDir can't find a file, we fall through to a
-        //      handler that reads index.html and returns it with a
-        //      200 status — so a hard refresh on a client route like
-        //      `/settings` re-bootstraps the SPA cleanly instead of
-        //      surfacing a 404 (which would also pollute crash
-        //      reporting and analytics with bogus "not found" hits).
-        //
-        // Note: this means a typo in an API path (e.g. `/api/poos`
-        // instead of `/api/pous`) returns the React shell with 200.
-        // The network tab makes that mistake obvious — small cost for
-        // a single-origin setup.
-        let index_html = index.clone();
-        let spa_fallback = axum::routing::any(move || {
-            let path = index_html.clone();
-            async move { spa_index(path).await }
-        });
-        let serve = ServeDir::new(dir).fallback(spa_fallback);
-        app = app.fallback_service(serve);
+        app = app.fallback_service(ia2_http::assets::editor(dir));
     }
 
     // Clone the state for the agent-activity watchdog before
@@ -495,11 +458,9 @@ async fn main() -> anyhow::Result<()> {
         .bind
         .parse()
         .map_err(|e| anyhow::anyhow!("--bind {:?} is not a SocketAddr: {e}", cli.bind))?;
-    let allowed_origins = ia2_http_guard::configured_origins(
+    let allowed_origins = ia2_http::configured_origins(
         &cli.allow_origin,
-        std::env::var(ia2_http_guard::ALLOWED_ORIGINS_ENV)
-            .ok()
-            .as_deref(),
+        std::env::var(ia2_http::ALLOWED_ORIGINS_ENV).ok().as_deref(),
     );
 
     let state_for_shutdown = state.clone();
@@ -512,8 +473,14 @@ async fn main() -> anyhow::Result<()> {
         .layer(TraceLayer::new_for_http())
         .with_state(state);
 
+    let shutdown = ia2_http::shutdown_signal()?;
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     let local = listener.local_addr()?;
+    if !demo_addr.is_empty() {
+        if let Err(e) = state_for_shutdown.start_demo(&demo_addr).await {
+            tracing::error!(%e, addr = %demo_addr, "demo modbus slave unavailable");
+        }
+    }
     // Opt-in machine-readable bind result for subprocess callers. Publish
     // only after this process owns the listener.
     if std::env::var("IA2_PRINT_LISTEN_ADDR").as_deref() == Ok("1") {
@@ -526,49 +493,27 @@ async fn main() -> anyhow::Result<()> {
     // overlay. Cheap (one mutex peek + maybe one broadcast send).
     tokio::spawn(agent_watchdog(state_for_watchdog));
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
-
-    // Cleanly stop any running PLC program (running its failsafe sweep) and
-    // terminate all active SSH edge tunnels before process exit.
-    tracing::info!("server shutting down — stopping active program and edge tunnels");
-    if let Some(rp) = state_for_shutdown.program.lock().take() {
-        rp.handle.stop();
-        state_for_shutdown.retire(rp.handle);
-    }
-    if let Err(busy) = state_for_shutdown
-        .wait_until_drained(std::time::Duration::from_secs(5))
-        .await
-    {
-        tracing::warn!(
-            busy,
-            "timed out waiting for PLC program teardown during shutdown"
-        );
-    }
-    state_for_shutdown.attachments.detach_all();
-    Ok(())
-}
-
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut sig) => {
-                let _ = sig.recv().await;
-            }
-            Err(_) => std::future::pending::<()>().await,
+    let state = state_for_shutdown;
+    let (programs, server) = ia2_http::serve_until(listener, app, shutdown, async {
+        tracing::info!("stopping active program and edge tunnels");
+        let pending = state.begin_shutdown();
+        state
+            .wait_until_drained(Duration::from_secs(7))
+            .await
+            .map(|()| pending)
+    })
+    .await;
+    state.attachments.detach_all();
+    let pending = programs.map_err(|busy| {
+        anyhow::anyhow!("shutdown timed out with {busy} PLC runs still tearing down")
+    })?;
+    for run in pending {
+        if let Some(reason) = run.teardown_error() {
+            anyhow::bail!("run {}: {reason}", run.run_id());
         }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-    tokio::select! {
-        _ = ctrl_c => {}
-        _ = terminate => {}
     }
+    server?;
+    Ok(())
 }
 
 /// Trailing edge of the agent-activity flag. Runs forever; cheap; the
@@ -667,31 +612,12 @@ async fn agent_watchdog(state: AppState) {
     }
 }
 
-/// Serve the SPA's index.html for any path that wasn't a real file
-/// under `--static-dir`. Hard-coded 200 (cf. main(): we want client
-/// router refresh-on-deep-link to look like a fresh visit, not a 404).
-async fn spa_index(path: PathBuf) -> Response {
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            bytes,
-        )
-            .into_response(),
-        Err(e) => {
-            tracing::error!(path = %path.display(), %e, "failed to read SPA index.html");
-            (StatusCode::INTERNAL_SERVER_ERROR, "index.html not readable").into_response()
-        }
-    }
-}
-
 fn try_open_last_project(state: &AppState) {
     // First, try restoring the full open-projects set from the
     // multi-project persistence file. If that file exists, it's the
     // authoritative source and we skip the legacy `last_opened` path
     // — multi-window users have multiple projects to restore.
-    crate::routes::load_open_projects(state);
-    if !state.projects.lock().is_empty() {
+    if crate::routes::load_open_projects(state) {
         return;
     }
     // Legacy fallback (pre-multi-project IDE installations): the
@@ -701,11 +627,10 @@ fn try_open_last_project(state: &AppState) {
     let Some(path) = load_last_opened() else {
         return;
     };
-    match ProjectStore::open(path.clone()) {
-        Ok(store) => {
-            tracing::info!(path = %store.root().display(), "reopened last project");
-            state.projects.lock().insert_and_activate(store);
-        }
+    match ProjectStore::open(path.clone())
+        .and_then(|store| state.projects.lock().insert_and_activate(store))
+    {
+        Ok(()) => tracing::info!(?path, "reopened last project"),
         Err(e) => tracing::warn!(?path, %e, "failed to reopen last project"),
     }
 }

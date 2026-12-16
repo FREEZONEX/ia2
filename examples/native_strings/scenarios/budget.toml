@@ -1,0 +1,10 @@
+description = "Charge repeated full-length searches against the per-scan instruction limit."
+
+[[steps]]
+expect = { var = "namedOk", op = "is_true" }
+
+[[steps]]
+set = { var = "stress", value = true }
+
+[[steps]]
+expect_fault = { contains = "instruction limit", within_ms = 2000 }

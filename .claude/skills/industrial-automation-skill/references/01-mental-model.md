@@ -36,13 +36,13 @@ Three layers. Memorise them — every other reference assumes this picture.
                               │
                               ▼
 ┌──────────────────────────────────────────────────────────────────┐
-│  ironplc-bridge (vendored ironplc + scan loop)                   │
+│  ia2-st (compiler + VM) and ia2-engine (project + scheduler)     │
 │                                                                  │
-│   compile_project_full() → (Container, ProgramMetadata)          │
+│   prepare_run()          → RunPlan                               │
 │   spawn_with_options()   → ProgramHandle                         │
 │     - scan loop ticks at tasks.toml interval (default 100ms)     │
-│     - RETAIN vars persisted to <project>/state/retain.json       │
-│     - panic / VM trap / stop → failsafe on all devices           │
+│     - RETAIN follows the selected project and storage policy     │
+│     - stop or fault → request configured device failsafe         │
 └──────────────────────────────────────────────────────────────────┘
                               │
                               ▼
@@ -67,9 +67,9 @@ Projects live in `~/Documents/IA2/<name>/`. The server holds a `ProjectRegistry`
 
 There is exactly one running-program slot in server state, and it belongs to one project at a time — starting a run stops whatever ran before, across all projects. That singleton is a *hardware* constraint, not a language one: a Modbus or EtherCAT bus has one master per process, so two scan loops can't drive the field at once. `/api/runtime/status` reports which project owns the slot ("running: foo/main").
 
-Within that one run, though, `tasks.toml` may schedule **several PROGRAM instances**, and they all execute. The bridge compiles one container plus one VM per instance and round-robin schedules them on the single scan thread: each instance fires on its own task interval, and priority then declaration order breaks same-tick ties. Snapshots merge across instances (a name shared by two renders as `instance.variable`; single-instance projects keep bare names), and each `iomap` entry routes to its `application` instance. Extra PROGRAMs are **not** silently dropped, and scheduling two is **not** an error.
+Within that one run, though, `tasks.toml` may schedule **several PROGRAM instances**, and they all execute. The engine shares immutable code for repeated instances of a PROGRAM. Each instance has private VM state on one scan thread. Each instance fires on its own task interval, and priority then declaration order breaks same-tick ties. Snapshots merge across instances (a name shared by two renders as `instance.variable`; single-instance projects keep bare names), and each `iomap` entry routes to its `application` instance. Extra PROGRAMs are **not** silently dropped, and scheduling two is **not** an error.
 
-The one thing multi-PROGRAM projects cannot do is share a `VAR_GLOBAL` across instances — separate containers isolate the address spaces, so each instance would get its own diverging copy. Both `/api/run` and `/api/project/validate` refuse a project that schedules 2+ PROGRAMs while also declaring `VAR_GLOBAL`, naming the offending globals; move the shared state behind an I/O mapping or FUNCTION_BLOCK parameter, or schedule a single PROGRAM. See ADR-0001 (`docs/adr/0001-ironplc-ia2-boundary.md`) for the round-robin design.
+Each scheduled instance owns its storage. With multiple instances, `/api/run` and `/api/project/validate` reject mutable `VAR_GLOBAL` declarations and name the offending variables. Each instance may use its own copy of a `VAR_GLOBAL CONSTANT`. See `examples/native_limits` and ADR-0003 (`docs/adr/0003-native-engine.md`) for scheduling and limits.
 
 ### 3. The scan loop is real and drives real hardware
 
@@ -136,7 +136,7 @@ Every `MutationEvent` carries a `project: String` field. Web clients filter SSE 
 | One-shot write / unforce | `POST /api/runtime/variables/{name}` · `DELETE /api/runtime/forces/{name}` | `cs runtime write NAME VALUE` · `cs runtime unforce NAME` |
 | **Live values** | `GET /api/runtime/snapshot` | `cs runtime snapshot [--vars a,b]` |
 | Mode + forces only | `GET /api/runtime/status` | `cs runtime status` |
-| Historian (1 Hz, ~2 h) | `GET /api/runtime/history` | `cs get runtime/history --query vars=a,b` |
+| Historian (1 Hz, up to 2 h) | `GET /api/runtime/history` | `cs get runtime/history --query vars=a,b` |
 | Alarms — live / ack | `GET /api/runtime/alarms` · `POST /api/runtime/alarms/{id}/ack` | `cs get runtime/alarms` · `cs runtime ack ID` |
 | IoMap / Tasks / Northbound / Alarm defs | `GET·PUT /api/iomap` (etc.) | `cs get iomap --etag-file version` · `cs set iomap --from - --if-match @version` (same for `tasks` / `northbound` / `alarms`) |
 | Edge introspection | `GET /api/edges/{name}/{logs,scan,system,status,probe}` | `cs get edges/NAME/{logs,scan,system,status}` · `cs probe NAME` |

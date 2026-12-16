@@ -1,6 +1,7 @@
 import { ChevronRight, Lock } from "@/components/ui/icons"
-import { useMemo, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 
+import type { Navigation } from "@/components/editor/project-links"
 import { STEditor } from "@/components/editor/STEditor"
 import { cn } from "@/lib/utils"
 import {
@@ -21,12 +22,18 @@ import {
 export function DatasheetView({
   source,
   libraryName,
-}: {
+  ...navigation
+}: Navigation & {
   source: string
   libraryName: string
+  pouPath?: string
+  reveal?: { line: number; column: number } | null
 }) {
   const sheet = useMemo(() => parseBlockDatasheet(source), [source])
-  const [sourceOpen, setSourceOpen] = useState(false)
+  const [sourceOpen, setSourceOpen] = useState(!!navigation.reveal)
+  useEffect(() => {
+    if (navigation.reveal) setSourceOpen(true)
+  }, [navigation.reveal])
 
   return (
     <div className="h-full min-h-0 overflow-auto">
@@ -119,8 +126,10 @@ export function DatasheetView({
             </span>
           </button>
           {sourceOpen && (
-            <div className="mt-2 h-[420px] overflow-hidden rounded-md border border-border">
+            <div ref={navigation.reveal ? node => { node?.scrollIntoView({ block: "nearest" }) } : undefined}
+              className="mt-2 h-[420px] overflow-hidden rounded-md border border-border">
               <STEditor
+                {...navigation}
                 value={source}
                 onChange={() => {}}
                 diagnostics={[]}

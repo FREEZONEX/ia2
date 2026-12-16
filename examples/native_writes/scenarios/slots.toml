@@ -1,0 +1,62 @@
+description = "Qualified writes are case-insensitive, preserve unsigned bit 31 and affect only one station."
+
+[[steps]]
+expect = { var = "left.FullWidth", op = "eq", value = "18446744073709551615" }
+
+[[steps]]
+expect = { var = "left.Outside", op = "eq", value = 9007199254740993 }
+
+[[steps]]
+expect = { var = "right.Low", op = "lt", value = -9007199254740992.0 }
+
+[[steps]]
+expect = { var = "left.Echo", op = "eq", value = 0 }
+
+[[steps]]
+set = { var = "Left.count", value = 4294967295 }
+
+[[steps]]
+expect = { var = "left.Echo", op = "eq", value = 4294967295 }
+
+[[steps]]
+expect = { var = "right.Echo", op = "eq", value = 0 }
+
+[[steps]]
+set = { var = "right.Capped", value = 4294967295 }
+
+[[steps]]
+expect = { var = "right.Capped", op = "eq", value = 3000000000 }
+
+[[steps]]
+set = { var = "RIGHT.GAIN", value = 2.25 }
+
+[[steps]]
+expect = { var = "right.Gain", op = "eq", value = 2.25 }
+
+[[steps]]
+set = { var = "left.Narrow", value = 32767 }
+
+# A later write to the same slot supersedes the pulse across spellings.
+[[steps]]
+set = { var = "LEFT.enabled", value = true, pulse_ms = 200 }
+
+[[steps]]
+set = { var = "left.Enabled", value = true }
+
+[[steps]]
+expect = { var = "left.Running", op = "is_true" }
+
+[[steps]]
+expect_never = { var = "right.Running", op = "is_true", during_ms = 300 }
+
+[[steps]]
+expect = { var = "left.Running", op = "is_true" }
+
+[[steps]]
+set = { var = "left.Narrow", value = -32768 }
+
+[[steps]]
+expect = { var = "left.Narrow", op = "eq", value = -32768 }
+
+[[steps]]
+expect = { var = "left.Running", op = "is_false" }

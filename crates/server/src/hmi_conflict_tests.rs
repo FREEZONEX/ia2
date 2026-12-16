@@ -26,9 +26,9 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         let store = project::ProjectStore::create(dir.path().join("sim"), "sim").unwrap();
         store.create_hmi("overview", "Original").unwrap();
-        let state = AppState::new(iomap_modbus::DemoSlave::new(), String::new(), None, None);
+        let state = AppState::new(None, None);
         let events = state.event_tx.subscribe();
-        state.projects.lock().insert_and_activate(store);
+        state.projects.lock().insert_and_activate(store).unwrap();
         let app = Router::new()
             .route("/api/hmi/{path}", get(super::get_hmi).put(super::put_hmi))
             .route("/api/hmi/{path}/ops", post(super::hmi_ops))

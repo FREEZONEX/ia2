@@ -1,0 +1,10 @@
+description = "A successful source fill does not validate destination bounds."
+
+[[steps]]
+expect = { var = "channelTotal", op = "eq", value = 4928 }
+
+[[steps]]
+set = { var = "beginAt", value = -1 }
+
+[[steps]]
+expect_fault = { contains = "ArrayBounds", within_ms = 2000 }

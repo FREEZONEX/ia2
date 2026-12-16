@@ -1,0 +1,145 @@
+description = "Structured value and reference semantics, including nonzero bounds and a terminal nested index error."
+
+[[steps]]
+expect = { var = "answer", op = "eq", value = 11 }
+
+[[steps]]
+expect = { var = "addressesOk", op = "is_true" }
+
+[[steps]]
+expect = { var = "total", op = "eq", value = 19 }
+
+[[steps]]
+expect = { var = "alternate", op = "eq", value = 100 }
+
+[[steps]]
+expect = { var = "beforeCode", op = "eq", value = 4 }
+
+[[steps]]
+expect = { var = "afterCode", op = "eq", value = 42 }
+
+[[steps]]
+expect = { var = "secondCode", op = "eq", value = 5 }
+
+[[steps]]
+expect = { var = "copied", op = "eq", value = 11 }
+
+[[steps]]
+expect = { var = "restored", op = "eq", value = 11 }
+
+[[steps]]
+expect = { var = "untouched", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "valid", op = "is_true" }
+
+[[steps]]
+expect = { var = "copiedTap", op = "eq", value = 3 }
+
+[[steps]]
+expect = { var = "calibratedTap", op = "eq", value = 12 }
+
+[[steps]]
+expect = { var = "repeatedTotal", op = "eq", value = 5 }
+
+[[steps]]
+set = { var = "reading", value = -12 }
+
+[[steps]]
+set = { var = "col", value = 4 }
+
+[[steps]]
+set = { var = "pos", value = 1 }
+
+[[steps]]
+expect = { var = "answer", op = "eq", value = -12 }
+
+[[steps]]
+expect = { var = "total", op = "eq", value = 21 }
+
+[[steps]]
+expect = { var = "alternate", op = "eq", value = 100 }
+
+[[steps]]
+expect = { var = "beforeCode", op = "eq", value = 5 }
+
+[[steps]]
+expect = { var = "afterCode", op = "eq", value = 42 }
+
+[[steps]]
+expect = { var = "secondCode", op = "eq", value = 42 }
+
+[[steps]]
+expect = { var = "copied", op = "eq", value = -12 }
+
+[[steps]]
+expect = { var = "restored", op = "eq", value = -12 }
+
+[[steps]]
+expect = { var = "untouched", op = "eq", value = 30 }
+
+[[steps]]
+expect = { var = "valid", op = "is_true" }
+
+[[steps]]
+expect = { var = "copiedTap", op = "eq", value = -12 }
+
+[[steps]]
+expect = { var = "calibratedTap", op = "eq", value = -3 }
+
+[[steps]]
+expect = { var = "repeatedTotal", op = "eq", value = 5 }
+
+[[steps]]
+set = { var = "row", value = 0 }
+
+[[steps]]
+set = { var = "pos", value = 0 }
+
+[[steps]]
+set = { var = "reading", value = 71 }
+
+[[steps]]
+expect = { var = "answer", op = "eq", value = 71 }
+
+[[steps]]
+expect = { var = "total", op = "eq", value = 114 }
+
+[[steps]]
+expect = { var = "alternate", op = "eq", value = 100 }
+
+[[steps]]
+expect = { var = "beforeCode", op = "eq", value = 7 }
+
+[[steps]]
+expect = { var = "afterCode", op = "eq", value = 42 }
+
+[[steps]]
+expect = { var = "secondCode", op = "eq", value = 5 }
+
+[[steps]]
+expect = { var = "copied", op = "eq", value = 71 }
+
+[[steps]]
+expect = { var = "restored", op = "eq", value = 71 }
+
+[[steps]]
+expect = { var = "untouched", op = "eq", value = 20 }
+
+[[steps]]
+expect = { var = "valid", op = "is_true" }
+
+[[steps]]
+expect = { var = "copiedTap", op = "eq", value = 30 }
+
+[[steps]]
+expect = { var = "calibratedTap", op = "eq", value = 39 }
+
+[[steps]]
+expect = { var = "repeatedTotal", op = "eq", value = 5 }
+
+[[steps]]
+set = { var = "pos", value = 2 }
+
+[[steps]]
+expect_fault = { contains = "ArrayBounds", within_ms = 2500 }

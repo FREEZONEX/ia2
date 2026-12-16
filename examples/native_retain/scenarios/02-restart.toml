@@ -1,0 +1,28 @@
+description = "Run after 01-save.toml. The private counters restore independently and the public count initializes."
+
+[[steps]]
+expect = { var = "leftCount", op = "eq", value = 2 }
+
+[[steps]]
+expect = { var = "rightCount", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "count", op = "eq", value = 17 }
+
+[[steps]]
+expect = { var = "idle", op = "is_true" }
+
+[[steps]]
+expect = { var = "momentary", op = "is_false" }
+
+[[steps]]
+expect = { var = "overridden", op = "is_true" }
+
+[[steps]]
+set = { var = "momentary", value = true, pulse_ms = 500 }
+
+[[steps]]
+expect = { var = "momentary", op = "is_true" }
+
+[[steps]]
+expect = { var = "momentary", op = "is_false", within_ms = 2500 }

@@ -1,0 +1,6 @@
+[[alarms]]
+id = "sample_ready"
+variable = "filtered"
+condition = "is_true"
+severity = "info"
+message = "First simulated sample ready"

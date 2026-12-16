@@ -28,7 +28,7 @@ beforeEach(() => {
   vi.spyOn(performance, "now").mockReturnValue(1_000)
   liveFeedStore.setSnapshot(null)
   liveFeedStore.setConnected(true)
-  liveFeedStore.setSnapshot({ timestamp_us: 1n, scan_count: 1n, vars: [{ name: "level", type_name: "REAL", value: "2.5", bits: 0 }] })
+  liveFeedStore.setSnapshot({ run_id: "original", timestamp_us: 1n, scan_count: 1n, vars: [{ name: "level", type_name: "REAL", value: "2.5", bits: 0 }] })
   vi.stubGlobal("ResizeObserver", class { constructor(private callback: () => void) {} observe() { this.callback() } disconnect() {} })
   vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(624)
   vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(324)
@@ -41,7 +41,7 @@ const canvas = (mode: CanvasMode) => <HmiHostProvider value={host}><HmiCanvas pa
 it("marks only stale-bound nodes, blocks their interlock, and leaves explicit Stop available", async () => {
   const input = { name: "permit", type_name: "BOOL", value: "TRUE", bits: 1, input: { device: "remote_io", channel: "permit", stale: true } }
   const output = { name: "run", type_name: "BOOL", value: "TRUE", bits: 1 }
-  liveFeedStore.setSnapshot({ timestamp_us: 1n, scan_count: 1n, vars: [input, output] })
+  liveFeedStore.setSnapshot({ run_id: "original", timestamp_us: 1n, scan_count: 1n, vars: [input, output] })
   const screenDoc = structuredClone(doc)
   const nodes = rootChildren(screenDoc)
   nodes.splice(0, nodes.length,
@@ -59,8 +59,8 @@ it("marks only stale-bound nodes, blocks their interlock, and leaves explicit St
   fireEvent.click(start)
   expect(host.write).not.toHaveBeenCalled()
   fireEvent.click(stop)
-  await waitFor(() => expect(host.write).toHaveBeenCalledWith("run", 0, "BOOL", undefined))
-  act(() => liveFeedStore.setSnapshot({ timestamp_us: 2n, scan_count: 2n, vars: [{ ...input, input: { ...input.input, stale: false } }, output] }))
+  await waitFor(() => expect(host.write).toHaveBeenCalledWith("run", 0, "BOOL", undefined, "original"))
+  act(() => liveFeedStore.setSnapshot({ run_id: "original", timestamp_us: 2n, scan_count: 2n, vars: [{ ...input, input: { ...input.input, stale: false } }, output] }))
   expect((start as HTMLButtonElement).disabled).toBe(false)
   expect(screen.queryByText("Stale · remote_io/permit")).toBeNull()
 })
@@ -71,7 +71,7 @@ it("rechecks a WORD interlock against live feedback before dispatch", async () =
   button.bind = { enable: { variable: "status", expr: "x % 8 >= 4", format: null, map: null } }
   vi.mocked(host.fetchDoc).mockResolvedValue(screenDoc)
   const snapshot = (tick: bigint, value: string) => liveFeedStore.setSnapshot({
-    timestamp_us: tick, scan_count: tick,
+    run_id: "original", timestamp_us: tick, scan_count: tick,
     vars: [{ name: "level", type_name: "REAL", value: "2.5", bits: 0 },
       { name: "status", type_name: "WORD", value, bits: 0 }],
   })
@@ -147,7 +147,7 @@ describe("HMI viewport and action modes", () => {
     render(canvas("operate"))
     fireEvent.click(await screen.findByRole("button", { name: "Set level" }))
     fireEvent.click(await screen.findByRole("button", { name: "Confirm" }))
-    await waitFor(() => expect(host.write).toHaveBeenCalledWith("level", 5, "REAL", undefined))
+    await waitFor(() => expect(host.write).toHaveBeenCalledWith("level", 5, "REAL", undefined, "original"))
     expect(await screen.findByRole("alert")).toHaveProperty("textContent", expect.stringContaining("write unavailable"))
   })
 

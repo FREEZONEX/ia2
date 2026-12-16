@@ -1,0 +1,37 @@
+description = "Fold constants, format two stations and check character offsets, truncation and unsigned lengths."
+
+[[steps]]
+expect = { var = "namedOk", op = "is_true" }
+
+[[steps]]
+expect = { var = "wideOk", op = "is_true" }
+
+[[steps]]
+expect = { var = "endsOk", op = "is_true" }
+
+[[steps]]
+expect = { var = "selectedOk", op = "is_true" }
+
+[[steps]]
+expect = { var = "total", op = "eq", value = 2 }
+
+[[steps]]
+set = { var = "station", value = 2 }
+
+[[steps]]
+set = { var = "pos", value = 4 }
+
+[[steps]]
+expect = { var = "total", op = "eq", value = 1 }
+
+[[steps]]
+expect = { var = "namedOk", op = "is_true" }
+
+[[steps]]
+expect = { var = "selectedOk", op = "is_true" }
+
+[[steps]]
+set = { var = "pos", value = 0 }
+
+[[steps]]
+expect_fault = { contains = "OutOfRange", within_ms = 2000 }

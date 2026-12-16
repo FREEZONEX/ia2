@@ -1,0 +1,64 @@
+description = "Save a signed recipe point at each corner and remember the last selection."
+
+[[steps]]
+set = { var = "reading", value = -321 }
+
+[[steps]]
+set = { var = "update", value = true }
+
+[[steps]]
+expect = { var = "selected", op = "eq", value = -321 }
+
+[[steps]]
+expect = { var = "remembered", op = "eq", value = -321 }
+
+[[steps]]
+expect = { var = "active", op = "is_true" }
+
+[[steps]]
+expect = { var = "number", op = "eq", value = "18446744073709551614" }
+
+[[steps]]
+expect = { var = "correction", op = "eq", value = -0.0625 }
+
+[[steps]]
+set = { var = "update", value = false }
+
+[[steps]]
+set = { var = "row", value = 0 }
+
+[[steps]]
+set = { var = "column", value = 4 }
+
+[[steps]]
+set = { var = "reading", value = 1234 }
+
+[[steps]]
+set = { var = "update", value = true }
+
+[[steps]]
+expect = { var = "selected", op = "eq", value = 1234 }
+
+[[steps]]
+expect = { var = "remembered", op = "eq", value = 1234 }
+
+[[steps]]
+set = { var = "update", value = false }
+
+[[steps]]
+set = { var = "row", value = -1 }
+
+[[steps]]
+set = { var = "column", value = 2 }
+
+[[steps]]
+expect = { var = "selected", op = "eq", value = -321 }
+
+[[steps]]
+expect = { var = "firstPoint", op = "eq", value = -321 }
+
+[[steps]]
+expect = { var = "lastPoint", op = "eq", value = 1234 }
+
+[[steps]]
+expect = { var = "remembered", op = "eq", value = 1234 }

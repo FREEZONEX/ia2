@@ -11,7 +11,7 @@ ls ./target/release/cs            # ...or it's the build output, if you're in a 
 - On `$PATH` → use `cs`.
 - In a checkout but no binary → `cargo build -p ia2-cli --release`, then `./target/release/cs`.
 - Skill installed standalone (via `npx skills`), no checkout → clone + build the binaries once:
-  `git clone --recursive https://github.com/supcon-international/ia2 && cd ia2 && ./scripts/install-skill.sh` (puts `cs` + `ia2-server` in `~/.local/bin`).
+  `git clone https://github.com/supcon-international/ia2 && cd ia2 && ./scripts/install-skill.sh` (puts `cs` + `ia2-server` in `~/.local/bin`).
 - Set `CS=` to whichever you found so every later command is unambiguous.
 
 ## 2. Discover the server URL

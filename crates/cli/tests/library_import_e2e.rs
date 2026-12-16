@@ -286,6 +286,9 @@ fn library_compile_rejects_a_project_while_writer_owns_its_lock() {
     assert_ne!(run.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&run.stderr).contains("library transaction is busy"));
     fs::write(first, FIRST_OLD).unwrap();
+    // Match LibraryGuard. A concurrent child may still have the descriptor
+    // between fork and exec, so closing our copy alone need not unlock it.
+    lock.unlock().unwrap();
     drop(lock);
     fixture.prove(11);
 }
@@ -311,8 +314,14 @@ fn library_cli_does_not_replay_when_committed_response_is_lost() {
         loop {
             match listener.accept() {
                 Ok((stream, _)) => {
+                    // On macOS the stream can inherit the listener's nonblocking
+                    // mode. Wait for the client's first byte within the timeout.
+                    stream.set_nonblocking(false).unwrap();
                     stream
                         .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(5)))
                         .unwrap();
                     let mut reader = BufReader::new(stream);
                     let mut request = String::new();

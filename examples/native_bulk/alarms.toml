@@ -1,0 +1,6 @@
+[[alarms]]
+id = "rack_load"
+variable = "hotWires"
+condition = "ge"
+limit = 16
+message = "Check the number of hot inputs in the selected group."

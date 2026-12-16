@@ -6,6 +6,8 @@ import { NewPouDialog } from "@/components/dialogs/NewPouDialog"
 import { FBDEditor } from "@/components/editor/FBDEditor"
 import { LDEditor } from "@/components/editor/LDEditor"
 import { SFCEditor } from "@/components/editor/SFCEditor"
+import type { SourceLink } from "@/components/editor/project-links"
+import { useProgramCheck } from "@/components/editor/shared/useProgramCheck"
 import { STEditor } from "@/components/editor/STEditor"
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
@@ -19,7 +21,11 @@ import { VariablesPanel } from "./VariablesPanel"
 
 export function ProgramPane({ active = true }: { active?: boolean }) {
   const {
+    project,
     currentPou,
+    selectPou,
+    reveal,
+    setReveal,
     source,
     setSource,
     isDirty,
@@ -28,7 +34,6 @@ export function ProgramPane({ active = true }: { active?: boolean }) {
     saveCurrentPou,
     run,
     stop,
-    diagnostics,
     tasks,
     saveTasks,
     clearError,
@@ -38,13 +43,34 @@ export function ProgramPane({ active = true }: { active?: boolean }) {
   const pendingRef = useRef(false)
   const [actionError, setActionError] = useState<string | null>(null)
   const [problemsOpen, setProblemsOpen] = useState(false)
-  const [revealPos, setRevealPos] = useState<{ line: number; column: number; nonce: number } | null>(null)
+  const [tab, setTab] = useState("source")
   const currentPath = currentPou?.path ?? null
+  const declaration = currentPou?.declarations[0]
+  const { diagnostics, checkNotice } = useProgramCheck(
+    currentPou && (declaration?.language ?? "st") === "st" ? source : null, "st", currentPou?.path,
+  )
+  const projectName = project?.name
+  const position = reveal?.path === currentPath ? reveal : null
+  useEffect(() => {
+    if (position) setTab("source")
+  }, [position])
+  const openLink = useCallback((target: SourceLink) => {
+    if (!projectName) return
+    void selectPou(target.path, {
+      version: target.version, project: projectName, refresh: target.refresh,
+      position: { path: target.path, line: target.line, column: target.column },
+    })
+  }, [projectName, selectPou])
+  const navigation = {
+    project: projectName,
+    onOpen: openLink,
+    onFailure: setActionError,
+    reveal: position,
+  }
   useEffect(() => {
     setActionError(null)
     setProblemsOpen(false)
-    setRevealPos(null)
-  }, [currentPath])
+  }, [currentPath, projectName])
   const perform = useCallback(async (action: NonNullable<typeof pending>, operation: () => Promise<void>) => {
     if (pendingRef.current) return
     pendingRef.current = true
@@ -115,7 +141,6 @@ export function ProgramPane({ active = true }: { active?: boolean }) {
   }
 
   const target = currentPou.declarations.find((declaration) => declaration.type === "program")
-  const declaration = currentPou.declarations[0]
   const diagram = declaration && ["ld", "fbd", "sfc"].includes(declaration.language)
   const declarationLabel = currentPou.declarations.length > 1
     ? `${currentPou.declarations.length} POUs`
@@ -197,6 +222,7 @@ export function ProgramPane({ active = true }: { active?: boolean }) {
         </>}
       />
       {actionError && <div role="alert" className="border-b border-border bg-destructive/5 px-4 py-2 text-[13px] text-destructive">{actionError}</div>}
+      {checkNotice}
       {externalChange && (
         <div role="alert" className="flex items-center gap-3 border-b border-warn/50 bg-warn/10 px-4 py-2 text-[13px] text-warn">
           <span className="min-w-0 flex-1">
@@ -208,8 +234,11 @@ export function ProgramPane({ active = true }: { active?: boolean }) {
           </Button>
         </div>
       )}
-      {isLibrary ? <div className="min-h-0 flex-1"><DatasheetView source={source} libraryName={libraryName ?? ""} /></div> : (
-        <Tabs defaultValue="source">
+      {isLibrary ? <div className="min-h-0 flex-1"><DatasheetView
+          key={`${projectName}/${currentPou.path}`}
+          source={source} libraryName={libraryName ?? ""} pouPath={currentPou.path} {...navigation}
+        /></div> : (
+        <Tabs value={tab} onValueChange={setTab}>
           <TabsList aria-label="Program views">
             <TabsTrigger value="source">{diagram ? <Network /> : <FileCode2 />}{diagram ? "Diagram" : "Source"}</TabsTrigger>
             <TabsTrigger value="variables"><Table2 />Variables</TabsTrigger>
@@ -220,30 +249,30 @@ export function ProgramPane({ active = true }: { active?: boolean }) {
                 diagnostics={diagnostics}
                 formatLocation={(d) => `line ${d.start_line}:${d.start_column}`}
                 onJump={(d) =>
-                  setRevealPos({
+                  setReveal({
+                    path: currentPou.path,
                     line: d.start_line,
                     column: d.start_column,
-                    nonce: Date.now(),
                   })
                 }
               />
             )}
             <div className={cn("relative min-h-0 min-w-0 flex-1", sweeping && "pou-sweep")}>
               {declaration?.language === "ld" ? (
-                <LDEditor key={currentPou.path} value={source} onChange={setSource} path={currentPou.path} />
+                <LDEditor key={currentPou.path} value={source} onChange={setSource} path={currentPou.path} reveal={position} />
               ) : declaration?.language === "fbd" ? (
-                <FBDEditor key={currentPou.path} value={source} onChange={setSource} path={currentPou.path} />
+                <FBDEditor key={currentPou.path} value={source} onChange={setSource} path={currentPou.path} reveal={position} />
               ) : declaration?.language === "sfc" ? (
-                <SFCEditor key={currentPou.path} value={source} onChange={setSource} path={currentPou.path} />
+                <SFCEditor key={currentPou.path} value={source} onChange={setSource} path={currentPou.path} reveal={position} />
               ) : (
                 <STEditor
-                  key={currentPou.path}
+                  key={`${project?.name}/${currentPou.path}`}
                   pouPath={currentPou.path}
                   value={source}
                   onChange={setSource}
                   diagnostics={diagnostics}
                   spawnTick={spawnTick}
-                  reveal={revealPos}
+                  {...navigation}
                 />
               )}
             </div>

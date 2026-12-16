@@ -7,9 +7,33 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use ia2_engine::{DebugValue, Scalar};
 
 use crate::http::{print_json, url_encode, Client};
 use crate::RuntimeCmd;
+
+/// Older status documents have no deadline samples. Preserve the
+/// original failure even if this optional detail is missing.
+pub(super) fn watchdog_detail(timer: &serde_json::Value) -> Option<String> {
+    let window = &timer["watchdog"];
+    let period = window["period_ms"].as_u64()?;
+    let threshold = period.checked_mul(1_000_000)?;
+    let misses = window["misses"].as_array()?;
+    if misses.is_empty() || threshold == 0 {
+        return None;
+    }
+    let (mut late, mut delay, mut duration) = (0, 0, 0);
+    for miss in misses {
+        let start = miss["start_delay_ns"].as_u64()?;
+        late += usize::from(start >= threshold);
+        delay = delay.max(start);
+        duration = duration.max(miss["duration_ns"].as_u64()?);
+    }
+    Some(format!(
+        "{period} ms period, {late}/{} already late at input dispatch, max start delay {} us, max duration {} us",
+        misses.len(), delay / 1000, duration / 1000
+    ))
+}
 
 pub(crate) fn cmd_run(client: &Client, program: Option<&str>, file: Option<&Path>) -> Result<i32> {
     let body = match (program, file) {
@@ -126,23 +150,7 @@ pub(crate) fn cmd_runtime(client: &Client, cmd: RuntimeCmd, json: bool) -> Resul
             print_json(&filtered)
         }
         RuntimeCmd::Force { name, value, edge } => {
-            let resp = match &edge {
-                Some(e) => {
-                    let encoded = parse_edge_value(client, e, &name, &value)?;
-                    client.post(
-                        &format!("/api/edges/{}/runtime/force", url_encode(e)),
-                        &serde_json::json!({ "name": name, "value": encoded }),
-                    )?
-                }
-                None => {
-                    let encoded = parse_value(client, &name, &value)?;
-                    client.post(
-                        &format!("/api/runtime/forces/{}", url_encode(&name)),
-                        &serde_json::json!({ "value": encoded }),
-                    )?
-                }
-            };
-            print_json(&resp)
+            send_value(client, edge.as_deref(), &name, &value, true)
         }
         RuntimeCmd::Unforce { name, edge } => {
             let resp = match &edge {
@@ -172,31 +180,79 @@ pub(crate) fn cmd_runtime(client: &Client, cmd: RuntimeCmd, json: bool) -> Resul
             print_json(&resp)
         }
         RuntimeCmd::Write { name, value, edge } => {
-            let resp = match &edge {
-                Some(e) => {
-                    let encoded = parse_edge_value(client, e, &name, &value)?;
-                    client.post(
-                        &format!("/api/edges/{}/runtime/write", url_encode(e)),
-                        &serde_json::json!({ "name": name, "value": encoded }),
-                    )?
-                }
-                None => {
-                    let encoded = parse_value(client, &name, &value)?;
-                    client.post(
-                        &format!("/api/runtime/variables/{}", url_encode(&name)),
-                        &serde_json::json!({ "value": encoded }),
-                    )?
-                }
-            };
-            print_json(&resp)
+            send_value(client, edge.as_deref(), &name, &value, false)
         }
     }
+}
+
+fn send_value(
+    client: &Client,
+    edge: Option<&str>,
+    name: &str,
+    raw: &str,
+    force: bool,
+) -> Result<i32> {
+    let (write, path, body) = if let Some(edge) = edge {
+        let write = parse_edge_value(client, edge, name, raw)?;
+        let op = if force { "force" } else { "write" };
+        let body = serde_json::json!({ "name": name, "value": write.encoded });
+        (
+            write,
+            format!("/api/edges/{}/runtime/{op}", url_encode(edge)),
+            body,
+        )
+    } else {
+        let write = parse_value(client, name, raw)?;
+        let collection = if force { "forces" } else { "variables" };
+        let body = serde_json::json!({ "value": write.encoded });
+        (
+            write,
+            format!("/api/runtime/{collection}/{}", url_encode(name)),
+            body,
+        )
+    };
+    print_json(&write.run.post(&path, &body)?)
+}
+
+pub(super) fn format_trace(trace: &ia2_engine::FaultTrace) -> String {
+    use std::fmt::Write;
+    let mut out = format!(
+        "  {} · task {} · {} invocation {} at {} µs\n",
+        trace.kind, trace.task, trace.instance, trace.invocation, trace.timestamp_us
+    );
+    if let Some(operation) = &trace.operation {
+        let _ = writeln!(out, "    {operation}");
+    }
+    if let Some(range) = &trace.range {
+        let _ = writeln!(
+            out,
+            "    {} outside {}..{}",
+            range.value, range.low, range.high
+        );
+    }
+    for (n, frame) in trace.frames.iter().enumerate() {
+        let label = if n == 0 { "at" } else { "called from" };
+        let _ = write!(
+            out,
+            "    {label} {} ({}:{}:{})",
+            frame.pou, frame.path, frame.line, frame.column
+        );
+        out.push_str(&super::analysis::diagram_hint(
+            frame.ld_location.as_ref(),
+            frame.fbd_location.as_ref(),
+            frame.sfc_location.as_ref(),
+        ));
+        out.push('\n');
+    }
+    out
 }
 
 /// Render a human-readable summary of `/api/runtime/status` (or `/api/edges/{n}/status`),
 /// including scan timing, watchdog latch, device/Modbus telemetry, active forces, and errors.
 fn print_runtime_status(status: &serde_json::Value) {
-    let mode = status.get("mode");
+    let fault = status["fault"].as_str();
+    // An edge keeps the final scan mode after the VM has retired.
+    let mode = status.get("mode").filter(|_| fault.is_none());
     let mode_str = match mode.and_then(|m| m.get("kind")).and_then(|k| k.as_str()) {
         Some("step") => {
             let n = mode
@@ -211,7 +267,7 @@ fn print_runtime_status(status: &serde_json::Value) {
     let running = status
         .get("running")
         .and_then(|v| v.as_bool())
-        .unwrap_or_else(|| mode_str == "running");
+        .unwrap_or_else(|| fault.is_none() && mode_str != "stopped");
     let forces = status
         .get("forces")
         .and_then(|v| v.as_array())
@@ -239,6 +295,9 @@ fn print_runtime_status(status: &serde_json::Value) {
     }
     header.push_str(&format!("  forces: {}", forces.len()));
     println!("{header}");
+    if let Some(error) = status.get("configuration_error").and_then(|s| s.as_str()) {
+        eprintln!("project configuration unavailable: {error}");
+    }
 
     // Scan telemetry line (when present)
     let mut scan_parts: Vec<String> = Vec::new();
@@ -256,6 +315,25 @@ fn print_runtime_status(status: &serde_json::Value) {
             .and_then(|v| v.as_u64())
             .unwrap_or(last_us);
         scan_parts.push(format!("scan={last_us}µs (max {max_us}µs)"));
+    }
+    let timer = status
+        .get("timer")
+        .filter(|t| t.is_object())
+        .unwrap_or(&status["teardown"]["timer"]);
+    if let (Some(peak), Some(late)) = (
+        timer["max_start_delay_us"].as_u64(),
+        timer["late_starts"].as_u64(),
+    ) {
+        scan_parts.push(format!("max start delay={peak}µs (late starts={late})"));
+    }
+    if let Some(priority) = timer["linux_rt_priority"].as_u64() {
+        scan_parts.push(format!("SCHED_RR priority={priority}"));
+    }
+    if let Some(importance) = timer["macos_precedence"].as_u64() {
+        scan_parts.push(format!("Mach precedence={importance}"));
+    }
+    if let Some(budget) = timer["macos_budget_us"].as_u64() {
+        scan_parts.push(format!("Mach budget={budget}µs"));
     }
     if let Some(overruns) = status.get("scan_overruns").and_then(|v| v.as_u64()) {
         if overruns > 0 {
@@ -282,8 +360,37 @@ fn print_runtime_status(status: &serde_json::Value) {
         println!("  watchdog: TRIPPED ({reason})");
     }
 
-    if let Some(err) = status.get("last_error").and_then(|v| v.as_str()) {
+    if status["teardown"]["pending"].as_bool() == Some(true) {
+        println!("  device shutdown pending");
+    }
+    if status["teardown"]["watchdog_tripped"].as_bool() == Some(true) {
+        let reason = status["teardown"]["latch_reason"]
+            .as_str()
+            .unwrap_or("unknown reason");
+        println!("  watchdog tripped before shutdown ({reason})");
+    }
+    if let Some(detail) = watchdog_detail(timer) {
+        println!("  {detail}");
+    }
+    let report = [
+        &status["failsafe_status"],
+        &status["teardown"]["failsafe_status"],
+    ]
+    .into_iter()
+    .find(|value| value.is_object());
+    if report.is_some() || status["watchdog_tripped"].as_bool() == Some(true) {
+        for line in super::edge::failsafe_lines(report) {
+            println!("{line}");
+        }
+    }
+    if let Some(err) = status["last_error"].as_str().or(fault) {
         println!("  last_error: {err}");
+    }
+    if let Some(value) = status.get("fault_trace") {
+        match serde_json::from_value::<ia2_engine::FaultTrace>(value.clone()) {
+            Ok(trace) => print!("{}", format_trace(&trace)),
+            Err(error) => eprintln!("Invalid fault trace: {error}"),
+        }
     }
 
     if let Some(devs) = status.get("device_health").and_then(|v| v.as_array()) {
@@ -371,217 +478,171 @@ fn filter_snapshot(snap: &serde_json::Value, vars: &str) -> serde_json::Value {
     out
 }
 
-/// Convert a human-typed value into the i32 the runtime wire protocol
-/// expects, type-aware via the runtime's snapshot.
-///
-/// Why: the bridge stores all variables — BOOL, INT, REAL, … — in
-/// 32-bit slots and the force/write endpoint takes a raw `i32`. For
-/// REAL the i32 is the IEEE-754 bit pattern of the float, NOT the
-/// integer value. This helper does the conversion so humans (and
-/// agents) can use natural notation.
-pub(crate) fn parse_value(client: &Client, name: &str, raw: &str) -> Result<i32> {
-    match snapshot_var_type(client, name) {
-        Ok(var_type) => {
-            // A value that doesn't fit its type is the caller's to fix, so it
-            // must exit 2 like every other usage problem.
-            pack_value(name, var_type.as_deref(), raw).map_err(crate::http::UsageError::wrap)
-        }
-        Err(lookup_err) => {
-            // Even if the server is down, reject syntactically un-packable values
-            // as exit-2 usage errors before surfacing the exit-3 server/transport
-            // failure — and never proceed to write with a guessed type.
-            pack_value(name, None, raw).map_err(crate::http::UsageError::wrap)?;
-            Err(lookup_err)
-        }
-    }
+pub(super) struct PreparedWrite {
+    pub run: Client,
+    pub encoded: DebugValue,
+    pub ty: Scalar,
 }
 
-fn parse_edge_value(client: &Client, edge: &str, name: &str, raw: &str) -> Result<i32> {
-    match edge_var_type(client, edge, name) {
-        Ok(var_type) => {
-            pack_value(name, var_type.as_deref(), raw).map_err(crate::http::UsageError::wrap)
+/// Resolve the snapshot type and preserve the same run for the mutation.
+/// Typed literals carry full-width values through JSON without rounding.
+pub(super) fn parse_value(client: &Client, name: &str, raw: &str) -> Result<PreparedWrite> {
+    // Type lookup and write must address one run. Otherwise an INT from
+    // the old image could become a REAL bit pattern on its successor.
+    let run = if client.is_scoped() {
+        client.clone()
+    } else {
+        match client.get("/api/runtime/status") {
+            Ok(status) => client.for_run(&status)?,
+            Err(error) => return Err(lookup_error(name, raw, error)),
         }
-        Err(lookup_err) => {
-            pack_value(name, None, raw).map_err(crate::http::UsageError::wrap)?;
-            Err(lookup_err)
-        }
-    }
-}
-
-/// Resolve an edge variable's type from the edge runtime's `/status`
-/// (last snapshot, which carries per-variable `type_name`). Propagates
-/// transport/server errors rather than guessing an incompatible bit layout.
-fn edge_var_type(client: &Client, edge: &str, name: &str) -> Result<Option<String>> {
-    let status = client.get(&format!("/api/edges/{}/status", url_encode(edge)))?;
-    let Some(vars) = status
-        .get("last_snapshot")
-        .and_then(|s| s.get("vars"))
-        .and_then(|v| v.as_array())
-    else {
-        return Ok(None);
     };
-    for v in vars {
-        if v.get("name").and_then(|n| n.as_str()) == Some(name) {
-            return Ok(v
-                .get("type_name")
-                .and_then(|t| t.as_str())
-                .map(String::from));
-        }
-    }
-    Ok(None)
+    let ty = snapshot_var_type(&run, name).map_err(|e| lookup_error(name, raw, e))?;
+    encode_known(run, name, ty, raw)
 }
 
-/// Inclusive value range of an IEC integer type. The i32 force/write wire
-/// carries the BITS, so `UDINT`/`DWORD` legitimately exceed `i32::MAX` and
-/// are sent as their two's-complement pattern — lossless precisely because
-/// the caller range-checks first.
-fn int_range(int_type: &str) -> (i64, i64) {
-    match int_type {
-        "SINT" => (i8::MIN as i64, i8::MAX as i64),
-        "USINT" | "BYTE" => (0, u8::MAX as i64),
-        "INT" => (i16::MIN as i64, i16::MAX as i64),
-        "UINT" | "WORD" => (0, u16::MAX as i64),
-        "UDINT" | "DWORD" => (0, u32::MAX as i64),
-        // DINT and anything else routed here by the caller's match.
-        _ => (i32::MIN as i64, i32::MAX as i64),
+fn lookup_error(name: &str, raw: &str, error: anyhow::Error) -> anyhow::Error {
+    // With no response, preserve the CLI's distinction between malformed
+    // input and an unavailable server. Never send this tentative encoding.
+    if matches!(
+        error.downcast_ref::<crate::http::ApiError>(),
+        Some(crate::http::ApiError::Transport { .. })
+    ) {
+        if raw.parse::<DebugValue>().is_ok()
+            || raw.parse::<i64>().is_ok()
+            || raw.parse::<u64>().is_ok()
+            || raw.parse::<f64>().is_ok_and(f64::is_finite)
+        {
+            return error;
+        }
+        if let Err(usage) = pack_value(name, None, raw) {
+            return crate::http::UsageError::wrap(usage);
+        }
     }
+    error
+}
+
+fn encode_known(run: Client, name: &str, ty: Option<String>, raw: &str) -> Result<PreparedWrite> {
+    let ty = ty
+        .with_context(|| format!("no IEC type for {name} in the snapshot, refusing to guess"))
+        .map_err(crate::http::UsageError::wrap)?;
+    let ty = write_type(&ty).map_err(crate::http::UsageError::wrap)?;
+    Ok(PreparedWrite {
+        run,
+        encoded: DebugValue::engineering(ty, raw)
+            .map_err(anyhow::Error::msg)
+            .map_err(crate::http::UsageError::wrap)?,
+        ty,
+    })
+}
+
+fn write_type(ty: &str) -> Result<Scalar> {
+    Scalar::from_name(ty).with_context(|| format!("unsupported write type {ty}"))
+}
+
+fn encode_as(ty: &str, raw: &str) -> Result<DebugValue> {
+    DebugValue::engineering(write_type(ty)?, raw).map_err(anyhow::Error::msg)
+}
+
+/// The edge supplies its run and typed snapshot together. Use that run
+/// on the subsequent proxy request even if the target restarts in between.
+fn parse_edge_value(client: &Client, edge: &str, name: &str, raw: &str) -> Result<PreparedWrite> {
+    let status = client
+        .get(&format!("/api/edges/{}/status", url_encode(edge)))
+        .map_err(|e| lookup_error(name, raw, e))?;
+    let run = client.for_run(&status)?;
+    let snapshot = &status["last_snapshot"];
+    if status["run_id"] != snapshot["run_id"] {
+        anyhow::bail!("edge has no snapshot for the current run, refusing to write");
+    }
+    encode_known(run, name, snapshot_type(snapshot, name), raw)
+}
+
+/// Qualified reads must prove ownership even when the wire omits the
+/// prefix on a unique name. Old hosts can prove an exact match only.
+pub(super) fn snapshot_variable<'a>(
+    snapshot: &'a serde_json::Value,
+    name: &str,
+) -> Option<&'a serde_json::Value> {
+    let vars = snapshot["vars"].as_array()?;
+    let (rows, key) = match (name.split_once('.'), snapshot.get("instances")) {
+        (Some((instance, leaf)), Some(layout)) => {
+            let instance = instance.to_lowercase();
+            let mut start = 0usize;
+            let mut found = None;
+            for section in layout.as_array()? {
+                let count = usize::try_from(section["count"].as_u64()?).ok()?;
+                let end = start.checked_add(count)?;
+                if section["instance"].as_str()?.to_lowercase() == instance {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(vars.get(start..end)?);
+                }
+                start = end;
+            }
+            if start != vars.len() {
+                return None;
+            }
+            (found?, leaf)
+        }
+        _ => (vars.as_slice(), name),
+    };
+    rows.iter().find(|row| {
+        row["name"].as_str().is_some_and(|published| {
+            project::same_tag(published, name) || published.eq_ignore_ascii_case(key)
+        })
+    })
+}
+
+fn snapshot_type(snapshot: &serde_json::Value, name: &str) -> Option<String> {
+    snapshot_variable(snapshot, name)?["type_name"]
+        .as_str()
+        .map(String::from)
 }
 
 /// Bit-pack a human value string into the i32 force/write wire, given the
 /// variable's IEC `var_type` (None = unknown → guess from value format).
-fn pack_value(name: &str, var_type: Option<&str>, raw: &str) -> Result<i32> {
-    // BOOL shortcuts apply only to BOOL (or unknown type), never silently
-    // packing `1` (a 1.4e-45 subnormal) into a REAL variable.
-    if matches!(var_type, Some("BOOL") | None) {
-        match raw.to_ascii_lowercase().as_str() {
-            "true" => return Ok(1),
-            "false" => return Ok(0),
-            _ => {}
-        }
+fn pack_value(_name: &str, var_type: Option<&str>, raw: &str) -> Result<i32> {
+    if let Some(ty) = var_type {
+        return encode_as(ty, raw)?
+            .word()
+            .context("a typed IEC literal is required");
     }
-
-    match var_type {
-        Some("BOOL") => {
-            let n: i32 = raw.parse().with_context(|| {
-                format!("value `{raw}` doesn't fit BOOL (expected TRUE/FALSE/1/0)")
-            })?;
-            Ok(if n != 0 { 1 } else { 0 })
-        }
-        Some("REAL") => {
-            let f: f32 = raw
-                .parse()
-                .with_context(|| format!("value `{raw}` doesn't parse as REAL (32-bit float)"))?;
-            // Rust's f32 parse returns Ok(inf) on overflow and Ok(NaN) for
-            // "nan", so both would ride the wire as a bit pattern and land in
-            // a plant variable. The runtime already refuses NaN where a
-            // governance rule has to clamp it; refuse it here too, before it
-            // is anyone else's problem.
-            if !f.is_finite() {
-                anyhow::bail!(
-                    "value `{raw}` is not a finite REAL (parsed as {f}) — \
-                     a plant variable has no use for it"
-                );
-            }
-            Ok(f.to_bits() as i32)
-        }
-        Some("LREAL") => {
-            anyhow::bail!(
-                "LREAL (64-bit float) doesn't fit the 32-bit force wire — \
-                 use a REAL variable, or write the low 32 bits manually"
-            )
-        }
-        Some(int_type)
-            if matches!(
-                int_type,
-                "INT" | "DINT" | "SINT" | "UINT" | "UDINT" | "USINT" | "BYTE" | "WORD" | "DWORD"
-            ) =>
-        {
-            let n: i64 = raw.parse().with_context(|| {
-                format!("value `{raw}` doesn't parse as integer for {int_type}")
-            })?;
-            // `n as i32` alone truncates twice over: once here, and again
-            // downstream when the runtime stores an i32 into a narrower IEC
-            // slot. 40000 into an INT arrives as -25536 — a wrong setpoint,
-            // delivered silently, by the one verb that exists BECAUSE it is
-            // type-aware. Refuse instead.
-            let (lo, hi) = int_range(int_type);
-            if n < lo || n > hi {
-                anyhow::bail!(
-                    "value `{raw}` is outside {int_type} ({lo}..={hi}) — \
-                     it would reach the variable truncated"
-                );
-            }
-            // Unsigned types wider than i32 ride the wire as raw bits; the
-            // range check above is what makes that lossless.
-            Ok(n as i32)
-        }
-        Some(other) => {
-            anyhow::bail!("don't know how to encode value `{raw}` for type {other} (yet)")
-        }
-        None => {
-            // No type info — guess from format and warn loudly.
-            let lower = raw.to_ascii_lowercase();
-            if raw.contains('.')
-                || raw.contains('e')
-                || raw.contains('E')
-                || lower.contains("nan")
-                || lower.contains("inf")
-            {
-                let f: f32 = raw.parse().with_context(|| {
-                    format!("value `{raw}` looks like a float but doesn't parse as f32")
-                })?;
-                if !f.is_finite() {
-                    anyhow::bail!(
-                        "value `{raw}` is not a finite REAL (parsed as {f}) — \
-                         a plant variable has no use for it"
-                    );
-                }
-                eprintln!(
-                    "note: runtime didn't expose `{name}`'s type — guessed REAL from value format"
-                );
-                Ok(f.to_bits() as i32)
-            } else {
-                let n: i32 = raw.parse().with_context(|| {
-                    format!("value `{raw}` doesn't parse as i32; if you meant REAL, use `{raw}.0`")
-                })?;
-                eprintln!("note: runtime didn't expose `{name}`'s type — assumed INT family");
-                Ok(n)
-            }
-        }
-    }
+    // Offline usage check when no server replied. Never issue this encoding.
+    let guess = if raw.eq_ignore_ascii_case("true") || raw.eq_ignore_ascii_case("false") {
+        Scalar::Bool
+    } else if raw.contains(['.', 'e', 'E']) || raw.parse::<f64>().is_ok_and(|n| !n.is_finite()) {
+        Scalar::Real
+    } else {
+        return raw
+            .parse()
+            .with_context(|| format!("'{raw}' doesn't parse as i32"));
+    };
+    DebugValue::engineering(guess, raw)
+        .map_err(anyhow::Error::msg)?
+        .word()
+        .context("expected a word")
 }
 
-/// Variable type lookup via `/api/runtime/snapshot`. Propagates transport and
-/// server errors; returns `Ok(None)` only when the snapshot simply has no
-/// entry for `name` (or returned 404/409 because no snapshot exists yet).
+/// Wait for the first frame when writing immediately after Run.
 fn snapshot_var_type(client: &Client, name: &str) -> Result<Option<String>> {
-    let snap = match client.get("/api/runtime/snapshot") {
-        Ok(v) => v,
-        Err(e) => match e.downcast_ref::<crate::http::ApiError>() {
-            Some(crate::http::ApiError::Status {
-                code: 404 | 409, ..
-            }) => return Ok(None),
-            _ => return Err(e),
-        },
-    };
-    let vars = match snap.get("vars").and_then(|v| v.as_array()) {
-        Some(a) => a,
-        None => return Ok(None),
-    };
-    for v in vars {
-        if v.get("name").and_then(|n| n.as_str()) == Some(name) {
-            return Ok(v
-                .get("type_name")
-                .and_then(|t| t.as_str())
-                .map(String::from));
+    let start = std::time::Instant::now();
+    loop {
+        let snap = client.get("/api/runtime/snapshot")?;
+        if snap["vars"].is_array() {
+            return Ok(snapshot_type(&snap, name));
         }
+        if !snap.is_null() || start.elapsed() >= std::time::Duration::from_secs(5) {
+            anyhow::bail!("no runtime snapshot available to determine the type of {name}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
-    Ok(None)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::pack_value;
+    use super::{encode_as, pack_value};
 
     fn ok(ty: &str, raw: &str) -> i32 {
         pack_value("v", Some(ty), raw).unwrap_or_else(|e| panic!("{ty} {raw}: {e:#}"))
@@ -654,8 +715,8 @@ mod tests {
     }
 
     #[test]
-    fn lreal_says_why_it_cannot_ride_the_32_bit_wire() {
-        assert!(err("LREAL", "1.5").contains("doesn't fit the 32-bit force wire"));
+    fn lreal_uses_a_typed_literal() {
+        assert_eq!(encode_as("LREAL", "1.5").unwrap().to_string(), "LREAL#1.5");
     }
 
     #[test]
@@ -664,8 +725,7 @@ mod tests {
         assert!(e.contains("STRING"), "{e}");
     }
 
-    /// With no type info the packer guesses from the value's shape and says
-    /// so on stderr; overflow still fails rather than wrapping.
+    /// Even the offline syntax check rejects overflow.
     #[test]
     fn without_type_info_the_guess_still_refuses_an_overflowing_integer() {
         assert_eq!(pack_value("v", None, "42").unwrap(), 42);

@@ -1,0 +1,6 @@
+name = "native_limits"
+version = "0.1"
+
+[retain]
+project_id = "ia2-native-limits"
+sample_interval_ms = 100

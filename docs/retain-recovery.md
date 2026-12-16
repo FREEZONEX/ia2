@@ -1,6 +1,6 @@
 # RETAIN recovery and durable checkpoints
 
-The shared bridge admits recovery before connecting field devices. Failed
+The shared engine admits recovery before connecting field devices. Failed
 required-data recovery sets a runtime fault and the existing output inhibit;
 resume/step cannot bypass it. A valid checkpoint and an explicitly permitted
 first start need no per-restart acknowledgement. Runtime liveness alone is
@@ -60,15 +60,45 @@ sorted map of qualified variables. Each value has `{layout:{type_name,width_bits
 bits:"unsigned-decimal-u64"}`. JSON strings preserve all 64 bits through CLI,
 HTTP and JavaScript without parsing displayed IEC values.
 
-Supported values are scalar BOOL, SINT/INT/DINT/LINT, USINT/UINT/UDINT/ULINT,
-BYTE/WORD/DWORD/LWORD, REAL and LREAL. ARRAY, STRING/WSTRING, STRUCT, FB instance,
-user-defined/enum/subrange and time/date shapes are rejected for persistent
-storage; their slot may be a pointer or omit declaration constraints. No array
-or string shape is claimed to be supported. Internal FB `VAR RETAIN` retains
-the compiler bridge's explicit warning and is not a persisted PROGRAM slot;
-if named as required it fails declaration validation. Move such data into
-supported PROGRAM/global scalars. Multiple scheduled PROGRAMs always use
-qualified keys, even when only one remains.
+Supported elementary values are BOOL, SINT/INT/DINT/LINT, USINT/UINT/UDINT/ULINT,
+BYTE/WORD/DWORD/LWORD, REAL and LREAL. A scalar alias resolves to its base
+layout. A fixed ARRAY or nonempty STRUCT can be retained when **every**
+leaf is one of those types. Arrays and structures may nest. The compiler
+gives each leaf its own schema 3 key. A single STRING/WSTRING, whole FB,
+enum, subrange, time or date field disqualifies the containing declaration.
+Admission rejects it before any writer starts.
+
+Each key starts with the PROGRAM instance. A private `VAR RETAIN` inside
+an FB also includes every containing instance, even for FB arrays. For
+example, `main.stations[-1,2].pieces` and `main.pieces` are independent.
+FB arrays support those explicit fields, not retention of whole blocks.
+See [the channel scenarios](../examples/native_channels/scenarios).
+
+Use complete scalar keys in `required` and migration rules. For example,
+`main.bank[-1,2].points[-1]` identifies one array element, and
+`main.book.previous.trim.offset` identifies a field in a retained
+structure inside an FB. Indices use signed source coordinates in
+declaration order, without spaces. Reordering fields or adding earlier
+rows preserves surviving keys. A change of leaf layout still requires
+resolution. New and removed keys follow the same initialization and
+archive policies as individual variables. See [the recipe example](../examples/native_recipes).
+
+Keys lowercase the task instance independently of the ASCII variable path.
+For example, `MÜHLE_ΟΣ.VALUE` in `required` names `mühle_ος.value` on disk.
+Use exact stored keys for `from` and destination keys for `to` in migrations.
+A migration always requires a rule for each required destination.
+`initialize_required=true` during migration only allows optional destinations
+to use defaults. Initializing required data explicitly takes a separate
+`cold_start` or `discard` action.
+
+A previous binary that ignored internal FB declarations has no state for
+those keys. New optional fields start at their defaults. New required fields
+deny restore until explicitly initialized or migrated. Review the reverse
+change before rollback because a previous binary can drop the added keys.
+Scalar bits are checked against their declared width. Legacy sign-extended
+32-bit words are accepted when the high bits match the original signed
+representation. The plan allows 131,072 entries and 16 MiB of qualified
+keys. Checkpoints larger than 64 MiB are refused.
 
 | Change or source | Automatic decision | Explicit handling |
 | --- | --- | --- |
@@ -81,7 +111,7 @@ qualified keys, even when only one remains.
 | Same key changes type or width | Whole restore rejected before any VM write | Exact mapping or lossless DINT→REAL conversion |
 | Different project/instance identity | Rejected | Cold start only if deliberately authorized; no cross-identity migration |
 | schema 1/2 | Legacy-unverified, source preserved | Attest identity and each source layout from independent evidence; schema 1 sign-extends i32 (already truncated historical high bits cannot be recovered) |
-| Corrupt JSON / unsupported version | Rejected and archived before any writer opens | Deliberate cold start/discard; unknown versions have no migration decoder |
+| Corrupt JSON (including duplicate keys) / unsupported version | Rejected and archived before any writer opens | Deliberate cold start/discard; unknown versions have no migration decoder |
 | Unreadable path, another writer, archive failure | Denied; no overwrite | Repair the specific storage condition and retry |
 | Unsupported data shape | Configuration error | Remodel into explicitly supported scalars |
 
@@ -104,10 +134,63 @@ A cooperating process holds an exclusive OS file lock on the stable
 `retain.lock` inode through recovery, periodic writes and final save. Do not
 remove lock files to clear contention. Locks release after process termination;
 a delayed blocking writer keeps its lock even if its owner stopped waiting.
-Every write also compares the current source hash to its preceding observation
-and rejects external edits. These checks assume a local filesystem with working
-advisory locks and atomic rename; uncooperative external writers can still race
-a hash check. Do not edit active storage externally.
+The writer stages and syncs the complete file before testing the source
+hash. Creation requires an absent name. On macOS and Linux, updates use
+[atomic name exchange](https://docs.rs/rustix/latest/rustix/fs/fn.renameat_with.html)
+and verify the displaced file as well. Use a local filesystem that supports
+[RENAME_SWAP and RENAME_EXCL](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/bsd/man/man2/rename.2)
+or [RENAME_EXCHANGE and RENAME_NOREPLACE](https://man7.org/linux/man-pages/man2/rename.2.html).
+An unsupported operation fails the save. Other platforms check the source
+before an ordinary rename and rely on the writer lock.
+
+An edit detected after exchange fails the save. The writer attempts to
+restore the displaced file if its own inode is still current. If that is
+unsafe or fails, the error identifies a preserved temporary. Stop concurrent
+writers, copy both files and inspect them before choosing a recovery source.
+Never edit active storage. Readers can briefly observe a new file during a
+rollback. An uncooperative process or power loss can interrupt this procedure.
+Checks do not provide a transaction across independent writers.
+
+A process killed around an exchange may leave a `.retain.json.*.tmp`
+beside the checkpoint. IA2 reads only `retain.json` for recovery. Never
+promote a temporary by modification time.
+
+On Linux, versioned writes to RETAIN and engineering state first try
+[an unnamed inode](https://man7.org/linux/man-pages/man2/open.2.html)
+in the destination directory. A process killed during the data write
+leaves no name to recover. After the last byte, IA2 uses
+[`linkat`](https://man7.org/linux/man-pages/man2/link.2.html) through
+its own open descriptor in `/proc/self/fd` to claim a private name.
+Filesystems without this support and environments that restrict the link
+use exclusive temporary creation instead. A data-write failure always
+fails the save. Both paths use the same sync, guarded publication,
+displaced-file check and directory sync.
+
+On Linux and macOS, IA2 checks interrupted writes after admitting and
+archiving the current checkpoint under the writer lock. For a change
+between nonempty versions, the v2 name carries the intended SHA-256 in
+lowercase hexadecimal and a second SHA-256 over the previous binary
+digest followed by those 64 ASCII bytes. This identifies both directions
+of a complete exchange. A zero-byte temporary can be reclaimed only
+when the current file still matches the **previous** version. An empty
+file displaced by the exchange stays available for inspection.
+
+Older pair tags record the SHA-256 of both binary digests in ascending
+byte order. These tags still require two complete nonempty files. They
+also cover unchanged writes and names too long for v2. IA2 claims a fresh
+name without overwriting another file, then rechecks both contents and
+the claimed file's device, inode and link count before unlinking it.
+A conflict leaves evidence for inspection.
+This check identifies ordinary interrupted writes. It cannot authenticate
+a writer with access to the state directory.
+
+Recovery considers up to 4,096 directory entries, eight candidates and
+128 MiB of candidate content before rechecks. First creation, legacy
+names, unrecognized contents, partial writes, unidentified empty files, symbolic links and
+multiply linked files stay in place. Archive files are never collected.
+Keep space available for archives and review unknown files with the
+writer stopped. Engineering observations apply the same rule under their
+own writer lock with an 8 MiB candidate budget.
 
 Before the first replacement of an existing checkpoint, retain its full source
 under `retain-archive/<source-sha256>.json` with a metadata sidecar recording
@@ -119,10 +202,15 @@ an explicit maintenance operation, not an automatic deletion policy.
 
 Use `cs get runtime/retain --project NAME --server URL` and
 `cs get runtime/retain/checkpoint --project NAME --server URL` for the declared
-project. Resolve a stopped server run with the existing `cs api POST
+project. The export contains both a decoded state and the exact checkpoint
+text. Direct `cs get` and `cs api GET` validate the response and preserve its
+JSON representation. Save `checkpoint_json` as UTF-8 without adding a newline,
+then compare its SHA-256 with `receipt.sha256`.
+Resolve a stopped server run with the existing `cs api POST
 /api/runtime/retain/resolve --from request.json` surface (see CLI help for the
 body input). The body is defined in [the API contract](api.md#retain-recovery-and-persistence).
-For a stopped edge process, the offline entry takes the same body and lock:
+For a stopped edge process, the offline entry takes the same body and lock.
+The request must be a regular JSON file of at most 16 MiB.
 
 ```sh
 ia2-runtime --project-dir /absolute/project \
@@ -152,16 +240,38 @@ automatic downgrade writer.
 
 ## Persistence health and loss budget
 
-The scan publishes complete scalar samples to a nonblocking, capacity-one
-mailbox; one sample may also be in flight. A full mailbox skips that sample;
-the next interval samples current values. It never queues unlimited retries or
-waits for storage. Data generation conservatively advances with every completed
+The engine reserves three raw scalar buffers at startup. The scan copies
+adjacent slots together. The writer converts them to named values in a
+stable order, formats one JSON member per line and hashes the file off the
+scan thread. Whitespace can change between versions. Always verify the
+exact exported bytes.
+
+One sample can wait while another is being written. The last buffer is
+available for a final sample. A full queue skips a periodic sample. The
+next interval samples current values. The scan never waits for storage. Data generation conservatively advances with every completed
 scan across all PROGRAMs, plus accepted writes/pulse resets to retained slots
 (display scan count remains the maximum). Paused writes also become pending
 and are periodically saved; pause does not imply that VM data cannot change.
+
+For a retained slot, periodic and final samples taken during a pending
+pulse store its reset value (zero). A later accepted plain write cancels
+the reset and is sampled normally. A force takes over when applied on
+a scan. Registering or canceling a force while paused leaves the pending
+reset intact. An earlier durable checkpoint remains unchanged.
+
+The host publishes one immutable policy and recovery result per run.
+Readers share the encoded lists. Generation, pending age and receipts
+are sampled afresh. If the whole checkpoint is missing, the diagnostic
+names the first required key and gives the count for a longer list.
+`policy.required` preserves all submitted names. The final console
+message includes the run ID, recovery kind, admission and persistence
+receipt. Its delivery depends on the diagnostic queue.
+
 The status separates sampled generation, replacement and durable completion.
 The checkpoint export includes both parsed state and exact `checkpoint_json`
-bytes; verify the receipt SHA256 against those bytes when packaging a checkpoint.
+bytes. Verify the receipt SHA256 against those bytes when packaging a checkpoint.
+Two exports can be outstanding per process. HTTP 429 asks the reader to retry
+after one finishes.
 The last durable sample's age includes time before sampling, queued time and
 storage latency; 5 seconds is the default sample interval, not a maximum loss
 window. Pending age stops only when all observed generations are durable.
@@ -182,7 +292,17 @@ completed, non-aborted scans, after which devices drain before the writer is
 awaited. The final wait is bounded at two seconds and timeout is retained in the
 API/log receipt; a blocked kernel syscall can outlive that timeout and keeps the
 exclusive lease until it returns. SIGKILL cannot produce a final receipt.
-Residual dot temporaries are ignored, never interpreted as committed checkpoints.
+Residual dot temporaries are ignored. Only the final write itself can report
+`final_save = durable`. While paused, the last durable receipt and a failed
+final attempt can share a data generation. Never infer success by comparing
+generation numbers alone.
+
+Check the IDE's `teardown.error` after `pending` becomes false. A failed
+capture or write, missing directory sync confirmation or final timeout
+also fails process shutdown for a run still owned by the host. The
+standalone edge uses [exit 74](edge-deploy.md). An intentionally
+discarded partial scan or a run with no writer reports `skipped`.
+Neither case confirms a new checkpoint.
 
 ## Offline validation and remaining evidence
 

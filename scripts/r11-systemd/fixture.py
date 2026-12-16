@@ -39,20 +39,20 @@ CASES = [
     {"id": "healthy", "kind": "baseline", "expect": "new-start"},
     {"id": "crash-once", "kind": "baseline-runtime-injection", "behavior": "crash-once",
      "expect": "new-restart"},
-    {"id": "bad-exec-simple", "kind": "baseline-exec-injection", "behavior": "bad-exec",
-     "expect": "observe"},
-    {"id": "bad-exec-exec", "kind": "type-exec-variant", "behavior": "bad-exec",
-     "type": "exec", "expect": "observe"},
+    {"id": "bad-exec-simple", "kind": "legacy-type", "behavior": "bad-exec",
+     "type": "simple", "expect": "observe"},
+    {"id": "bad-exec-exec", "kind": "baseline-exec-injection", "behavior": "bad-exec",
+     "expect": "cancelled"},
     {"id": "pre-no-retry", "kind": "precondition-variant", "pre": True,
-     "restart": "no", "expect": "no-late-old"},
+     "restart": "no", "expect": "cancelled"},
     {"id": "pre-retry", "kind": "precondition-variant", "pre": True,
-     "expect": "observe"},
+     "expect": "cancelled"},
     {"id": "pre-rate-limit", "kind": "rate-limit-variant", "pre": True,
-     "burst": 2, "expect": "observe"},
+     "burst": 2, "expect": "cancelled"},
     {"id": "dual-user-succeeds", "kind": "dual-manager-variant", "pre": True,
-     "user": True, "user_pre": False, "expect": "user-new-start"},
+     "user": True, "user_pre": False, "expect": "cancelled"},
     {"id": "dual-both-fail", "kind": "dual-manager-variant", "pre": True,
-     "user": True, "user_pre": True, "expect": "observe"},
+     "user": True, "user_pre": True, "expect": "cancelled"},
 ]
 
 
@@ -85,11 +85,7 @@ def read_rows(path):
 
 
 def declared_start_limits(unit_text):
-    """Every start-limit line with the section it sits in.
-
-    The shipped unit keeps these keys under [Service]; whether the guest's
-    systemd honours each spelling there is read back, not assumed.
-    """
+    """Keep section and spelling for comparison with the manager readback."""
     section, found = None, []
     for raw in unit_text.splitlines():
         line = raw.strip()
@@ -202,34 +198,30 @@ def validate_unit(unit):
         raise ValueError("only an ia2-r11-<run-id>-<case>.service unit is allowed")
 
 
-def proxy_request(argv, alias, unit):
-    """Allow only the three production calls. Never forward an arbitrary unit."""
+def proxy_request(program, argv, alias, unit):
+    """Only the enabled system service may be stopped or restarted."""
     validate_unit(unit)
-    if argv == ["is-enabled", "--quiet", alias]:
-        return "system", ["is-enabled", "--quiet", unit]
-    if argv == ["restart", alias]:
-        return "system", ["restart", unit]
-    if argv == ["--user", "restart", alias]:
-        return "user", ["restart", unit]
+    if program == "systemctl" and argv == ["is-enabled", "--quiet", alias]:
+        return ["is-enabled", "--quiet", unit]
+    if program == "systemctl" and argv == ["show", alias, "--value", "-p", "ActiveState", "-p", "Job"]:
+        return ["show", unit, *argv[2:]]
+    for action in ("stop", "restart"):
+        if program == "sudo" and argv == ["-n", "systemctl", action, alias]:
+            return [action, unit]
     raise ValueError("unexpected production systemctl invocation: " + repr(argv))
 
 
 def proxy_main(program, argv):
     config = json.loads(Path(os.environ["IA2_R11_PROXY_CONFIG"]).read_text())
-    original = list(argv)
-    if program == "sudo":
-        if argv != ["-n", "systemctl", "restart", config["alias"]]:
-            raise ValueError("only the production sudo restart shape is allowed")
-        argv = argv[2:]
-    manager, args = proxy_request(argv, config["alias"], config["unit"])
-    command = config["system_prefix"] if manager == "system" else config["user_prefix"]
+    args = proxy_request(program, argv, config["alias"], config["unit"])
+    command = config["system_prefix"]
     start = time.monotonic_ns()
     result = subprocess.run(command + args, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, timeout=20)
     end = time.monotonic_ns()
     append_json(config["trace"], {"event": "production-command", "program": program,
-                "original_argv": original, "actual_argv": command + args,
-                "manager": manager, "start_ns": start, "end_ns": end,
+                "original_argv": argv, "actual_argv": command + args,
+                "manager": "system", "start_ns": start, "end_ns": end,
                 "returncode": result.returncode,
                 "current_after_command": os.path.realpath(config["current"])})
     sys.stdout.buffer.write(result.stdout)
@@ -245,7 +237,11 @@ def verify_export(export):
         raise ValueError("deploy template hash mismatch")
     if digest(export / "production.service") != source["service_sha256"]:
         raise ValueError("production service hash mismatch")
-    render_deploy((export / "deploy.sh.in").read_text(), Path("/var/tmp/r11-test/install"))
+    shell = (export / "deploy.sh.in").read_text()
+    trailer = source.get("transfer_trailer", "")
+    if len(trailer) != 32 or any(c not in "0123456789abcdef" for c in trailer) or f"'{trailer}'" not in shell:
+        raise ValueError("deploy transfer trailer is missing or inconsistent")
+    render_deploy(shell, Path("/var/tmp/r11-test/install"))
     return source
 
 
@@ -304,7 +300,7 @@ def render_runtime(template, version, behavior):
     return template.replace("__R11_VERSION__", version).replace("__R11_BEHAVIOR__", behavior).encode()
 
 
-def payload(runtime):
+def payload(runtime, trailer):
     data = io.BytesIO()
     with tarfile.open(fileobj=data, mode="w") as archive:
         for name, body, mode in [
@@ -315,7 +311,7 @@ def payload(runtime):
             info = tarfile.TarInfo(name)
             info.size, info.mode = len(body), mode
             archive.addfile(info, io.BytesIO(body))
-    return data.getvalue()
+    return data.getvalue() + trailer.encode("ascii")
 
 
 def render_unit(production, case_root, manager, case, uid):
@@ -402,20 +398,35 @@ def summarize(case, deploy_code, restored_ns, events, trace, snapshots, unit_tex
     positive_control = all(any(row["manager"] == manager and row["version"] == "old" for row in starts)
                            for manager in managers)
     readable = [s for s in snapshots if s.get("properties", {}).get("LoadState") == "loaded"]
-    if case["expect"] in ("new-start", "new-restart", "user-new-start"):
-        manager = "user" if case["expect"] == "user-new-start" else "system"
+    actions = [c["actual_argv"][-2] if c["program"] == "sudo"
+               else c["original_argv"][0] for c in commands[1:]]
+    enabled = commands and commands[0]["original_argv"][:1] == ["is-enabled"]
+    route_complete = bool(enabled and actions[:3] == ["stop", "show", "restart"]
+                          and all(c["manager"] == "system" for c in commands)
+                          and all(c["returncode"] == 0 for c in commands[:3]))
+    limits = start_limit_readback(unit_texts, snapshots)
+    configuration = all(
+        limits.get(manager, {}).get("interval_matches_declared") is True
+        and limits[manager]["effective"]["StartLimitBurst"] == str(case.get("burst", 5))
+        and any(s["manager"] == manager and s["properties"].get("Type") == case.get("type", "exec")
+                and s["properties"].get("Restart") == case.get("restart", "on-failure") for s in readable)
+        for manager in managers)
+    if case["expect"] in ("new-start", "new-restart"):
         needed = 2 if case["expect"] == "new-restart" else 1
-        control = "PASS" if positive_control and readable and deploy_code == 0 and sum(
-            row["manager"] == manager and row["version"] == "new" for row in starts
-        ) >= needed else "FAIL"
-    elif case["expect"] == "no-late-old":
-        no_restart = len(readable) >= 2 and all(s["properties"].get("Restart") == "no" for s in readable)
-        control = "PASS" if positive_control and no_restart and deploy_code == 3 and restored_ns is not None and not late_old else "FAIL"
-    enabled = any(row.get("original_argv", [])[:1] == ["is-enabled"] and row["returncode"] == 0 for row in commands)
-    restarts = [row for row in commands if "restart" in row.get("original_argv", [])]
-    system_restart = [row for row in restarts if row["manager"] == "system"]
-    route_complete = enabled and bool(system_restart) and (
-        system_restart[-1]["returncode"] == 0 or any(row["manager"] == "user" for row in restarts))
+        ok = (actions == ["stop", "show", "restart"] and commands[-1]["returncode"] == 0
+              and deploy_code == 0 and sum(row["manager"] == "system" and row["version"] == "new"
+                                          for row in starts) >= needed)
+        control = "PASS" if positive_control and configuration and ok else "FAIL"
+    elif case["expect"] == "cancelled":
+        # No launch of either image after the initial positive control.
+        cancelled = (actions == ["stop", "show", "restart", "stop"]
+                     and commands[-2]["returncode"] != 0 and commands[-1]["returncode"] == 0)
+        stopped = [s["properties"] for s in readable if s["manager"] == "system"]
+        ok = (cancelled and deploy_code == 3 and restored_ns is not None and not late_old
+              and len(starts) == len(managers) and stopped
+              and stopped[-1].get("ActiveState") in ("inactive", "failed")
+              and stopped[-1].get("MainPID") == "0" and not stopped[-1].get("Job"))
+        control = "PASS" if positive_control and configuration and ok else "FAIL"
     return {"id": case["id"], "kind": case["kind"],
             "status": "OBSERVED" if route_complete and readable else "ERROR",
             "production_restart_path_observed": route_complete,
@@ -423,7 +434,7 @@ def summarize(case, deploy_code, restored_ns, events, trace, snapshots, unit_tex
             "old_start_after_rollback_observed": bool(late_old),
             "auto_restart_state_observed": pending, "late_old_starts": late_old,
             "production_commands": commands,
-            "start_limit": start_limit_readback(unit_texts, snapshots),
+            "start_limit": limits, "configuration_matches": configuration,
             "interpretation": "conditional version-switch evidence; review actual unit settings and timing",
             "r11_status": "V_PENDING_EVIDENCE_REVIEW"}
 
@@ -497,8 +508,7 @@ def run_case(bundle, work, case, systemctl, sudo, user_available, observe_second
                 stop_monitor.wait(0.1)
 
         config = {"alias": source["production_unit_alias"], "unit": unit, "trace": str(trace),
-                  "current": str(install / "current"), "system_prefix": [sudo, "-n", systemctl],
-                  "user_prefix": [systemctl, "--user"]}
+                  "current": str(install / "current"), "system_prefix": [sudo, "-n", systemctl]}
         write_json(root / "proxy.json", config)
         shim = root / "shim"
         shim.mkdir()
@@ -512,12 +522,13 @@ def run_case(bundle, work, case, systemctl, sudo, user_available, observe_second
         env["PATH"] = str(shim) + ":/usr/bin:/bin"
         env["IA2_R11_PROXY_CONFIG"] = str(root / "proxy.json")
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+        trailer = verify_export(bundle / "export")["transfer_trailer"]
         script = render_deploy((bundle / "export/deploy.sh.in").read_text(), install)
         (root / "deploy.sh").write_text(script)
         monitor = threading.Thread(target=poll)
         monitor.start()
         result_process = subprocess.run(["/bin/bash", str(root / "deploy.sh")],
-                                        input=payload(render_runtime(runtime, "new", case.get("behavior", "steady"))),
+                                        input=payload(render_runtime(runtime, "new", case.get("behavior", "steady")), trailer),
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=50)
         completed = time.monotonic_ns()
         (root / "deploy.stdout").write_bytes(result_process.stdout)

@@ -1,0 +1,10 @@
+description = "Trace a division through an indexed function block and a separate function."
+
+[[steps]]
+expect = { var = "reading", op = "eq", value = 16 }
+
+[[steps]]
+set = { var = "divisor", value = 0 }
+
+[[steps]]
+expect_fault = { contains = "DivideByZero" }

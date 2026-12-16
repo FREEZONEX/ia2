@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use project::{
-    apply_hmi_ops, hmi_nav_targets, hmi_variables, hmi_write_variables, validate_hmi, HmiDoc,
-    HmiIssue, HmiNode, HmiNodeKind, HmiOp, ProjectStore, StoreError,
+    apply_hmi_ops, hmi_nav_targets, hmi_variables, hmi_write_variables, validate_hmi, Document,
+    HmiDoc, HmiIssue, HmiNode, HmiNodeKind, HmiOp, ProjectStore, StoreError,
 };
 
 #[cfg(test)]
@@ -28,10 +28,13 @@ use project::HmiAction;
 #[path = "hmi_overview.rs"]
 mod overview;
 use overview::build_generated;
+#[path = "hmi_signals.rs"]
+mod signals;
+pub(crate) use signals::project_variable_directions;
 
 use crate::error::ApiError;
 use crate::events::MutationDetail;
-use crate::routes::{with_project, ProjectName};
+use crate::routes::{access, ProjectName};
 use crate::state::AppState;
 
 #[cfg(test)]
@@ -42,32 +45,15 @@ mod conflict_tests;
 //  List / CRUD
 // ============================================================
 
-#[derive(Debug, Serialize, TS)]
-#[ts(export)]
-pub struct HmiListEntry {
-    pub path: String,
-    pub title: String,
-    pub level: u8,
-}
-
 pub async fn list_hmis(
     State(state): State<AppState>,
     project: ProjectName,
-) -> Result<Json<Vec<HmiListEntry>>, ApiError> {
-    with_project(&state, &project, |store| {
-        let mut out = Vec::new();
-        for path in store.list_hmis()? {
-            // A corrupt file still lists (title falls back to the slug) so
-            // the tree shows it and the user can open + fix or delete it.
-            let (title, level) = match store.read_hmi(&path) {
-                Ok(doc) => (doc.title, doc.level),
-                Err(_) => (path.clone(), 0),
-            };
-            out.push(HmiListEntry { path, title, level });
-        }
-        Ok(out)
+) -> Result<axum::response::Response, ApiError> {
+    conditional::get(&state, &project, |store| {
+        let rows = store.hmi_entries(project::ScreenList::Editor)?;
+        Ok(Versioned(HeaderMap::new(), Json(rows)))
     })
-    .map(Json)
+    .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,34 +68,33 @@ pub async fn create_hmi(
     project: ProjectName,
     Json(req): Json<CreateHmiRequest>,
 ) -> Result<Versioned<HmiDoc>, ApiError> {
-    let (doc, project_name) = with_project(&state, &project, |store| {
+    access::edit(state, project, move |state, store| {
         let title = req.title.clone().unwrap_or_else(|| req.path.clone());
-        let doc = store.create_hmi(&req.path, &title)?;
-        Ok((
-            conditional::reply(&conditional::file(store, "hmi", &req.path)?, doc)?,
-            store.name().to_string(),
-        ))
-    })?;
-    state.emit_mutation(
-        &project_name,
-        "hmi",
-        MutationDetail::HmiUpserted {
-            path: req.path.clone(),
-            touched: vec![],
-        },
-    );
-    Ok(doc)
+        let (doc, revision) = store.create_hmi(&req.path, &title)?;
+        let doc = conditional::reply(&revision, doc);
+        state.emit_mutation(
+            store.name(),
+            "hmi",
+            MutationDetail::HmiUpserted {
+                path: req.path.clone(),
+                touched: vec![],
+            },
+        );
+        Ok(doc)
+    })
+    .await
 }
 
 pub async fn get_hmi(
     State(state): State<AppState>,
     project: ProjectName,
     AxumPath(path): AxumPath<String>,
-) -> Result<Versioned<HmiDoc>, ApiError> {
-    with_project(&state, &project, |store| {
+) -> Result<axum::response::Response, ApiError> {
+    conditional::get(&state, &project, move |store| {
         let file = conditional::file(store, "hmi", &path)?;
-        conditional::read(&file, || Ok(store.read_hmi(&path)?))
+        conditional::read(&file, |doc| Ok(doc.hmi(&path)?))
     })
+    .await
 }
 
 /// The one persistence gate: error-severity findings block a write.
@@ -135,39 +120,36 @@ pub async fn put_hmi(
     if let Some(msg) = structural_errors(&issues) {
         return Err(ApiError::BadRequest(msg));
     }
-    let (project_name, response) = with_project(&state, &project, |store| {
-        let file = conditional::file(store, "hmi", &path)?;
-        conditional::check(&file, &headers)?;
-        store.write_hmi(&path, &doc)?;
-        Ok((
-            store.name().to_string(),
-            conditional::written(&file, issues)?,
-        ))
-    })?;
-    // Whole-document save: no per-node touched list (the canvas refreshes
-    // without spawn animation — saves are edits, not generation).
-    state.emit_mutation(
-        &project_name,
-        "hmi",
-        MutationDetail::HmiUpserted {
-            path,
-            touched: vec![],
-        },
-    );
-    Ok(response)
+    access::edit(state, project, move |state, store| {
+        let revision = conditional::save(store, Document::Hmi(&path, &doc), &headers)?;
+        let response = conditional::written(&revision, issues);
+        // Whole-document save: no per-node touched list (the canvas refreshes
+        // without spawn animation — saves are edits, not generation).
+        state.emit_mutation(
+            store.name(),
+            "hmi",
+            MutationDetail::HmiUpserted {
+                path,
+                touched: vec![],
+            },
+        );
+        Ok(response)
+    })
+    .await
 }
 
 pub async fn delete_hmi(
     State(state): State<AppState>,
     project: ProjectName,
     AxumPath(path): AxumPath<String>,
+    _body: axum::body::Bytes,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let project_name = with_project(&state, &project, |store| {
+    access::edit(state, project, move |state, store| {
         store.delete_hmi(&path)?;
-        Ok(store.name().to_string())
-    })?;
-    state.emit_mutation(&project_name, "hmi", MutationDetail::HmiDeleted { path });
-    Ok(Json(serde_json::json!({ "ok": true })))
+        state.emit_mutation(store.name(), "hmi", MutationDetail::HmiDeleted { path });
+        Ok(Json(serde_json::json!({ "ok": true })))
+    })
+    .await
 }
 
 // ============================================================
@@ -201,24 +183,25 @@ pub async fn hmi_ops(
     if req.ops.is_empty() {
         return Err(ApiError::BadRequest("ops must not be empty".into()));
     }
-    with_project(&state, &project, |store| {
+    access::edit(state, project, move |state, store| {
         let file = conditional::file(store, "hmi", &path)?;
-        conditional::require_match(&file, &headers)?;
-        let mut doc = store.read_hmi(&path)?;
+        let (original, revision) = conditional::require_match(&file, &headers)?;
+        let mut doc = original.hmi(&path)?;
         let touched = apply_hmi_ops(&mut doc, &req.ops).map_err(ApiError::BadRequest)?;
         let issues = validate_hmi(&doc);
         if let Some(msg) = structural_errors(&issues) {
             return Err(ApiError::Unprocessable(msg));
         }
-        store.write_hmi(&path, &doc)?;
+        let revision = store.save_document(Document::Hmi(&path, &doc), Some(&revision))?;
         let detail = MutationDetail::HmiUpserted {
             path,
             touched: touched.clone(),
         };
-        let response = conditional::written(&file, HmiOpsResponse { touched, issues })?;
+        let response = conditional::written(&revision, HmiOpsResponse { touched, issues });
         state.emit_mutation(store.name(), "hmi", detail);
         Ok(response)
     })
+    .await
 }
 
 // ============================================================
@@ -230,10 +213,11 @@ pub async fn check_hmi(
     project: ProjectName,
     AxumPath(path): AxumPath<String>,
 ) -> Result<Json<Vec<HmiIssue>>, ApiError> {
-    with_project(&state, &project, |store| {
+    access::inspect(state, project, move |store| {
         let doc = store.read_hmi(&path)?;
         check_hmi_doc(store, &doc)
     })
+    .await
     .map(Json)
 }
 
@@ -257,28 +241,21 @@ pub(crate) fn check_hmi_doc(store: &ProjectStore, doc: &HmiDoc) -> Result<Vec<Hm
 
 pub(crate) fn check_hmi_doc_with_index(
     doc: &HmiDoc,
-    known: &std::collections::HashMap<String, Vec<String>>,
+    known: &signals::Variables,
     screens: &std::collections::HashSet<String>,
 ) -> Vec<HmiIssue> {
     let mut issues = validate_hmi(doc);
-    // Multi-PROGRAM `instance.variable` names resolve at runtime; check
-    // the bare tail so both spellings pass.
-    let tail_of = |var: &str| var.rsplit('.').next().unwrap_or(var).to_string();
     for (node_id, var) in hmi_variables(doc) {
-        match known.get(&tail_of(&var)) {
+        match known.get(project::tag_key(&var).as_ref()) {
             None => issues.push(hmi_warn(
                 node_id,
-                format!("variable '{var}' not found in any POU"),
+                format!("variable '{var}' not found in a matching PROGRAM instance"),
             )),
-            // A bare name declared in more than one POU is a trap: the
-            // renderer refuses ambiguous tail matches, so the element
-            // would show "—". Say so at check time. (One declaration
-            // per POU, so the direction list's length IS the POU count.)
-            Some(dirs) if dirs.len() > 1 && !var.contains('.') => issues.push(hmi_warn(
+            Some(dirs) if dirs.declarations > 1 => issues.push(hmi_warn(
                 node_id,
                 format!(
-                    "variable '{var}' exists in {} POUs — qualify it as instance.variable",
-                    dirs.len()
+                    "variable '{var}' has {} declarations — use a unique instance.variable",
+                    dirs.declarations
                 ),
             )),
             _ => {}
@@ -289,8 +266,8 @@ pub(crate) fn check_hmi_doc_with_index(
         // when every one is an input — those are fed by the scan, so an
         // HMI write is overwritten (read-only by contract). Warning, not
         // error: same weight as the existence check above.
-        if let Some(dirs) = known.get(&tail_of(&var)) {
-            if dirs.iter().all(|d| d == "input") {
+        if let Some(dirs) = known.get(project::tag_key(&var).as_ref()) {
+            if dirs.inputs == dirs.declarations {
                 issues.push(hmi_warn(
                     node_id,
                     format!("action writes '{var}' but it is declared as an input (read-only)"),
@@ -308,26 +285,6 @@ pub(crate) fn check_hmi_doc_with_index(
         }
     }
     issues
-}
-
-/// Bare variable name → every declaration direction it appears with
-/// across the project's POUs (a name can repeat between programs).
-pub(crate) fn project_variable_directions(
-    store: &ProjectStore,
-) -> Result<std::collections::HashMap<String, Vec<String>>, ApiError> {
-    // Language-aware on purpose: graphical POUs carry their variables in
-    // the JSON document, not in ST the bridge can parse — same extraction
-    // the generator uses, so check and generate can never disagree.
-    let mut out: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
-    for pou in store.read_pous()? {
-        for v in ironplc_bridge::extract_symbols(&pou.source, pou.language) {
-            if v.direction == "fb_instance" {
-                continue;
-            }
-            out.entry(v.name).or_default().push(v.direction);
-        }
-    }
-    Ok(out)
 }
 
 // ============================================================
@@ -533,9 +490,11 @@ pub async fn generate_hmi(
     body: Option<Json<GenerateHmiRequest>>,
 ) -> Result<Json<HmiDoc>, ApiError> {
     let req = body.map(|Json(b)| b).unwrap_or_default();
-    let (doc, project_name) = with_project(&state, &project, |store| {
-        if !req.force {
-            match store.read_hmi(&path) {
+    access::edit(state, project, move |state, store| {
+        let create = if !req.force {
+            let file = store.document_path("hmi", &path)?;
+            let (current, revision) = conditional::checked_read(&file, &headers)?;
+            match current.hmi(&path) {
                 Ok(_) => {
                     return Err(ApiError::Conflict(format!(
                         "hmi '{path}' already exists — pass {{\"force\":true}} to regenerate"
@@ -553,7 +512,10 @@ pub async fn generate_hmi(
                 }
                 Err(e) => return Err(e.into()),
             }
-        }
+            Some(revision)
+        } else {
+            None
+        };
         let title = req
             .title
             .clone()
@@ -564,19 +526,22 @@ pub async fn generate_hmi(
         if let Some(msg) = structural_errors(&validate_hmi(&doc)) {
             return Err(ApiError::Internal(format!("generated {msg}")));
         }
-        // Check the version the operator reviewed immediately before
-        // replacement, including changes made during generation.
-        conditional::check(&conditional::file(store, "hmi", &path)?, &headers)?;
-        store.write_hmi(&path, &doc)?;
-        Ok((doc, store.name().to_string()))
-    })?;
-    let touched: Vec<String> = collect_touched(&doc);
-    state.emit_mutation(
-        &project_name,
-        "hmi",
-        MutationDetail::HmiUpserted { path, touched },
-    );
-    Ok(Json(doc))
+        // A creation race must never turn into a forced replacement.
+        let screen = Document::Hmi(&path, &doc);
+        if let Some(missing) = create {
+            store.save_document(screen, Some(&missing))?;
+        } else {
+            conditional::save(store, screen, &headers)?;
+        }
+        let touched: Vec<String> = collect_touched(&doc);
+        state.emit_mutation(
+            store.name(),
+            "hmi",
+            MutationDetail::HmiUpserted { path, touched },
+        );
+        Ok(Json(doc))
+    })
+    .await
 }
 
 fn collect_touched(doc: &HmiDoc) -> Vec<String> {

@@ -1,18 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
-exclude = ["vendor/*"]
-
-# clap is only used by the CLI crate today; declare here for workspace
-# coherence so other crates can add it without version drift.
-[workspace.dependencies.clap]
-version = "4"
-features = ["derive"]
 
 [workspace.package]
-# Edition 2021 matches vendored ironplc; their subcrates use
-# `edition.workspace = true` and resolve to our [workspace.package] because
-# of path-dep + nested-workspace quirks.
 version = "0.3.0"
 edition = "2021"
 authors = []
@@ -20,15 +10,16 @@ license = "Apache-2.0"
 publish = false
 repository = "https://github.com/supcon-international/ia2"
 
-# Vendored ironplc crates inherit these through path dependencies. IA2
-# crates do not opt in; keep these aligned with the pinned upstream tag.
 [workspace.lints.rust]
 unsafe_code = "deny"
 deprecated = "deny"
 
 [workspace.dependencies]
+clap = { version = "4", features = ["derive"] }
+
 # async runtime
 tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 futures-util = "0.3"
 
@@ -38,7 +29,7 @@ tower = "0.5"
 # `fs` lets the server host the built React app for desktop / single-binary
 # distribution (`server --static-dir apps/web/dist`). `cors` + `trace` are
 # the original feature set; keep them.
-tower-http = { version = "0.6", features = ["catch-panic", "cors", "trace", "fs"] }
+tower-http = { version = "0.7.1", features = ["catch-panic", "cors", "trace", "fs"] }
 
 # locks — parking_lot doesn't poison: a panic while holding a lock frees
 # it instead of turning every later .lock() into a cascade of panics,
@@ -47,7 +38,9 @@ parking_lot = "0.12"
 
 # serialization
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Engineering values and real alarm thresholds must survive a JSON edit
+# and re-read without moving by a unit in the last place.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 percent-encoding = "2"
 
 # logging
@@ -85,6 +78,14 @@ dirs = "5"
 
 # async trait objects
 async-trait = "0.1"
+
+# Editor saves and HMI indexes hash the actual bytes on every read.
+# Keep dependency hashing fast without disabling checks in IA2 code.
+[profile.dev.package.blake3]
+opt-level = 3
+
+[profile.dev.package."sha2:0.11.3"]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

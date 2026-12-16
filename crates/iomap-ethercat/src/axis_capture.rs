@@ -1,6 +1,5 @@
 //! Passive observation of an existing synchronized exchange.
 
-use std::collections::HashMap;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -191,9 +190,10 @@ impl Attempt<'_> {
 
     pub(crate) fn sim_pdo(
         self,
-        values: &HashMap<String, ChannelValue>,
+        read: impl Fn(&str) -> Option<ChannelValue>,
     ) -> Option<(Command, Feedback)> {
-        let value = |field| values.get(&self.mapping.names[field]).map(|v| v.to_i32());
+        let value =
+            |field: usize| read(self.mapping.names[field].as_str()).map(ChannelValue::to_i32);
         Some((
             Command {
                 controlword: value(CONTROL)? as u16,

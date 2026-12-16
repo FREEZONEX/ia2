@@ -17,8 +17,8 @@ fn setup() -> (tempfile::TempDir, Router) {
         .create_device("device", project::Protocol::Modbus)
         .unwrap();
     store.create_edge("edge", "user@localhost").unwrap();
-    let state = AppState::new(iomap_modbus::DemoSlave::new(), String::new(), None, None);
-    state.projects.lock().insert_and_activate(store);
+    let state = AppState::new(None, None);
+    state.projects.lock().insert_and_activate(store).unwrap();
     let app = Router::new()
         .route(
             "/api/pous/{path}",

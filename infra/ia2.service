@@ -2,8 +2,14 @@
 Description=IA2 PLC runtime
 After=network-online.target
 Wants=network-online.target
+# Limit repeated starts across failures, including failed exec attempts.
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
+# Do not acknowledge startup until the kernel has executed the runtime.
+# The IDE separately checks that the selected version is actually scanning.
+Type=exec
 # Atomic deploys point `current` at the latest versioned dir; the runtime
 # binary + project dir always live under there.
 # NB: the install root appears in several lines below (ExecStart and
@@ -29,9 +35,10 @@ ExecStart=/opt/ia2/current/runtime \
 # Restart on crash but back off if we're crash-looping (don't hammer the
 # bus / journald).
 Restart=on-failure
+# A stop with unconfirmed device cleanup or final RETAIN is a failed
+# shutdown. Leave the service stopped for review, even after POST /stop.
+RestartPreventExitStatus=74
 RestartSec=3s
-StartLimitIntervalSec=60
-StartLimitBurst=5
 
 # Stop with SIGTERM first; the runtime stops the scan loop cooperatively.
 # 10s should be plenty even for slow Modbus connect timeouts.

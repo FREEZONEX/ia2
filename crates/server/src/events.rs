@@ -1,4 +1,4 @@
-use ironplc_bridge::VarSnapshot;
+use ia2_engine::VarSnapshot;
 use serde::Serialize;
 use ts_rs::TS;
 
@@ -21,7 +21,16 @@ use ts_rs::TS;
 #[ts(export)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum AppEvent {
+    #[expect(
+        dead_code,
+        reason = "Exported to TypeScript. Frame encodes this variant once for all readers."
+    )]
     Snapshot(std::sync::Arc<VarSnapshot>),
+    #[expect(
+        dead_code,
+        reason = "Exported to TypeScript. Encoded by the shared SSE transport."
+    )]
+    SnapshotDelta(ia2_http::telemetry::SnapshotDelta),
     Started,
     Stopped,
     Error(String),

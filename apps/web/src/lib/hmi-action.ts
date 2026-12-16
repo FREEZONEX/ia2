@@ -15,7 +15,7 @@
 import type { HmiAction } from "@/types/generated/HmiAction"
 import type { VarSnapshot } from "@/types/generated/VarSnapshot"
 
-import { lookupVar, toNumber } from "./hmi-binding"
+import { bindingNumber, lookupVar } from "./hmi-binding"
 
 /** A write fully resolved at request time: `value` is exactly what the
  *  confirm (or no-confirm) path will send. */
@@ -53,6 +53,9 @@ export function resolveActionWrite(
         : "no live data — action not sent",
     }
   }
+  if (found.access && found.access !== "write") {
+    return { ok: false, reason: `${action.variable} does not accept writes — action not sent` }
+  }
   const typeName = found.type_name
   switch (action.kind) {
     case "write":
@@ -61,7 +64,11 @@ export function resolveActionWrite(
         write: { variable: action.variable, value: action.value, typeName },
       }
     case "toggle": {
-      const on = /^(true|1)$/i.test(found.raw.trim())
+      const current = bindingNumber(found.raw, typeName, found.numeric)
+      if (current !== 0 && current !== 1) {
+        return { ok: false, reason: `${action.variable} has no binary live value — action not sent` }
+      }
+      const on = current === 1
       return {
         ok: true,
         write: {
@@ -73,7 +80,7 @@ export function resolveActionWrite(
       }
     }
     case "pulse":
-      // The 1-half; the canvas schedules the 0 with the same type.
+      // The runtime schedules the reset when it applies the pulse.
       return {
         ok: true,
         write: { variable: action.variable, value: 1, typeName },
@@ -98,7 +105,7 @@ export function resolveActionWrite(
       // Step from the LIVE value — no live number, no step: guessing a
       // base for a relative write is exactly the wrong-write category
       // this resolver exists to refuse.
-      const from = toNumber(found.raw)
+      const from = bindingNumber(found.raw, typeName, found.numeric)
       if (!Number.isFinite(from)) {
         return {
           ok: false,

@@ -59,6 +59,18 @@ export function getNode(root: LdNode, path: NodePath): LdNode {
   return cur
 }
 
+/** The first placement in rung order emits the call. A NOT has child 0. */
+export function findFbCall(node: LdNode, instance: string): NodePath | null {
+  if (node.op === "fb_call") return node.instance === instance ? [] : null
+  const children = node.op === "not" ? [node.arg]
+    : node.op === "and" || node.op === "or" ? node.args : []
+  for (const [i, child] of children.entries()) {
+    const path = findFbCall(child, instance)
+    if (path) return [i, ...path]
+  }
+  return null
+}
+
 function childAt(node: LdNode, step: number): LdNode {
   switch (node.op) {
     case "and":

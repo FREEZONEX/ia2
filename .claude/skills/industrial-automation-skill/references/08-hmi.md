@@ -13,6 +13,15 @@ state valid.
 
 ## The workflow
 
+Read `VarValue.numeric` for live bindings and plots. Null is a gap.
+Integers beyond the JavaScript safe range still have exact display text
+in `value`. Only legacy snapshots omit `numeric` and need the typed text
+fallback. `access` restricts HMI commands to variables marked `write`
+when that field is present. A toggle needs binary feedback. A relative
+step needs a finite reading. The runtime applies write policy again and
+the panel reports the applied value after a clamp. A device delivery
+warning can accompany a successful VM write.
+
 For live data, inspect `VarValue.input.stale` as well as feed liveness. Mapped
 inputs identify their `device` and `channel`; stale inputs are last-known, not
 fresh measurements. HMI bindings/interlocks treat them as unknown, affected
@@ -138,11 +147,19 @@ hide Start while running with `{"variable":"running","expr":"!x"}`. The
 live base exists. For a state toggle that should read as a switch rather
 than a momentary button, use the `switch` symbol (rocker + ON/OFF
 captions) with an `action.tap` toggle. `generate` also groups mapped
-variables per device (an equipment section per wired device, qualified
-`instance.variable` bindings) — regenerate after wiring changes to see
-the plant's shape, then curate.
+variables by device and qualifies shared names with `instance.variable`.
+Regenerate after wiring changes. Check each qualified reference against
+the actual instance, including tags published bare. A stale or ambiguous
+binding cannot provide a write value. Older hosts omit `instances` in
+snapshots, so use the exact published name on those hosts.
 
 ## Revalidating operator writes
+
+The standalone panel requests `/events?delta=true` for variable values
+and `/status?view=panel` for health, including a fresh request before
+writing. Preserve both query strings through proxies. Full snapshots
+and complete status also work. The panel projection omits the force
+table and variable image, and reports only `attention` under `retain`.
 
 The canvas requires a connected feed with an advancing snapshot inside a
 freshness budget: 2 seconds, or twice the runtime's scan cadence when that is
@@ -169,7 +186,11 @@ An IDE canvas attached to an edge is read-only. Navigation works. Pending
 confirmations are cleared, and writes and alarm acknowledgements are disabled.
 Trends use only live edge snapshots. Alarm lists show a standing count from
 the edge status proxy when available. Use the standalone edge panel for
-stored history, alarm details and acknowledgement.
+stored history, alarm details and acknowledgement. The local IDE and
+standalone panel backfill only the displayed run. They resolve bindings
+to published names and request the visible interval in batches. A trend
+holds up to 4,096 points. Read `history/previous` separately for a prior
+recording.
 
 The confirmed value stays exactly as displayed; pulse reset remains runtime-side.
 A document reload invalidates old controls/confirmations. These UI checks do not
@@ -244,14 +265,21 @@ travel, levels ease — and all of it is also legible from fill and shape
 alone (reduced-motion clients
 drop the animation, not the meaning).
 
+The IDE lists a broken screen by slug with level 0 for repair. The panel
+omits it. Check a file by its exact slug. Screen reads allow 16 MiB per
+file. Listing and project validation accept 4,096 screens and 64 MiB in
+total. HTTP 413 indicates the input is too large. HTTP 429 on a read
+means the download or processing slots are busy.
+
 ## The screens travel with the project — the edge serves them
 
 `cs deploy <edge>` ships the whole project directory, `hmi/` included —
 plus the built web assets when the IDE server has them — so whatever
 screens exist at deploy time are exactly what the edge box has. The
 standard systemd unit starts the runtime with `--static-dir`, which
-serves a standalone operator panel on the runtime's port: `/hmi` lists
-the deployed screens and `/hmi/<screen>` renders one live against that
+serves a standalone operator panel on the runtime's port. Keep regular
+files inside the web bundle. Both `/hmi` and `/hmi/` list the deployed
+screens and `/hmi/<screen>` renders one live against that
 runtime's own `/events` and `/write` — same canvas, same confirm flows
 as the IDE, no IDE required. The default bind is loopback (the ssh-tunnel
 trust perimeter), so reach it through the tunnel `cs api POST
@@ -275,6 +303,17 @@ edits layout. Switching modes invalidates pending confirmations and actions
 still checking runtime status. Request the action again after returning to
 Operate. An unsuccessful write, layout save or alarm acknowledgment stays visibly failed.
 
+On matching builds the canvas sends the snapshot's `run_id` with a
+write, and the alarm list binds each ACK to the run it polled. A changed
+ID invalidates pending actions. After a 409 check the new program and
+its feedback before requesting any new action. Legacy feeds without
+IDs cannot detect a replacement during transport.
+
+HMI numeric action values must be safe JavaScript integers for 64-bit
+integer targets. The IDE monitor and `cs runtime write` accept exact
+integer text above that range. LREAL travels as a typed literal. Read
+the applied-value notice after a clamp and check device feedback.
+
 Alarm lists show active or unacknowledged alarms by default. **Show all** includes
 cleared and never-raised definitions; a never-raised timestamp is a dash. Check
 both themes, the smallest intended window, trend bounds, and real changing values
@@ -287,6 +326,9 @@ device/error rows. Panels show these results alongside the latch cause; a
 healthy transport or latch flag is not proof of physical safety. Simulated
 acknowledgement verifies the software contract only. An omitted/null report
 means acknowledgement is unavailable, not that every device was confirmed.
+After Stop the IDE reports the retired run's output inhibition from
+`teardown.watchdog_tripped` and `teardown.latch_reason`. Match the
+project and run ID and wait for `teardown.pending` to clear.
 
 ## Grouped operating parameters
 

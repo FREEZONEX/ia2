@@ -1,0 +1,10 @@
+description = "Reject a zero increment before accumulating the ramp."
+
+[[steps]]
+expect = { var = "totalsOk", op = "is_true" }
+
+[[steps]]
+set = { var = "rampStep", value = 0 }
+
+[[steps]]
+expect_fault = { contains = "ZeroStep", within_ms = 2000 }

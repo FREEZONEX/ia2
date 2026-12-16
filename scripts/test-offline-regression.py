@@ -78,6 +78,7 @@ class RegressionRunnerTest(unittest.TestCase):
         scripts.mkdir()
         shutil.copy(RUNNER, scripts)
         (scripts / "test-offline-regression.py").write_text("pass\n")
+        (scripts / "ia2_local.py").write_text("pass\n")
         adaptation = scripts / "check-agent-adaptation.sh"
         adaptation.write_text("#!/bin/sh\nexit 0\n")
         adaptation.chmod(0o700)
@@ -126,7 +127,7 @@ class RegressionRunnerTest(unittest.TestCase):
         passed = [step["name"] for step in report["steps"] if step["state"] == "PASS"]
         self.assertEqual(passed, [
             "adaptation", "runner-tests", "format", "clippy", "debug-server", "workspace-tests",
-            "release", "web-typecheck", "web-build", "web-tests", "diff",
+            "release", "native-acceptance", "web-typecheck", "web-build", "web-tests", "diff",
         ])
         calls = self.calls.read_text().splitlines()
         self.assertLess(calls.index("cargo build --locked -p server"),
@@ -150,8 +151,9 @@ class RegressionRunnerTest(unittest.TestCase):
         directory, report = self.summary()
         self.assertEqual(report["env"]["IA2_BROWSER_EVIDENCE_DIR"], str(directory / "browser"))
         calls = self.calls.read_text().splitlines()
-        self.assertEqual(calls[-6:], [
+        self.assertEqual(calls[-7:], [
             "pnpm --filter @cs/web test",
+            "cargo test --locked -p ia2-engine --features scan-trace",
             "cargo build --locked -p ia2-runtime",
             "cargo build --locked -p lsp-launcher",
             "pnpm --filter @cs/web test:operator-panel",

@@ -1,0 +1,19 @@
+[[tasks]]
+name = "cycle"
+interval_ms = 10
+priority = 1
+
+[[tasks]]
+name = "slow"
+interval_ms = 200
+priority = 2
+
+[[programs]]
+instance = "left"
+program = "Station"
+task = "cycle"
+
+[[programs]]
+instance = "right"
+program = "Station"
+task = "slow"

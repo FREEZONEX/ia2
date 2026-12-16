@@ -14,12 +14,18 @@ use tokio_modbus::server::Service;
 
 const ADDR_SPACE: usize = 1024;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct DemoSlave {
     coils: Arc<Mutex<Vec<bool>>>,
     discrete_inputs: Arc<Mutex<Vec<bool>>>,
     holding_registers: Arc<Mutex<Vec<u16>>>,
     input_registers: Arc<Mutex<Vec<u16>>>,
+}
+
+impl Default for DemoSlave {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DemoSlave {
@@ -136,8 +142,13 @@ impl Service for DemoSlave {
 /// Binds a Modbus TCP slave on `addr` and serves forever. Cancelable by
 /// dropping the future.
 pub async fn run_demo_slave(addr: SocketAddr, slave: DemoSlave) -> std::io::Result<()> {
-    let listener = TcpListener::bind(addr).await?;
-    tracing::info!(%addr, "demo modbus slave listening");
+    serve_demo_slave(TcpListener::bind(addr).await?, slave).await
+}
+
+/// Serve an already bound listener so the IDE can publish the actual
+/// address, including the port selected by the kernel.
+pub async fn serve_demo_slave(listener: TcpListener, slave: DemoSlave) -> std::io::Result<()> {
+    tracing::info!(addr = %listener.local_addr()?, "demo modbus slave listening");
     let server = Server::new(listener);
     let on_connected = move |stream, socket_addr| {
         // Each accepted connection gets its own clone of the slave handle

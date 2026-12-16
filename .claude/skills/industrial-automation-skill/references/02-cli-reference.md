@@ -47,6 +47,10 @@ pause/step/force/write/ack, `hmi op/generate`, `library import`,
 `probe`, `runtime status/snapshot`, …) stay silent — querying isn't
 operating.
 
+An IDE 503 can also mean no worker could start a queued change. A
+transport failure alone cannot tell you whether work started. Read
+back the resource before retrying a mutation.
+
 ## The quartet — any resource, four verbs
 
 ```
@@ -73,9 +77,16 @@ initial write. Config resources (`iomap`, `tasks`, `alarms`, `northbound`)
 always have a readable default, so capture their version first.
 
 On **412 / exit 2**, re-read and reapply your edit; do not just fetch a newer
-ETag and retry the old body. `cs api` remains raw and does not add this guard.
+ETag and retry the old body. `cs api` sends this guard only with an explicit `--if-match`.
 Use `--force` only for a deliberate full replacement, not to silence a
-conflict. Files read directly from disk carry no API version.
+conflict. Files read directly from disk carry no API version. Put and creation
+receipts identify the bytes saved by that request. An independent process can
+hold the project lock and cause HTTP 503. Re-read before retrying. If a
+failed rollback reports a preserved temporary file, inspect both versions
+and keep the file until you have reconciled the edits. Documents must
+be regular files no larger than 16 MiB on disk. The compiler has a
+separate limit of 4 MiB per ST source. A 429 on a document GET means
+reader capacity was busy. Finish outstanding downloads before retrying.
 
 | Path | get | set | notes |
 |---|---|---|---|
@@ -83,23 +94,26 @@ conflict. Files read directly from disk carry no API version.
 | `pous/<slug>/variables` | declared variables of one POU | — | |
 | `devices/<name>` | full JSON config | `--from cfg.json`; create needs `--protocol modbus\|ethercat\|opcua\|canopen` (or `protocol` in the body) | get → edit → set is THE device workflow |
 | `edges/<name>` | edge config | `--from cfg.json`; create needs `--host user@box` | |
-| `edges/<n>/probe·status·logs·scan·system·audit` | sub-reads over ssh | — | `--query tail=500` on logs; `audit` = the edge's write-audit ring (who claimed to write what — see 03) |
+| `edges/<n>/probe·status·timing·logs·scan·system·audit` | sub-reads over ssh | — | `--query tail=500` on logs; `audit` = the edge's write-audit ring (who claimed to write what — see 03) |
 | `devices/<n>/describe` | deterministic agent reference file: config (passwords redacted), bindings + metadata, related alarms, governance rules | — | read-only; invalid on-disk config returns an error, never cached rules or empty data |
 | `hmi/<slug>` | full screen document | `--from doc.json`; create takes `--title` | incremental edits: `cs hmi op` (below) |
 | `iomap` · `tasks` · `northbound` · `alarms` | the single config doc | `--from f\|-` (whole-doc replace) | shapes in 06 / 09 |
 | `library` | — (`cs ls library`) | — | `cs rm library/<name>` removes an import |
 | `project` · `project/variables` · `project/pous` | tree / cross-POU indexes | — | |
-| `runtime/status·snapshot·forces·history·alarms·alarms-journal` | live runtime reads | — | `--query vars=a,b`, `--query step_ms=500` on history |
+| `runtime/status·timing·snapshot·forces·history·alarms·alarms-journal` | live runtime reads | — | `--query vars=a,b`, `--query step_ms=500` on history |
+| `runtime/history/previous` · `edges/<n>/history` · `edges/<n>/history/previous` | local previous or remote current and previous recordings | — | match the returned `run_id` before comparing samples |
 | `hmi-symbols` | the HMI palette contract | — | |
 | `pous/<dir>/` etc. (trailing slash) | — | creates a folder | `cs rm pous/<dir>/` deletes one |
 
 ## `cs api` — the escape hatch
 
-Any endpoint in `docs/api.md`, no porcelain required:
+Use `cs api` for any endpoint in `docs/api.md`. Unknown IDE `/api`
+paths return 404 even when the Web UI is served from the same port.
 
 ```
 cs api GET  /api/edges/pi/probe
-cs api POST /api/edges/pi/attach
+cs get edges/pi --etag-file pi.etag
+cs api POST /api/edges/pi/attach --if-match @pi.etag
 cs api POST /api/devices/rio/esi-assemble --from -    # {"detected":[16,17]} on stdin (decimal idents)
 cs api POST /api/devices/dcs/opcua-browse --from -    # {"node_id":"ns=2;s=Line1"} (null = ObjectsFolder)
 cs api POST /api/devices/plc1/modbus-probe --from -   # {} to probe configured channels (or {"kind":"holding_register","address":0,"count":2})
@@ -148,7 +162,41 @@ diagnostics **and** static device/channel/access checks, without starting
 devices. This recognizes configured gear routes, including parameter Input
 echoes, and rejects Output bindings to gear feedback (see 06).
 
+For an editor buffer send the text to `POST /api/check?path=controls%2Fpump`
+using the extensionless slug to replace its complete disk copy. Without
+`path` a partial buffer can still use other declarations from its file.
+The server reads saved sources on every request, including changes that
+preserve file size and modification time. Independent ST declarations
+can be reused after an edit. Errors refer to the current buffer.
+A duplicate dependency reports its declaration sites, even across calls.
+Check, symbol extraction and POU saves accept 4 MiB of UTF-8 per HTTP
+request. A 413 response means the input was too large. Retry a 429 after
+other uploads or checks finish. A 408 indicates an upload exceeded 30 seconds.
+Run the project check to include unrelated files.
+
+`P9002` means the compiler could not finish a check. Fix the earlier
+errors, then check again. After 64 semantic diagnostics the compiler
+still reports a first error for each additional affected file.
+
+The [language service](../../../../docs/api.md#language-service) indexes
+open ST buffers on `/api/lsp`. Select an open project with
+`?project=NAME` to include saved ST siblings. Open buffers take precedence.
+A saved location carries its quoted ETag in `ia2Version`. Check it before
+using the location. Check `relatedInformation` on a duplicate or failed
+dependency. A workspace-wide `P9001` clears navigation until the source
+group fits again. Use short request IDs. A `-32803` reply means the query
+exceeded a location or reply limit. Narrow the query in the same
+session. On close code 4001 reconnect and send open buffers
+again. Reconnect after direct disk edits too. Use the project checks
+above to validate the schedule and dependencies, including diagrams.
+
 ### Run / debug (online)
+
+For a private local Modbus demonstration start the IDE server with
+`--demo-modbus-addr 127.0.0.1:0`. Use the actual port in `demo_modbus_addr`
+from that server's `/health`, only on a temporary loopback project.
+An empty address means the demo is disabled or unavailable. Earlier
+versions echoed the configured value even when binding failed.
 
 Pin `IA2_PROJECT` or use `cs --project NAME`. In local status, compare
 `running_project` with the selected `project` before acting. The IDE has one
@@ -157,9 +205,70 @@ commands, snapshots, forces, history and alarms (including ack). After Stop
 the last frame is historical. A new run clears it. Local SSE snapshots have a
 top-level `project` next to `type` and `data`. Filter before consuming.
 
+Use `cs get runtime/timing` during a run to identify the instance missing
+deadlines. Compare `start_delay_ns` with `duration_ns`. The former
+includes waiting for higher-priority work. The latter includes I/O and
+logic. Percentiles are nearest ranks over the latest 1,024 completed
+invocations per instance, including steps. The `completed` and
+`deadline_misses` counters are cumulative within the returned `run_id`.
+Programs on one task share a release time. Each timing row is sampled
+independently, possibly partway through the task. Compare values from
+one snapshot to check a complete round.
+A missing distribution is `null`. Use `cs get edges/<name>/timing` for
+a configured edge. The direct edge endpoint is `GET /timing`.
+See `docs/api.md` under “Scan timing by instance”.
+
+For `cs get runtime/status`, `configuration_source` tells you what the
+selected project's `program_instances` and `devices` describe. `running`
+reflects the exact launch plan even after edits. `project` reads the files of
+an idle or sibling project. `unavailable` means the read failed. Inspect
+`configuration_error` before interpreting empty lists. Both fields are
+absent if no project is selected or if the server predates this distinction.
+
+Edge `GET /status?view=panel` (or `GET /api/edges/{name}/status?view=panel`
+through the IDE) keeps health, alarm counts, `run_id` and `retain.attention`,
+omitting `last_snapshot`, `forces` and recovery details. Use plain `/status`
+to inspect values or forces. REST snapshots and ordinary SSE deliver full frames. `?delta=true` on the IDE's
+`/api/events` or edge `/events` opts in to indexed row replacements.
+Apply each complete row only to the immediately preceding sample of
+the same project and run, matching `base_sequence` and row count.
+On a mismatch discard the base and reconnect. Consult `docs/api.md`
+for the complete contract. The CLI uses ordinary full snapshots.
+Direct HTTP clients can negotiate gzip for either event stream, IDE
+`/api/runtime/snapshot` and edge `/status`. Read `Content-Encoding` before
+decoding. Use a streaming decoder or use `Accept-Encoding: identity`
+when reading SSE with line tools.
+
+Server and edge snapshots include `run_id`. Use the originating ID in
+`X-IA2-Run-Id` for dependent requests. The guard covers local runtime
+actions and direct edge HTTP, including Stop. Matching IDE proxies
+forward it on edge debug commands and alarm acknowledgments. A stale
+ID returns 409. Do not retry against a replacement. Use an empty body
+for commands with no payload. If the connection closes without a reply,
+check the run and its state before deciding whether to repeat a command.
+
+A direct IDE HTTP client may send `X-IA2-Run-Id` with
+`GET /api/runtime/snapshot?after=N&wait_ms=1000` to wait up to one
+second for the latest sample with `sequence > N`. Add `&next=true` to
+get the earliest retained match. Only one to eight frames are available
+per run. Check for `sequence == N + 1` when continuity matters.
+Timeout returns `null`.
+The maximum wait is 5000 ms. A stopped or replaced run returns 409.
+
 `cs stop` targets the global local slot across windows, including pending
 starts. A Run cancelled by a later Stop returns 409. Do not automatically
-retry it. Check device feedback separately after shutdown.
+retry it. The IDE returns 503 if it cannot start the scan thread. A
+successful `cs run` acknowledges registration. Verify `run_id`, advancing
+scans, `last_error`, RETAIN admission and device health. During startup a
+Stop skips later devices and can interrupt initial Modbus TCP seed reads.
+After Stop use `cs runtime status --json`. Match `run_id` and
+`teardown.project`. Wait for `teardown.pending` to become false and
+inspect `teardown.watchdog_tripped`, `teardown.latch_reason`,
+`teardown.error` and `teardown.failsafe_status`. These belong
+to the last stopped run until its project closes or a new run starts.
+The error includes failed or unconfirmed final RETAIN attempts. Check
+`persistence.final_save` for skipped writes and check device feedback
+separately after shutdown.
 
 ```
 cs run [--program NAME [--file path.st]]  # tasks.toml schedule, or one PROGRAM
@@ -176,40 +285,114 @@ cs runtime write <var> <value> [--edge NAME]     # one-shot (program may overwri
 cs runtime ack <alarm-id> [--edge NAME]          # acknowledge an alarm (see 09-sim-alarms.md)
 ```
 
+Use `instance.variable` to address a particular PROGRAM. The CLI checks
+its owner in `snapshot.instances` before encoding a command, even when
+the row is published bare. On older hosts that omit `instances`, use
+the exact published name. Never guess the owner of a missing target.
+
 Value encoding for force/write: human notation — `TRUE`/`FALSE`/`1`/`0`
 for BOOL, `50.0` for REAL (the CLI bit-packs by the variable's live
-type). Negative numbers after `--`: `cs runtime force setpoint -- -5`.
+type). Place negative numbers after `--` as in `cs runtime force setpoint -- -5`.
+For LINT, ULINT, LWORD and LREAL the CLI sends a typed IEC literal.
+Use `cs runtime write parts 9007199254740993` for a ULINT or
+`cs runtime write delay LT#1250000ns` for an LTIME. Supply units for
+durations. A direct JSON client must quote the entire typed scalar,
+e.g. `{"value":"ULINT#18446744073709551615"}`. A JSON number uses
+the older signed 32-bit wire format. Receipt and force-list values keep
+the input encoding. A typed literal may be normalized in the reply.
+Write a fractional value as `LREAL#0.5` and a signed integer as `LINT#-7`.
+Use unsigned digits after a radix prefix, as in `LWORD#16#AB_CD`.
 
 HTTP variable writes also accept `pulse_ms` via `cs api` or HMI. The duration
 starts when the VM applies the write. The runtime services due resets on
 the first eligible scan round at or after expiry, including while paused,
 with a separate budget of 16 due resets per round, earliest deadline first.
-A later accepted pulse, plain write (including MQTT), or force supersedes
-the reset for the same resolved variable, including bare and qualified
-aliases. A rejected write leaves the reset active. A reset writes zero
+A later pulse, plain write (including MQTT) or force replaces the reset
+when it reaches the VM, including through a bare or qualified alias. A rejected write leaves the reset active. A reset writes zero
 outside governance bounds and logs unconfirmed device delivery. The VM's
 current value is sent on normal link recovery. Once enqueued, the pulse
 write and reset survive a caller disconnect.
+For a retained slot, periodic and final samples taken during a pending
+pulse store its reset value (zero). A later accepted plain write cancels
+the reset and is sampled normally. A force takes over when applied on
+a scan. Registering or canceling a force while paused leaves the pending
+reset intact. An earlier durable checkpoint remains unchanged.
+
+On a timer clock, `step N` executes **each scheduled instance** once per
+round, then pauses. The first round is due immediately and subsequent
+rounds use the shortest task period. Timers still measure elapsed time.
+A new step request replaces the remaining count, even for the same N.
+Zero requests pause. The response reports mode at dispatch, not completion.
+Check mode and the resulting values before relying on the outcome.
 
 A timed-out or cancelled `cs run` does not abandon the previous run's
 cleanup. Retry waits for the same teardown before starting anything.
 
-Snapshot `value` is display text from ironplc's `VariableRenderer`:
+The IA2 compiler supplies the symbol type used to render snapshot `value`.
 STRING is a single-quoted Latin-1 IEC literal; WSTRING is double-quoted
 with UTF-16 `$XXXX` escapes; enums show `NAME (ordinal)`; aggregates
 show `<TYPE>`, not a fake numeric value. TIME remains `T#1500ms`.
-`bits` remains the unmodified VM slot (not string content); numeric
-consumers must decode it by IEC type, never parse display text. IA2 owns
-the task cadence: a paused step executes one scan of every scheduled unit.
+`bits` holds the raw slot. Its full 64-bit integer may not survive a
+JavaScript JSON parse. Read `numeric` for a chart and `value` for exact
+display. A null `numeric` includes unsupported types, non-finite values
+and integers outside the safe JSON range. `access` is `read_only`,
+`force_only` or `write`. The running host still checks each command.
+A paused step executes one scan of every scheduled unit.
+
+For floating-point diagnostics, `MIN` prefers negative zero and `MAX`
+prefers positive zero. Both select the numeric operand when only one
+operand is NaN. New NaNs from arithmetic use `0x7fc00000` (REAL) or
+`0x7ff8000000000000` (LREAL). Direct copies keep the source payload.
+
+When fetching `runtime/history`, use up to 256 distinct `vars`. Queries
+over 4,096 series or 131,072 points return 422. Narrow the window or
+increase `step_ms`. A busy historian returns 429.
+Use the separate `history/previous` path for the latest sampled
+predecessor. A current response names it in `previous_run_id` when
+available. A missing recording returns 404. Only `vars`, `from_us`,
+`to_us` and `step_ms` are accepted.
 
 The value must FIT that type: `40000` on an `INT` exits 2 naming the
 range, rather than arriving as -25536. `UDINT`/`DWORD` may exceed
 `i32::MAX` and ride the wire as their bit pattern, which is lossless
 precisely because the range is checked first. A non-finite `REAL`
 (`1e40` parses as +inf, `nan` as NaN) is refused for the same reason.
-When the runtime has not exposed the variable's type the CLI guesses
-from the value's shape and says so on stderr — an overflow still fails
-rather than wrapping.
+The CLI refuses writes and forces without an observed IEC type. Local
+commands bind type lookup and mutation to the same `run_id` and wait up
+to five seconds for the first snapshot. For `--edge` the CLI requires
+a matching snapshot in the edge status and sends its run ID through the
+IDE proxy. Use matching binaries. Older proxies may ignore the header.
+The IDE allows eight edge reads and eight edge commands independently.
+A busy proxy returns 429. JSON and error bodies preserve their original
+bytes. Replies over 32 MiB for reads or 1 MiB for commands and invalid
+success JSON are transport failures. A failed transport does not establish
+that a command failed. Check the run and audit before trying again.
+A 503 on a local snapshot or an edge status read can mean the snapshot
+encoder ran out of capacity. Read `/health` on the edge, verify the run
+and resume observations with a fresh frame. An SSE disconnect or a
+sequence gap invalidates any continuous observation window.
+A 429 can also signal status or RETAIN response pressure. Release stalled
+reads before retrying. Monitor `console_dropped` on `/health`. The edge's
+`/logs` tail reports its own `dropped` counter. The SSE `lag` event counts
+lines missed by a slow reader. Use the run's typed receipts even when the
+log looks complete.
+
+A write receipt's `sample_after` is the last capture attempt before
+application. Wait for a strictly greater `sequence` on that same run.
+The optional `timer` object reports the latest and peak start delay plus
+`late_starts` (at least one period late at dispatch). On Linux
+`linux_rt_priority` reports the timer scan thread's verified `SCHED_RR`
+priority after an explicit request. Status omits it when scheduling is
+inherited. On macOS an
+optional `macos_budget_us` reports the Mach computation budget verified at
+startup. On the ordinary macOS path `macos_precedence` reports verified
+relative thread importance. Neither guarantees deadlines. Check
+`timer.watchdog` on live status or probe and `teardown.timer.watchdog`
+after Stop for the five misses behind a deadline latch. CLI status and
+probe summarize how many were already late at input dispatch.
+On a late fifth start that instance skips all its ordinary writes. A
+deadline crossed during output can leave earlier adapter calls in flight.
+Read `failsafe_status` for the separate safe-value attempts.
 
 Governed projects (`[governance]` in `project.toml` — see 09): in
 `allowlist` mode a write to an unlisted variable exits 2 with the
@@ -236,19 +419,57 @@ apply, and keep force for commissioning/debug overrides.
 
 ```
 cs sim run scenarios/fill.toml [--program NAME] [--trace out.jsonl] [--keep-running] [--no-run]
+cs sim run scenarios/pulse.toml --virtual [--program NAME] [--json]
+cs sim run examples/native_writes/scenarios/pulse.toml --virtual --project-dir examples/native_writes --watch left.Running,right.Tick --trace pulse.jsonl
 ```
+
+With `--project-dir DIR`, `--virtual` runs the project on disk in the CLI.
+Omit `--server` and `--project` in this mode. The scenario path is relative
+to the current directory. Use `--watch NAME,...` to record each release
+with a watched instance. `--json` includes the columns and rows. With
+`--trace FILE` the CLI saves JSONL and reports the path and row count.
+A terminal VM failure can return `fault_trace` even for a passing
+`expect_fault`. Read the innermost frame first. The same field appears
+on `cs runtime status --json` for a live-clock fault. If present,
+`fault_trace.range` gives the rejected integer and inclusive limits
+as decimal strings in `value`, `low` and `high`.
+For arithmetic traps, `fault_trace.operation` can show actual operands
+such as `DINT#120 / DINT#0`. Use `kind` for decisions. A published
+snapshot predates the fault and can contain different values.
+Both clocks include `clamps` in JSON when write governance changes
+a requested value. Each entry gives the step, variable, requested
+value and applied value. Inspect these even on success.
+
+Without a directory, `--virtual` posts the file contents to
+`/api/sim/run` for an isolated cold start. It leaves the live run alone.
+Its JSON adds `clock`, `simulated_us`, `releases`, `invocations` and
+`completed_steps`. Explicit non-synchronized EtherCAT `_sim` plans also
+report `simulated_devices` and `gear_ticks`. See reference 09 for the
+timing model, supported steps and limits.
+
+With the default clock, `cs sim run` checks for `run_id` before it starts,
+then guards observations, writes and cleanup with `X-IA2-Run-Id`. A
+trace must use a regular file distinct from the scenario, including
+hard links. Both clocks follow symlinks to existing regular files and
+reject pipes. A rejected start leaves an existing trace intact. A
+replacement aborts the scenario with 409 and remains running. Unconfirmed
+cleanup cannot pass. The CLI polls the guarded teardown receipt for up
+to ten seconds after its Stop. Missing results, timeouts and device
+cleanup failures return exit 3. `--no-run` attaches to a live run and
+never stops it.
+Manual `cs stop` remains global.
 
 Exit 0 = every expectation held; 1 = a step failed (the report names
 the step, the deadline, and the last observed value). Scenario
 vocabulary + alarm/history workflow: `references/09-sim-alarms.md`.
 Use `expect_fault = { contains = "VM execution budget exceeded", within_ms = 5000 }`
-to assert a terminal fault. It requires `running=false` and a matching
+to assert a terminal fault. On the live clock it requires `running=false` and a matching
 `last_error`; a stopped program without that error does not pass.
 
 ### Deploy / edge
 
 ```
-cs deploy <edge>        # tar → ssh → versioned extract → atomic swap → systemd restart
+cs deploy <edge> [--if-match @edge.etag]  # tar → ssh → versioned extract → atomic swap → systemd restart
 cs probe <edge>         # reachability; exit 0/1
 ```
 
@@ -285,6 +506,12 @@ snapshot, usually a write that does not return: `running` stays true and
 between two probes is failing now. It is `null` for an edge build that
 predates the field.
 
+Check `snapshot_dropped` for missed publications and `history_persist_dropped`
+for lost disk rows on the edge. A working live view alone does not establish
+durable history. Older probes may omit these fields. `last_scan_us` and
+`max_scan_us` on runtime status measure active rounds, excluding the sleep
+between deadlines. See `09-sim-alarms.md` for window and query limits.
+
 Deploy first freezes regular project files into a private temporary snapshot.
 Preflight and upload use the same copy; later saves cannot alter the upload.
 Symlinks and special files are refused before upload; replace them with regular
@@ -295,9 +522,26 @@ shared-globals rule and compilation. Refusal is `ok:false`, empty `version`,
 the server compiler; a carried-forward edge binary may differ. Runtime faults
 remain the responsibility of the post-restart check.
 
-Deploy REFUSES to lie: a failed restart, broken tar stream, or missing
-version stamp fails (`ok:false` + log). After restart the server requires
-continuous mode and advancing positive scans in consecutive `/status` reads.
+A configured server-side `IA2_RUNTIME_BIN` must name a readable ELF executable.
+IA2 checks native image class, byte order and machine against the edge shell
+before stopping the service. Under systemd the unit must be inactive
+without a queued job before switching, even after a successful stop.
+See [workflows](04-workflows.md).
+
+A failed stop, failed restart, broken tar stream or missing version stamp
+fails deploy (`ok:false` + log). An enabled system unit requires noninteractive
+`sudo -n systemctl stop ia2` before the switch and `sudo -n systemctl restart ia2`
+after it. A failed restart triggers another stop to cancel retries before
+restoring the prior link. If that stop also fails, the installer removes
+its own current link, retaining both version directories. It leaves a
+detected outside selection alone. The user manager is never a fallback.
+Check the journal and plant state before choosing manual recovery. The installer withholds publication
+on incomplete transfer or an occupied publish lock. Check the outcome of
+the active deployment before retrying a conflict. After restart the server requires
+the installed version's `deployment_version`, continuous mode and advancing
+positive scans in consecutive `/status?view=panel` reads. A runtime without
+this version field cannot confirm a new deployment. Check its loaded
+project and software before retrying.
 A changed `runtime_id` or reset counter/uptime restarts that observation; older
 runtimes without an identity use the weaker counter/uptime evidence. Equal
 counts are waited for (long-cycle tasks). The entire check, including SSH
@@ -308,12 +552,24 @@ on one snapshot or its `snapshot_tap.faults` is rising — the program may scan 
 raised, and the deploy says so instead of "program not running" — or `unknown`
 when progress cannot be confirmed by the deadline; all are `ok:false` (exit 1). **Unknown does not
 prove stopped or safe.** A task longer than the window can remain unknown.
-The new version stays current; inspect runtime and plant state before manual
-rollback/restart. There is no automatic restart of the old program. The log's
+After a failed health check the new version stays current. Inspect runtime
+and plant state before manual rollback or restart. There is no automatic restart of the old program. The log's
 `PREV=` names the previous version. `not_checked` (no restart / install_dir
 drift) keeps `ok:true` for installation only; the IDE marks operation
 unconfirmed. Drift also has a structured `warning`.
-Attach/detach streaming: `cs api POST /api/edges/<n>/attach` / `detach`.
+The attach and deploy HTTP routes accept the saved edge document's
+`If-Match`. The IDE supplies it automatically. Pass the quoted ETag or `@FILE`
+to `cs api ... --if-match` or `cs deploy ... --if-match` to request it. On 412, re-read the target
+and check the host and ports before trying again. Deployment rejects
+a changed target during preflight even without a caller condition.
+
+`cs api POST /api/edges/<n>/attach` replaces the previous tunnel. Keep
+`attachment_id` with `local_port`. Use
+`cs api POST "/api/edges/<n>/detach?attachment_id=$id"` to close only
+that connection. A 409 means a replacement exists. An unconditional
+`detach` also cancels an in-flight attach. Recheck `GET /api/edges/<n>/attachment`
+after reconnects or endpoint edits. A forwarding port alone does not
+confirm that the runtime is healthy.
 
 ### Shared operator operations
 
@@ -394,6 +650,12 @@ cs agent run --label "..." -- bash -c '...'    # REQUIRED wrapper for multi-step
 cs agent enter --label "..." / cs agent leave  # script-managed session variant
 ```
 
+
+The IDE resolves the project root when opening it. A different directory
+with the same name, or the same directory under a different name, returns
+409. Check `cs ls projects` before closing anything. Closing a live project
+stops its run, and closing the last one leaves the next session empty.
+A reopen cancels any start still compiling for that project.
 
 ### Live SDO upload (read only)
 
@@ -493,11 +755,27 @@ machine-coordinate admission gate. Details: `docs/engineering-state.md`.
 
 ## RETAIN recovery
 
+Schema 3 identifies each scalar by a case-insensitive path. An internal
+`VAR RETAIN` in a nested FB belongs to its own instance, e.g.
+`main_inst.line1.totalizer.count`. Fixed arrays and nonempty structures
+may nest if every leaf is Boolean, numeric or bit-string. Use a full scalar
+key such as `main.bank[-1,2].points[-1]` in `required` and migration rules.
+Indices are the signed source coordinates in declaration order. Whole FBs,
+text, enum, subrange and time/date fields disqualify the declaration.
+Check `final_save` and the checkpoint receipt after
+stopping. A previous checkpoint at the same generation can still exist
+when the final write failed.
+
 `cs get runtime/retain --project NAME --server URL` returns the shared recovery
 conclusion and persistence health for that project's last run, even after a
 startup fault. `cs get runtime/retain/checkpoint --project NAME --server URL`
 exports only a durability-confirmed checkpoint and its receipt; 409 means none
 exists yet. Edge `/retain` and `/retain/checkpoint` have the same contract.
+Only direct successful checkpoint reads (`cs get` and `cs api GET`) allow
+up to 192 MiB for the original JSON, the decoded state and the receipt.
+The CLI validates and prints this JSON without pretty-printing it. Hash
+the UTF-8 content of `checkpoint_json`, with no added newline. Other CLI
+responses remain limited to 32 MiB.
 
 Persistent projects declare `[retain].project_id` and `instance_id`, required
 qualified keys, cold-start conditions and optional loss budget in project.toml.
@@ -510,10 +788,15 @@ prove recovery or a maximum loss window.
 Use the existing `cs api` JSON-body mechanism for
 `POST /api/runtime/retain/resolve` (edge: `/retain/resolve`) only after the run's
 writer stops. Supply an expected source SHA256 and an explicit cold_start,
-discard or complete migration mapping; initialize_required explicitly permits
-required defaults. Source bytes are archived first. A stopped edge can use
-`ia2-runtime --project-dir PROJECT --state-dir STATE --retain-resolve REQUEST`;
-this compiles and locks storage but never connects devices. Keep REQUEST,
+discard or complete migration mapping. During migration use exact checkpoint
+keys (the task instance is lowercased separately) and always map every required
+key. `initialize_required=true` permits defaults for **optional** unmapped keys
+during migration and for required data during cold start or discard.
+Source bytes are archived first. A stopped edge can use
+`ia2-runtime --project-dir PROJECT --state-dir STATE --retain-resolve REQUEST`.
+REQUEST must be a regular JSON file up to 16 MiB. Read the JSON receipt
+from stdout. Diagnostics go to stderr. The command compiles
+and locks storage without connecting devices. Keep REQUEST,
 verification copies and evidence inside the active project. The result requires
 restart and does not reset a latch. Never delete the whole state directory or
 replay failed motion to initialize RETAIN. See docs/retain-recovery.md for the

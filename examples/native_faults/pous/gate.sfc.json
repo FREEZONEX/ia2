@@ -1,0 +1,15 @@
+{
+  "name": "MetricGate",
+  "pou_type": "function_block",
+  "variables": [
+    { "name": "width", "type": "DINT", "section": "input" },
+    { "name": "ready", "type": "BOOL", "section": "output" }
+  ],
+  "initial_step": "Calculate",
+  "steps": [
+    { "name": "Calculate", "actions": [
+      { "qualifier": "N", "body": "ready := Ratio(120, width) > 20;" }
+    ] }
+  ],
+  "transitions": []
+}

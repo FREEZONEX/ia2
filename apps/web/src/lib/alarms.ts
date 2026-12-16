@@ -60,7 +60,8 @@ export function fmtAlarmClock(us: bigint | number | null | undefined): string {
 
 /** Compact value formatting for `value_at_raise`: integers verbatim,
  *  otherwise trimmed to 3 decimals. Non-finite → em-dash. */
-export function fmtAlarmValue(v: number): string {
+export function fmtAlarmValue(v: number | string): string {
+  if (typeof v === "string") return v
   if (!Number.isFinite(v)) return "—"
   if (Number.isInteger(v)) return String(v)
   return Number(v.toFixed(3)).toString()

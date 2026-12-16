@@ -2,6 +2,7 @@
 """Run IA2's local quality gate with a separate log and status for each command."""
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -9,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -26,9 +28,13 @@ STEPS = {
     "debug-lsp-launcher": ("cargo", "build", "--locked", "-p", "lsp-launcher"),
     "workspace-tests": ("cargo", "test", "--locked", "--workspace"),
     "cli-sim": ("cargo", "test", "--locked", "-p", "ia2-cli", "--test", "sim_e2e"),
-    "web-types": ("cargo", "test", "--locked", "-p", "server"),
+    # Wire types live in both libraries and the server binary.
+    "web-types": ("cargo", "test", "--locked", "--workspace", "--lib", "--bins", "export_bindings_"),
     "release": ("cargo", "build", "--locked", "--release", "-p", "server", "-p", "ia2-cli",
                 "-p", "ia2-runtime", "-p", "lsp-launcher"),
+    "native-acceptance": ("python3", "-B", "scripts/ia2_local.py", "release"),
+    "native-browser": ("python3", "-B", "scripts/ia2_local.py", "release", "--web"),
+    "scan-trace": ("cargo", "test", "--locked", "-p", "ia2-engine", "--features", "scan-trace"),
     "web-typecheck": ("pnpm", "--filter", "@cs/web", "exec", "tsc", "--noEmit"),
     "web-build": ("pnpm", "--filter", "@cs/web", "build"),
     "web-tests": ("pnpm", "--filter", "@cs/web", "test"),
@@ -39,13 +45,14 @@ STEPS = {
 }
 FULL_STEPS = (
     "adaptation", "runner-tests", "format", "clippy", "debug-server", "workspace-tests",
-    "release", "web-typecheck", "web-build", "web-tests",
+    "release", "native-acceptance", "web-typecheck", "web-build", "web-tests",
 )
 BROWSER_STEPS = ("debug-lsp-launcher", "operator-panel", "workbench", "hmi-hosts")
 SUITES = {
     "full": (*FULL_STEPS, "diff"),
-    "release": (*FULL_STEPS, "debug-runtime", *BROWSER_STEPS, "diff"),
+    "release": (*FULL_STEPS, "scan-trace", "debug-runtime", *BROWSER_STEPS, "native-browser", "diff"),
     "browser": ("debug-server", "debug-runtime", "web-build", *BROWSER_STEPS, "diff"),
+    "native": ("release", "native-acceptance", "scan-trace", "diff"),
     "fmt": ("format",),
     "clippy": ("clippy",),
     "rust": ("debug-server", "workspace-tests", "diff"),
@@ -69,9 +76,9 @@ def timestamp():
     return datetime.now(UTC8).isoformat(timespec="milliseconds")
 
 
-def capture(*command, required=True):
+def capture(*command, required=True, env=None):
     try:
-        return subprocess.check_output(command, cwd=ROOT, stderr=subprocess.STDOUT, timeout=15)
+        return subprocess.check_output(command, cwd=ROOT, stderr=subprocess.STDOUT, timeout=15, env=env)
     except (OSError, subprocess.SubprocessError):
         if required:
             raise
@@ -82,14 +89,29 @@ def git(*args, required=True):
     return capture("git", *args, required=required).decode("utf-8", errors="replace").strip()
 
 
+@contextmanager
+def source_index(env):
+    """Include new files in diff and whitespace checks without staging them."""
+    with tempfile.TemporaryDirectory(prefix="ia2-index-") as tmp:
+        index = Path(tmp) / "index"
+        original = ROOT / git("rev-parse", "--git-path", "index")
+        if original.is_file():
+            shutil.copyfile(original, index)
+        working = {**env, "GIT_INDEX_FILE": str(index)}
+        capture("git", "add", "--intent-to-add", "--", ".", env=working)
+        yield working
+
+
 def identity():
-    changes = git("status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none")
+    changes = git("status", "--porcelain=v1", "--untracked-files=all")
+    with source_index(os.environ) as env:
+        diff = capture("git", "diff", "--no-ext-diff", "--no-textconv", "--binary", "HEAD", env=env)
     return {
         "head": git("rev-parse", "HEAD"),
         "tree": git("rev-parse", "HEAD^{tree}"),
         "dirty_summary": changes,
         "tracked_diff_sha256": hashlib.sha256(capture("git", "diff", "--binary", "HEAD")).hexdigest(),
-        "submodules": git("submodule", "status", "--recursive"),
+        "worktree_diff_sha256": hashlib.sha256(diff).hexdigest(),
         "locks": {
             name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest()
             for name in ("Cargo.lock", "pnpm-lock.yaml")
@@ -144,8 +166,13 @@ def active_session_groups(process, timeout):
 def wait_for_session_exit(process):
     deadline = time.monotonic() + CLEANUP_GRACE
     while (remaining := deadline - time.monotonic()) > 0:
-        if not active_session_groups(process, remaining):
-            return True
+        try:
+            if not active_session_groups(process, remaining):
+                return True
+        except subprocess.TimeoutExpired:
+            # This poll shares the remaining grace period. A timeout means
+            # we still need a fresh membership check before escalating.
+            return False
         time.sleep(min(0.05, max(0, deadline - time.monotonic())))
     return False
 
@@ -156,10 +183,15 @@ def stop_session(process):
     # interrupt arrived just as the command exited.
     cleanup = {"state": "FAIL", "signals": [], "errors": []}
     for signum in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            groups = active_session_groups(process, CLEANUP_GRACE)
-        except (OSError, subprocess.SubprocessError) as error:
-            cleanup["errors"].append(f"checking session membership: {error}")
+        # Never escalate using a stale group list. Re-enumerate once on
+        # failure so a transient ps error cannot hide a separate child group.
+        for _ in range(2):
+            try:
+                groups = active_session_groups(process, CLEANUP_GRACE)
+                break
+            except (OSError, subprocess.SubprocessError) as error:
+                cleanup["errors"].append(f"checking session membership: {error}")
+        else:
             if process.returncode is not None:
                 return cleanup
             # The unreaped leader still reserves its original group ID.
@@ -181,6 +213,13 @@ def stop_session(process):
                 return cleanup
         except (OSError, subprocess.SubprocessError) as error:
             cleanup["errors"].append(f"checking session after {signum.name}: {error}")
+    # A slow last poll is not proof that any child survived SIGKILL.
+    try:
+        if not active_session_groups(process, CLEANUP_GRACE):
+            cleanup["state"] = "PASS"
+            return cleanup
+    except (OSError, subprocess.SubprocessError) as error:
+        cleanup["errors"].append(f"confirming session exit: {error}")
     cleanup["errors"].append("session exit was not confirmed before the cleanup deadline")
     return cleanup
 
@@ -286,7 +325,11 @@ def main():
             completed = False
             try:
                 print(f"{step['name']}  {shlex.join(step['argv'])}  [{step['log']}]", flush=True)
-                run_step(step, directory, env, interrupted)
+                if step["name"] == "diff":
+                    with source_index(env) as working:
+                        run_step(step, directory, working, interrupted)
+                else:
+                    run_step(step, directory, env, interrupted)
                 with (directory / step["log"]).open(encoding="utf-8", errors="replace") as output:
                     step["ignored_or_skipped"] = [line.strip() for line in output if SKIPPED.search(line)]
                 completed = True

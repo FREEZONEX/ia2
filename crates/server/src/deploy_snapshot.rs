@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 /// Only `prepare` constructs this value. Keeping it alive retains the checked
 /// files until the upload finishes (or the request is cancelled).
 pub(crate) struct DeploySnapshot {
-    _directory: tempfile::TempDir,
+    directory: tempfile::TempDir,
+    has_runtime: bool,
     project_dir: PathBuf,
     /// The alarm-supervision policy this project declares, read by the same
     /// preflight that validated it. The post-restart check compares it with the
@@ -14,25 +15,73 @@ pub(crate) struct DeploySnapshot {
 }
 
 impl DeploySnapshot {
+    pub(crate) const PROJECT: &'static str = "project";
+    pub(crate) const RUNTIME: &'static str = "runtime";
+
     pub(crate) fn prepare(source: &Path) -> Result<Self, String> {
         let directory = tempfile::Builder::new()
             .prefix("ia2-deploy-")
             .tempdir()
             .map_err(|e| format!("creating deploy snapshot: {e}"))?;
-        let project_dir = directory.path().join("project");
+        let project_dir = directory.path().join(Self::PROJECT);
         project::ProjectStore::with_snapshot_files(source, || copy_tree(source, &project_dir, 0))
             .map_err(|e| format!("copying deploy snapshot: {e}"))?;
         // The library commit cannot overlap the copy. Validation and upload
         // use these same independent bytes.
-        let loaded = ironplc_bridge::load_edge_project(&project_dir)?;
+        let loaded = ia2_engine::load_edge_project(&project_dir)?;
         #[cfg(not(unix))]
         remove_preflight_lock(&project_dir)
             .map_err(|e| format!("removing deploy snapshot lock: {e}"))?;
         Ok(Self {
-            _directory: directory,
+            directory,
+            has_runtime: false,
             project_dir,
-            supervision: loaded.supervision,
+            supervision: loaded.supervision().clone(),
         })
+    }
+
+    /// Freeze the selected file under a known tar member name. Resolving
+    /// an alias on only the packing side can silently select the old binary.
+    pub(crate) fn with_runtime(mut self) -> Result<Self, String> {
+        let target = self.root().join(Self::RUNTIME);
+        let explicit = std::env::var_os("IA2_RUNTIME_BIN");
+        if let Some(path) = explicit {
+            let file = Path::new(&path);
+            self.has_runtime = stage_runtime(file, &target)
+                .map_err(|e| format!("IA2_RUNTIME_BIN {}: {e}", file.display()))?;
+            if !self.has_runtime {
+                return Err(format!(
+                    "IA2_RUNTIME_BIN {} is not an ELF executable",
+                    file.display()
+                ));
+            }
+        } else if let Ok(exe) = std::env::current_exe() {
+            // The installed sibling wins. A native macOS build is not an
+            // edge candidate. In its absence the edge keeps its own runtime.
+            let sibling = exe.with_file_name("ia2-runtime");
+            let release = exe
+                .parent()
+                .and_then(Path::parent)
+                .map(|dir| dir.join("release/ia2-runtime"));
+            for file in std::iter::once(sibling).chain(release) {
+                if file.is_file()
+                    && stage_runtime(&file, &target)
+                        .map_err(|e| format!("reading {}: {e}", file.display()))?
+                {
+                    self.has_runtime = true;
+                    break;
+                }
+            }
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        self.directory.path()
+    }
+
+    pub(crate) fn runtime_name(&self) -> Option<&'static str> {
+        self.has_runtime.then_some(Self::RUNTIME)
     }
 
     pub(crate) fn supervision(&self) -> &project::SupervisionConfig {
@@ -42,6 +91,94 @@ impl DeploySnapshot {
     pub(crate) fn project_dir(&self) -> &Path {
         &self.project_dir
     }
+}
+
+/// Read through one handle, including when the chosen name is a symlink.
+/// Only the private copy is inspected further or sent to tar.
+fn stage_runtime(source: &Path, target: &Path) -> std::io::Result<bool> {
+    use std::fs::File;
+    use std::io::{self, Read, Write};
+    let mut file = project::open_regular(
+        &source.canonicalize()?,
+        std::fs::OpenOptions::new().read(true),
+    )?;
+    let len = file.metadata()?.len();
+    let mut magic = [0; 4];
+    if len < 4 {
+        return Ok(false);
+    }
+    file.read_exact(&mut magic)?;
+    if &magic != b"\x7fELF" {
+        return Ok(false);
+    }
+    let mut copy = File::create_new(target)?;
+    copy.write_all(&magic)?;
+    if io::copy(&mut file.take(len - 4), &mut copy)? != len - 4 {
+        return Err(io::Error::other(
+            "runtime truncated while preparing deployment",
+        ));
+    }
+    check_executable(copy, len)?;
+    Ok(true)
+}
+
+/// Reject a truncated image before upload. Inspect only ELF and program
+/// headers. The edge checks the machine without running the staged code.
+fn check_executable(file: std::fs::File, len: u64) -> std::io::Result<()> {
+    use std::io::{self, BufReader, Read, Seek, SeekFrom};
+    let invalid = || io::Error::other("invalid or truncated ELF executable");
+    let mut file = BufReader::new(file);
+    file.rewind()?;
+    let mut h = [0; 64];
+    file.read_exact(&mut h)?;
+    if !matches!(h[5], 1 | 2) || h[6] != 1 {
+        return Err(invalid());
+    }
+    let field = |bytes: &[u8]| {
+        let mut value = [0u8; 8];
+        if h[5] == 1 {
+            value[..bytes.len()].copy_from_slice(bytes);
+            u64::from_le_bytes(value)
+        } else {
+            value[8 - bytes.len()..].copy_from_slice(bytes);
+            u64::from_be_bytes(value)
+        }
+    };
+    // ET_EXEC or PIE. Read the ELF32 or ELF64 program table.
+    let (entry, offset, size, count) = match h[4] {
+        1 if field(&h[40..42]) == 52 && field(&h[42..44]) == 32 => {
+            (field(&h[24..28]), field(&h[28..32]), 32, field(&h[44..46]))
+        }
+        2 if field(&h[52..54]) == 64 && field(&h[54..56]) == 56 => {
+            (field(&h[24..32]), field(&h[32..40]), 56, field(&h[56..58]))
+        }
+        _ => return Err(invalid()),
+    };
+    if !matches!(field(&h[16..18]), 2 | 3)
+        || field(&h[18..20]) == 0
+        || entry == 0
+        || offset > len
+        || count * size > len - offset
+    {
+        return Err(invalid());
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut executable = false;
+    let mut ph = [0; 56];
+    for _ in 0..count {
+        file.read_exact(&mut ph[..size as usize])?;
+        let (start, bytes, flags) = if size == 32 {
+            (field(&ph[4..8]), field(&ph[16..20]), field(&ph[24..28]))
+        } else {
+            (field(&ph[8..16]), field(&ph[32..40]), field(&ph[4..8]))
+        };
+        if start > len || bytes > len - start {
+            return Err(invalid());
+        }
+        // At least one nonempty executable PT_LOAD segment.
+        executable |= field(&ph[..4]) == 1 && bytes > 0 && flags & 1 != 0;
+    }
+    executable.then_some(()).ok_or_else(invalid)
 }
 
 #[cfg(not(unix))]
@@ -127,7 +264,7 @@ mod tests {
                 "PROGRAM main\nVAR x : INT; END_VAR\nx := ghost;\nEND_PROGRAM",
             )
             .unwrap();
-        assert!(ironplc_bridge::load_edge_project(store.root()).is_err());
+        assert!(ia2_engine::load_edge_project(store.root()).is_err());
 
         let archive = dir.path().join("upload.tar");
         assert!(std::process::Command::new("tar")
@@ -154,7 +291,7 @@ mod tests {
             std::fs::read(uploaded.join("pous/main.st")).unwrap(),
             checked_source
         );
-        assert!(ironplc_bridge::load_edge_project(&uploaded).is_ok());
+        assert!(ia2_engine::load_edge_project(&uploaded).is_ok());
     }
 
     /// The post-restart check compares the edge's reported policy with the one
@@ -201,7 +338,7 @@ mod tests {
         let snapshot = DeploySnapshot::prepare(store.root()).unwrap();
         std::fs::remove_dir_all(store.root()).unwrap();
         let copied = snapshot.project_dir().to_path_buf();
-        assert!(ironplc_bridge::load_edge_project(&copied).is_ok());
+        assert!(ia2_engine::load_edge_project(&copied).is_ok());
         drop(snapshot);
         assert!(!copied.exists(), "temporary snapshot must be cleaned up");
     }

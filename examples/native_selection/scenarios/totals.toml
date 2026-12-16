@@ -1,0 +1,10 @@
+description = "Accumulate both ramp directions, signed remainders, native overflow and the full loop budget."
+
+[[steps]]
+expect = { var = "totalsOk", op = "is_true" }
+
+[[steps]]
+set = { var = "largeRamp", value = true }
+
+[[steps]]
+expect_fault = { contains = "instruction limit", within_ms = 2000 }

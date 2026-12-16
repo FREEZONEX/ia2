@@ -2,8 +2,8 @@ import { useEffect, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { alarmStanding, fmtAlarmClock, severityTone, standingCount, type AlarmTone } from "@/lib/alarms"
 import { cn } from "@/lib/utils"
-import { liveFeedStore } from "@/state/live-feed"
-import type { AlarmState } from "@/types/generated/AlarmState"
+import { liveFeedStore, useRunId } from "@/state/live-feed"
+import { useLiveAlarms } from "@/lib/use-live-alarms"
 import type { HmiHost, HmiRuntimeState } from "./host"
 import { derivePanelHealth, type PanelTone } from "./panel-health"
 
@@ -127,43 +127,9 @@ export function AlarmList({
   maxRows: number
   operate: boolean
 }) {
-  const [alarms, setAlarms] = useState<AlarmState[]>([])
-  const [failed, setFailed] = useState(false)
-  const [acking, setAcking] = useState<string | null>(null)
-  const [ackError, setAckError] = useState<string | null>(null)
+  const runId = useRunId()
+  const { alarms, pollError: failed, ackError, acking, ack } = useLiveAlarms(host, runId ?? undefined)
   const [showAll, setShowAll] = useState(false)
-  useEffect(() => {
-    let cancelled = false
-    let timer: ReturnType<typeof setTimeout> | null = null
-    const tick = async () => {
-      try {
-        const a = await host.alarms()
-        if (!cancelled) {
-          setAlarms(a)
-          setFailed(false)
-        }
-      } catch {
-        if (!cancelled) setFailed(true)
-      }
-      if (!cancelled) timer = setTimeout(() => void tick(), 2000)
-    }
-    void tick()
-    return () => {
-      cancelled = true
-      if (timer !== null) clearTimeout(timer)
-    }
-  }, [host])
-
-  const ack = async (id: string) => {
-    if (!operate || host.writesBlocked || acking) return
-    setAcking(id)
-    setAckError(null)
-    try {
-      const updated = await host.ackAlarm(id)
-      setAlarms(previous => previous.map(alarm => alarm.id === id ? updated : alarm))
-    } catch (error) { setAckError(`Acknowledge failed: ${String(error)}`) }
-    finally { setAcking(null) }
-  }
 
   const cap = maxRows > 0 ? maxRows : 8
   const standing = standingCount(alarms)
@@ -214,7 +180,7 @@ export function AlarmList({
                 <span className="shrink-0 font-mono text-[11px] tabular-nums text-hmi-text-muted">
                   {a.count === 0 ? "Never raised" : fmtAlarmClock(a.raised_at_us)}
                 </span>
-                {operate && !host.writesBlocked && !a.acked && (
+                {operate && runId !== null && !host.writesBlocked && !a.acked && (
                   <button
                     type="button"
                     onClick={() => void ack(a.id)}

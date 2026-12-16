@@ -1,4 +1,5 @@
-import { encodeForWrite, undeliveredFrom } from "@/lib/write-encoding"
+import { historyQuery, type HistoryOptions } from "./var-history"
+import { encodeForWrite, runHeaders, writeNotice } from "@/lib/write-encoding"
 import type { AlarmState } from "@/types/generated/AlarmState"
 import type { AttachInfo } from "@/types/generated/AttachInfo"
 import type { AttachmentStatus } from "@/types/generated/AttachmentStatus"
@@ -23,9 +24,11 @@ import type { ProjectTree } from "@/types/generated/ProjectTree"
 import type { OpcuaBrowseNode } from "@/types/generated/OpcuaBrowseNode"
 import type { Protocol } from "@/types/generated/Protocol"
 import type { RunResponse } from "@/types/generated/RunResponse"
+import type { StartResponse } from "@/types/generated/StartResponse"
 import type { RuntimeStatus } from "@/types/generated/RuntimeStatus"
 import type { Tasks } from "@/types/generated/Tasks"
 import type { VariableInfo } from "@/types/generated/VariableInfo"
+import type { VarSnapshot } from "@/types/generated/VarSnapshot"
 import type { WriteVariableResponse } from "@/types/generated/WriteVariableResponse"
 
 // Metadata belongs to this particular read/draft, never to a URL cache.
@@ -186,9 +189,9 @@ export async function closeProject(): Promise<RunResponse> {
 
 // ---------- POUs (`.st` files holding 1+ IEC declarations) ----------
 
-export async function fetchPou(path: string): Promise<Pou> {
+export async function fetchPou(path: string, project?: string, signal?: AbortSignal): Promise<Pou> {
   return jsonOrThrow(
-    await apiFetch(`/api/pous/${encodeURIComponent(path)}`),
+    await apiFetch(`/api/pous/${encodeURIComponent(path)}`, { signal }, project),
     `GET /api/pous/${path}`,
   )
 }
@@ -373,43 +376,15 @@ export async function updateIomap(iomap: IoMap): Promise<RunResponse> {
 
 // ---------- Runtime ----------
 
-/**
- * Symbol extraction — variables + FB instances visible to the POU.
- * Drives Monaco's hover & variable completion providers in
- * STEditor; the graphical editors mostly use their own JSON-derived
- * variable lists, but this endpoint is the language-agnostic
- * supply.
- *
- * Same content-type / language conventions as `checkProgram`.
- */
-export async function fetchSymbols(
-  source: string,
-  language: "st" | "ld" | "fbd" | "sfc" = "st",
-): Promise<import("@/types/generated/VariableInfo").VariableInfo[]> {
-  const url =
-    language === "st"
-      ? `/api/symbols`
-      : `/api/symbols?language=${language}`
-  const contentType =
-    language === "st" ? "text/plain" : "application/json"
-  return jsonOrThrow(
-    await apiFetch(url, {
-      method: "POST",
-      headers: { "Content-Type": contentType },
-      body: source,
-    }),
-    "POST /api/symbols",
-  )
-}
-
 export async function checkProgram(
   source: string,
-  language: "st" | "ld" | "fbd" | "sfc" = "st",
+  language: PouLanguage = "st",
   path?: string,
+  options?: { project?: string; signal?: AbortSignal },
 ): Promise<CheckDiagnostic[]> {
   // ST source is plain text; LD / FBD source is JSON. Different
   // Content-Type plus a `?language=` query so the bridge knows what
-  // shape to expect before running ironplc. Without the query the
+  // shape to expect before running ia2-st. Without the query the
   // server defaults to ST for back-compat with older clients.
   //
   // The check runs against the whole open project (sibling files'
@@ -427,7 +402,8 @@ export async function checkProgram(
       method: "POST",
       headers: { "Content-Type": contentType },
       body: source,
-    }),
+      signal: options?.signal,
+    }, options?.project),
     "POST /api/check",
   )
 }
@@ -478,7 +454,7 @@ export async function removeLibrary(name: string): Promise<RunResponse> {
 export async function runProgram(
   program?: string,
   file_path?: string,
-): Promise<RunResponse> {
+): Promise<StartResponse> {
   const body = program ? (file_path ? { program, file_path } : { program }) : {}
   return jsonOrThrow(
     await apiFetch(`/api/run`, {
@@ -512,6 +488,15 @@ export async function fetchRuntimeStatus(): Promise<RuntimeStatus> {
   )
 }
 
+/** A run header requires a live slot. For post-mortem inspection, scope
+ * the read to the project and accept only the faulted run's cached frame. */
+export async function fetchStoppedSnapshot(project: string, runId: string, signal: AbortSignal): Promise<VarSnapshot | null> {
+  const response = await apiFetch("/api/runtime/snapshot", { signal, cache: "no-store" }, project)
+  if (response.status === 409) return null
+  const frame = await jsonOrThrow<VarSnapshot | null>(response, "GET /api/runtime/snapshot")
+  return frame?.run_id === runId ? frame : null
+}
+
 // ---------- Runtime historian + alarms ----------
 
 /** Downsampled history for one or more variables. Timestamps share the
@@ -522,74 +507,58 @@ export async function fetchRuntimeStatus(): Promise<RuntimeStatus> {
  *  which the runtime reads as "the whole retained window". */
 export async function fetchRuntimeHistory(
   vars: string[],
-  opts?: { fromUs?: bigint | number; toUs?: bigint | number; stepMs?: number },
+  opts: HistoryOptions = {},
 ): Promise<HistoryResponse> {
-  const params = new URLSearchParams({
-    vars: vars.join(","),
-    from_us: String(opts?.fromUs ?? 0),
-    to_us: String(opts?.toUs ?? 0),
-    step_ms: String(opts?.stepMs ?? 1000),
-  })
   return jsonOrThrow(
-    await apiFetch(`/api/runtime/history?${params.toString()}`),
+    await apiFetch(`/api/runtime/history?${historyQuery(vars, opts)}`, {
+      headers: runHeaders(opts.runId), signal: opts.signal, cache: "no-store",
+    }),
     "GET /api/runtime/history",
   )
 }
 
 /** Current alarm states, sorted standing-first by the runtime. */
-export async function fetchRuntimeAlarms(): Promise<AlarmState[]> {
+export async function fetchRuntimeAlarms(runId?: string): Promise<AlarmState[]> {
   return jsonOrThrow(
-    await apiFetch(`/api/runtime/alarms`),
+    await apiFetch(`/api/runtime/alarms`, { headers: runHeaders(runId) }),
     "GET /api/runtime/alarms",
   )
 }
 
 /** Acknowledge one alarm; returns its updated state (404 = unknown id). */
-export async function ackRuntimeAlarm(id: string): Promise<AlarmState> {
+export async function ackRuntimeAlarm(id: string, runId?: string): Promise<AlarmState> {
   return jsonOrThrow(
     await apiFetch(`/api/runtime/alarms/${encodeURIComponent(id)}/ack`, {
       method: "POST",
+      headers: runHeaders(runId),
     }),
     `POST /api/runtime/alarms/${id}/ack`,
   )
 }
 
-/** Write a single variable on the running bridge.
- *
- *  The runtime's write primitive is `write_variable(VarIndex, i32)`,
- *  so the payload is always an i32. This helper handles the mapping
- *  from JS `number` + IEC type name:
- *
- *    - BOOL                                     → 0 or 1
- *    - SINT/INT/DINT/USINT/UINT/UDINT/BYTE/...  → truncated integer
- *    - REAL (32-bit float)                      → IEEE-754 bit pattern
- *      (interpret the bytes of the float as an i32 so the VM sees
- *      the right f32 in the slot)
- *    - LREAL / 64-bit ints                      → not supported via
- *      this endpoint yet; caller should warn or skip.
- *
- *  Throws if the runtime isn't running or the variable doesn't exist.
- */
+/** Write one value using the declared IEC type.
+ *  Pass the originating run ID through even if a new run is now visible. */
 export async function writeVariable(
   name: string,
-  value: number,
+  value: number | bigint,
   typeName: string = "",
   pulseMs?: number,
+  runId?: string,
 ): Promise<string | null> {
-  const i32 = encodeForWrite(value, typeName)
+  const encoded = encodeForWrite(value, typeName)
   const res: WriteVariableResponse = await jsonOrThrow(
     await apiFetch(`/api/runtime/variables/${encodeURIComponent(name)}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { ...runHeaders(runId), "Content-Type": "application/json" },
       body: JSON.stringify(
-        pulseMs != null ? { value: i32, pulse_ms: pulseMs } : { value: i32 },
+        pulseMs != null ? { value: encoded, pulse_ms: pulseMs } : { value: encoded },
       ),
     }),
     `POST /api/runtime/variables/${name}`,
   )
   // Applied, but the runtime says this variable's own device cannot carry
   // it out right now. Pass the caveat up; never retry.
-  return undeliveredFrom(res)
+  return writeNotice(res, encoded, typeName)
 }
 
 // ---------- Runtime debug controls ----------
@@ -598,56 +567,58 @@ export async function writeVariable(
  *  pushed, but devices keep the last values they were sent: this is a debug
  *  stop, not a safe state. Variable writes still update the VM while paused;
  *  force commands register overrides that apply on the next scan. */
-export async function pauseRuntime(): Promise<void> {
+export async function pauseRuntime(runId?: string): Promise<void> {
   await jsonOrThrow(
-    await apiFetch(`/api/runtime/pause`, { method: "POST" }),
+    await apiFetch(`/api/runtime/pause`, { method: "POST", headers: runHeaders(runId) }),
     "POST /api/runtime/pause",
   )
 }
 
 /** Resume continuous scanning. */
-export async function resumeRuntime(): Promise<void> {
+export async function resumeRuntime(runId?: string): Promise<void> {
   await jsonOrThrow(
-    await apiFetch(`/api/runtime/resume`, { method: "POST" }),
+    await apiFetch(`/api/runtime/resume`, { method: "POST", headers: runHeaders(runId) }),
     "POST /api/runtime/resume",
   )
 }
 
 /** Run `cycles` scan rounds then auto-pause (default 1). */
-export async function stepRuntime(cycles: number = 1): Promise<void> {
+export async function stepRuntime(cycles: number = 1, runId?: string): Promise<void> {
   await jsonOrThrow(
     await apiFetch(`/api/runtime/step`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { ...runHeaders(runId), "Content-Type": "application/json" },
       body: JSON.stringify({ cycles }),
     }),
     "POST /api/runtime/step",
   )
 }
 
-/** Pin a variable to a value across scans (force). The IEC-style i32
+/** Pin a variable to a value across scans (force). The type-aware
  *  encoding is the same as writeVariable. */
 export async function forceVariable(
   name: string,
-  value: number,
+  value: number | bigint,
   typeName: string = "",
+  runId?: string,
 ): Promise<void> {
-  const i32 = encodeForWrite(value, typeName)
+  const encoded = encodeForWrite(value, typeName)
   await jsonOrThrow(
     await apiFetch(`/api/runtime/forces/${encodeURIComponent(name)}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ value: i32 }),
+      headers: { ...runHeaders(runId), "Content-Type": "application/json" },
+      body: JSON.stringify({ value: encoded }),
     }),
     `POST /api/runtime/forces/${name}`,
   )
 }
 
 /** Release a forced variable. Idempotent — no-op if not currently forced. */
-export async function unforceVariable(name: string): Promise<void> {
+export async function unforceVariable(name: string, runId?: string): Promise<void> {
   await jsonOrThrow(
     await apiFetch(`/api/runtime/forces/${encodeURIComponent(name)}`, {
       method: "DELETE",
+      headers: runHeaders(runId),
     }),
     `DELETE /api/runtime/forces/${name}`,
   )
@@ -710,34 +681,39 @@ export async function createEdgeFolder(path: string): Promise<RunResponse> {
   )
 }
 
-export async function probeEdge(name: string): Promise<EdgeProbe> {
+export async function probeEdge(name: string, signal?: AbortSignal): Promise<EdgeProbe> {
   return jsonOrThrow(
-    await apiFetch(`/api/edges/${encodeURIComponent(name)}/probe`),
+    await apiFetch(`/api/edges/${encodeURIComponent(name)}/probe`, { signal }),
     `GET /api/edges/${name}/probe`,
   )
 }
 
-export async function deployEdge(name: string): Promise<DeployReport> {
+export async function deployEdge(edge: Edge): Promise<DeployReport> {
+  const { name } = edge
   return jsonOrThrow(
     await apiFetch(`/api/edges/${encodeURIComponent(name)}/deploy`, {
       method: "POST",
+      headers: matchVersion(edge),
     }),
     `POST /api/edges/${name}/deploy`,
   )
 }
 
-export async function attachEdge(name: string, project = currentProject()): Promise<AttachInfo> {
+export async function attachEdge(edge: Edge, project = currentProject()): Promise<AttachInfo> {
+  const { name } = edge
   return jsonOrThrow(
     await apiFetch(`/api/edges/${encodeURIComponent(name)}/attach`, {
       method: "POST",
+      headers: matchVersion(edge),
     }, project),
     `POST /api/edges/${name}/attach`,
   )
 }
 
-export async function detachEdge(name: string, project = currentProject()): Promise<RunResponse> {
+export async function detachEdge(name: string, project = currentProject(), id?: string): Promise<RunResponse> {
+  const guard = id ? `?attachment_id=${encodeURIComponent(id)}` : ""
   return jsonOrThrow(
-    await apiFetch(`/api/edges/${encodeURIComponent(name)}/detach`, {
+    await apiFetch(`/api/edges/${encodeURIComponent(name)}/detach${guard}`, {
       method: "POST",
     }, project),
     `POST /api/edges/${name}/detach`,
@@ -813,14 +789,12 @@ export interface EdgeRuntimeMode {
 }
 export interface EdgeForce {
   name: string
-  value: number
+  value: import("@/types/generated/DebugValue").DebugValue
 }
-export interface EdgeSnapshotVar {
-  name: string
-  type_name: string
-  value: string
-}
+export type EdgeSnapshotVar = Pick<import("@/types/generated/VarValue").VarValue, "name" | "type_name" | "value" | "access" | "input">
 export interface EdgeStatus {
+  deployment_version?: string | null
+  run_id?: string
   runtime_id?: string
   scan_overruns?: number
   project: string
@@ -828,7 +802,7 @@ export interface EdgeStatus {
   uptime_secs: number
   mode?: EdgeRuntimeMode | null
   forces: EdgeForce[]
-  last_snapshot: { scan_count: number; vars: EdgeSnapshotVar[] } | null
+  last_snapshot: { run_id?: string; scan_count: number; vars: EdgeSnapshotVar[] } | null
 }
 
 /** Edge runtime status: debug mode + forces + last snapshot (live vars). */
@@ -843,21 +817,22 @@ export async function fetchEdgeStatus(name: string): Promise<EdgeStatus> {
 export async function edgeRuntimeOp(
   name: string,
   op: "pause" | "resume" | "step" | "write" | "force" | "unforce",
+  runId: string,
   body?: Record<string, unknown>,
 ): Promise<unknown> {
   return jsonOrThrow(
     await apiFetch(`/api/edges/${encodeURIComponent(name)}/runtime/${op}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { ...runHeaders(runId), "Content-Type": "application/json" },
       body: JSON.stringify(body ?? {}),
     }),
     `POST /api/edges/${name}/runtime/${op}`,
   )
 }
 
-export async function fetchAttachment(name: string): Promise<AttachmentStatus> {
+export async function fetchAttachment(name: string, project = currentProject()): Promise<AttachmentStatus> {
   return jsonOrThrow(
-    await apiFetch(`/api/edges/${encodeURIComponent(name)}/attachment`),
+    await apiFetch(`/api/edges/${encodeURIComponent(name)}/attachment`, undefined, project),
     `GET /api/edges/${name}/attachment`,
   )
 }
