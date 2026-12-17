@@ -1,12 +1,13 @@
 import {
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Info,
   Plus,
   Settings,
   Trash2,
 } from "@/components/ui/icons"
-import { Fragment, useEffect, useRef, useState } from "react"
+import { Fragment, type RefObject, useEffect, useRef, useState } from "react"
 
 import { Button } from "@/components/ui/button"
 import { EnumSelect } from "@/components/ui/enum-select"
@@ -43,6 +44,61 @@ import { isRegister, modbusReadOnly, registerWidth } from "./ioWiring"
 
 const PAGE_SIZE = 24
 
+// A full page can put the horizontal scrollbar more than a screen below
+// the first channel. Move by whole columns, leaving the name in place.
+function ChannelColumns({ viewport }: { viewport: RefObject<HTMLDivElement | null> }) {
+  const [left, setLeft] = useState(false)
+  const [right, setRight] = useState(false)
+  useEffect(() => {
+    const box = viewport.current
+    if (!box?.firstElementChild) return
+    const update = () => {
+      setLeft(box.scrollLeft > 1)
+      setRight(box.scrollLeft + box.clientWidth < box.scrollWidth - 1)
+    }
+    const observer = new ResizeObserver(update)
+    observer.observe(box)
+    observer.observe(box.firstElementChild)
+    box.addEventListener("scroll", update)
+    update()
+    return () => {
+      observer.disconnect()
+      box.removeEventListener("scroll", update)
+    }
+  }, [viewport])
+
+  if (!left && !right) return null
+  const move = (direction: -1 | 1) => {
+    const box = viewport.current
+    if (!box) return
+    const [name, ...headers] = box.querySelectorAll("thead th")
+    if (!name) return
+    const pinned = getComputedStyle(name).position === "sticky"
+    const { left, right } = box.getBoundingClientRect()
+    const start = pinned ? name.getBoundingClientRect().right : left
+    if (!pinned) headers.unshift(name)
+    const columns = headers.map((th) => th.getBoundingClientRect())
+    const next = direction > 0
+      ? columns.find((c) => c.right > right + 1)
+      : columns.reverse().find((c) => c.left < start - 1)
+    const distance = next ? (direction > 0 ? next.left - start : next.right - right) : 0
+    // A long link label can be wider than the viewport.
+    box.scrollBy(distance * direction > 1 ? distance : direction * (right - start) * 0.8, 0)
+  }
+  return (
+    <div className="flex items-center gap-1">
+      <Button type="button" size="icon-sm" variant="outline" disabled={!left} onClick={() => move(-1)}
+        aria-label="Scroll channel columns left" title="Scroll channel columns left">
+        <ChevronLeft />
+      </Button>
+      <Button type="button" size="icon-sm" variant="outline" disabled={!right} onClick={() => move(1)}
+        aria-label="Scroll channel columns right" title="Scroll channel columns right">
+        <ChevronRight />
+      </Button>
+    </div>
+  )
+}
+
 export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) {
   const { isRunning, runningProject, project } = useRuntime()
   const fresh = useSnapshotFresh()
@@ -56,6 +112,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
   const [pageIndex, setPageIndex] = useState(0)
   const [results, setResults] = useState<{ channels: ModbusChannel[]; indices: number[] }>()
   const channelsRef = useRef<HTMLElement>(null)
+  const tableViewport = useRef<HTMLDivElement>(null)
 
   // Discover the server's built-in demo Modbus TCP slave address once.
   useEffect(() => {
@@ -362,6 +419,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
                     </Button>
                   </div>
                 )}
+                {visibleChannels.length > 0 && <ChannelColumns viewport={tableViewport} />}
                 <Button size="sm" variant="outline" onClick={addChannel}>
                   <Plus className="size-3.5" /> Add channel
                 </Button>
@@ -396,6 +454,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
             <EmptyBox>No matching channels.</EmptyBox>
           ) : (
             <div
+              ref={tableViewport}
               className="ia2-channel-scroll min-w-0 overflow-x-auto"
               onFocus={(event) => {
                 // Browsers can leave a tab stop partially clipped at the edge.

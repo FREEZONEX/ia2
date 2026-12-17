@@ -281,6 +281,9 @@ cancels a composition, commits Chinese and Japanese text, saves and
 reopens the file. The check compares every byte with the expected source.
 This uses browser input events and does not operate a physical keyboard
 or test a specific Windows input method.
+At 1024 × 640 the editor check uses the column arrows above the table
+to reach tuning and return. It checks that the pinned name leaves the
+register area visible when the operator edits an offset.
 The Modbus editor checks include a read-only save, draft recovery and a
 second reader holding the old file open during the retry. On the six-channel
 project, the test tries Ctrl+S with a reserved unit ID, zero-width scale,

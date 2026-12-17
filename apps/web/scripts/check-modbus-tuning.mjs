@@ -53,6 +53,21 @@ try {
 
   await page.goto(origin + '/?project=observer')
   await openDevice()
+  // The horizontal scrollbar may be far below the first visible channel.
+  const columns = page.locator('.ia2-channel-scroll')
+  const left = button('Scroll channel columns left')
+  const right = button('Scroll channel columns right')
+  await right.click()
+  await page.waitForFunction(() => document.querySelector('.ia2-channel-scroll').scrollLeft > 0)
+  assert(await columns.evaluate(box => {
+    const row = box.querySelector('tbody tr')
+    const name = row.cells[0].getBoundingClientRect()
+    const tune = row.cells[6].querySelector('button').getBoundingClientRect()
+    const area = box.getBoundingClientRect()
+    return name.left >= area.left - 1 && name.right <= tune.left && tune.right <= area.right + 1
+  }))
+  await left.click()
+  await page.waitForFunction(() => document.querySelector('.ia2-channel-scroll').scrollLeft < 1)
   await id.fill('254')
   await blocked(/Use ID 1–247/)
   await id.fill(unit)
@@ -128,6 +143,11 @@ try {
   await select('Word order for tempOut', 'BADC')
   await field('Offset for tempOut').fill('1011')
   await blocked(/both write HR 1012/)
+  // The pinned name must not obscure the register area beside the offset.
+  assert(await field('Area for tempOut').evaluate(area => {
+    const name = area.closest('tr').cells[0].getBoundingClientRect()
+    return area.getBoundingClientRect().left >= name.right - 1
+  }))
   if (evidence) await page.screenshot({ path: join(evidence, 'modbus-overlap.png') })
   await button('Show channel 5').click()
   await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Offset for tempOut')

@@ -527,6 +527,10 @@ input, textarea { font: inherit; }
   .ia2-channel-scroll td:first-child:not([colspan]) { background: var(--background); }
   .ia2-channel-scroll tr:hover td:first-child:not([colspan]) { background: var(--secondary); }
 }
+/* Keep the register area visible while editing a protocol offset. */
+@container modbus-channels (min-width: 480px) {
+  .ia2-channel-scroll [data-channel-field="offset"] { scroll-margin-inline-start: 10rem; }
+}
 .ia2-diagram-grid {
   background-color: var(--background);
   background-image: radial-gradient(
