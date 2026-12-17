@@ -23,7 +23,8 @@ in the console to exit. A second launch from the same folder uses the
 existing server. Quit before copying the `state` folder into a fresh extraction.
 Internal projects move with it. Back up external projects separately.
 The unsigned Windows package has its own source revision in `BUILD.json`.
-See [Windows checks and limits](docs/local-regression.md#windows-x64).
+See the [Windows results](docs/releases/v0.4.0-windows.md) and
+[verification steps](docs/local-regression.md#windows-x64).
 
 https://github.com/user-attachments/assets/e363937c-cf95-4b37-971d-4bcc532c960f
 
