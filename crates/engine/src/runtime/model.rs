@@ -251,6 +251,10 @@ pub struct TimerStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub linux_rt_priority: Option<u32>,
+    /// Relative Windows thread priority (+1 or +2) verified at startup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub windows_priority: Option<u32>,
     /// Verified Mach thread importance on the ordinary time-sharing path.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

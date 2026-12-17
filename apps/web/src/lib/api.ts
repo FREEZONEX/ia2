@@ -66,7 +66,11 @@ async function jsonOrThrow<T>(res: Response, label: string): Promise<T> {
   if (!res.ok) {
     if (res.status === 412) throw new DocumentConflictError(label)
     const text = await res.text().catch(() => "")
-    throw new Error(`${label} → ${res.status} ${text}`.trim())
+    const failure = new Error(`${label} → ${res.status} ${text}`.trim())
+    if (res.status === 409 && text === "run replaced, X-IA2-Run-Id no longer matches") {
+      throw new Error("The run changed before the request arrived (409)", { cause: failure })
+    }
+    throw failure
   }
   const body = await res.json() as T
   const version = res.headers.get("ETag") ?? res.headers.get("X-IA2-Version")

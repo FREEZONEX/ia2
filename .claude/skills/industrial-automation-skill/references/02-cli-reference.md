@@ -405,8 +405,12 @@ The optional `timer` object reports the latest and peak start delay plus
 `late_starts` (at least one period late at dispatch). On Linux
 `linux_rt_priority` reports the timer scan thread's verified `SCHED_RR`
 priority after an explicit request. Status omits it when scheduling is
-inherited. On macOS an
-optional `macos_budget_us` reports the Mach computation budget verified at
+inherited. On Windows `windows_priority` reports a verified relative
+priority on the timer-driven scan thread. In a normal process IA2
+requests +2. Set `IA2_WINDOWS_SCAN_PRIORITY=0` before launching the host
+to leave scheduling unchanged. An explicit `1` or `2` must verify at
+startup. Check start delays and missed deadlines on the target machine.
+On macOS an optional `macos_budget_us` reports the Mach computation budget verified at
 startup. On the ordinary macOS path `macos_precedence` reports verified
 relative thread importance. Neither guarantees deadlines. Check
 `timer.watchdog` on live status or probe and `teardown.timer.watchdog`

@@ -329,6 +329,9 @@ fn print_runtime_status(status: &serde_json::Value) {
     if let Some(priority) = timer["linux_rt_priority"].as_u64() {
         scan_parts.push(format!("SCHED_RR priority={priority}"));
     }
+    if let Some(priority) = timer["windows_priority"].as_u64() {
+        scan_parts.push(format!("Windows scan priority=+{priority}"));
+    }
     if let Some(importance) = timer["macos_precedence"].as_u64() {
         scan_parts.push(format!("Mach precedence={importance}"));
     }

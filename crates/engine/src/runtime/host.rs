@@ -94,6 +94,7 @@ impl PreparedProgram {
             macos_budget_us: AtomicU32::new(0),
             macos_precedence: AtomicU32::new(0),
             linux_rt_priority: AtomicU32::new(0),
+            windows_priority: AtomicU32::new(0),
             max_scan_us: AtomicU64::new(0),
             snapshot_dropped: AtomicU64::new(0),
             device_reports: Arc::default(),

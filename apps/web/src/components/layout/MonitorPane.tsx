@@ -121,7 +121,8 @@ export function MonitorPane({
   const [mode, setMode] = useState<"running" | "paused" | "step" | null>(null)
   const [forces, setForces] = useState<Set<string>>(new Set())
   const [pendingCommand, setPendingCommand] = useState<string | null>(null)
-  const [commandError, setCommandError] = useState<string | null>(null)
+  const [feedback, setFeedback] = useState<{ project?: string; text: string } | null>(null)
+  const commandError = !attached && !otherProject && feedback?.project === project?.name ? feedback?.text : null
   const [retainNotice, setRetainNotice] = useState<string | null>(null)
   const [retainAttention, setRetainAttention] = useState(false)
   const [statusError, setStatusError] = useState<string | null>(null)
@@ -179,11 +180,17 @@ export function MonitorPane({
         [projectRuntimeError(data), latch].filter(Boolean).join(". ") ||
           (failedDevices.length ? `Check I/O · ${failedDevices.join(", ")}` : null),
       )
-      const lastUs = data.last_scan_us != null ? Number(data.last_scan_us) : null
-      const maxUs = data.max_scan_us != null ? Number(data.max_scan_us) : null
-      setScanTiming(
-        data.running && lastUs != null && maxUs != null ? { lastUs, maxUs, periodMs: data.scan_period_ms } : null,
-      )
+      const stopped = data.teardown
+      if (data.running && data.last_scan_us != null && data.max_scan_us != null) {
+        setScanTiming({
+          running: true, timer: data.timer, periodMs: data.scan_period_ms,
+          lastUs: Number(data.last_scan_us), maxUs: Number(data.max_scan_us),
+        })
+      } else if (!data.running && stopped?.timer?.watchdog && !stopped.pending && stopped.project === data.project) {
+        setScanTiming({ running: false, timer: stopped.timer, project: stopped.project })
+      } else {
+        setScanTiming(null)
+      }
       setStatusError(null)
       return data.teardown?.pending === true
     } catch (error) {
@@ -203,13 +210,13 @@ export function MonitorPane({
     observe(null)
     setFailure(null)
     setRuntimeFault(null)
+    setScanTiming(null)
     if (attached || otherProject) {
       setStatusError(null)
       setRetainNotice(null)
       setMode(null)
       setStatusRun(undefined)
       setForces(new Set())
-      setScanTiming(null)
       return
     }
     let cancelled = false
@@ -244,27 +251,25 @@ export function MonitorPane({
       commandRef.current = true
       revisionRef.current++
       setPendingCommand(label)
-      setCommandError(null)
+      setFeedback(null)
+      const report = (text: string) => setFeedback({ project: project?.name, text })
       let accepted = false
       try {
         const notice = await action()
         accepted = true
         await refreshStatus()
-        if (notice) setCommandError(`${label} accepted; ${notice}`)
+        if (notice) report(`${label} accepted; ${notice}`)
         return true
       } catch (error) {
-        setCommandError(
-          accepted
-            ? `${label} accepted; status unconfirmed: ${String(error)}`
-            : `${label} failed: ${String(error)}`,
-        )
+        const detail = error instanceof Error && error.cause ? error.message : String(error)
+        report(accepted ? `${label} accepted; status unconfirmed: ${detail}` : `${label} failed: ${detail}`)
         return false
       } finally {
         commandRef.current = false
         setPendingCommand(null)
       }
     },
-    [refreshStatus],
+    [refreshStatus, project?.name],
   )
 
   // History buffers ingested in an effect (StrictMode & concurrent-render safe).
@@ -283,9 +288,10 @@ export function MonitorPane({
     if (prevScopeRef.current === scopeKey) return
     // Keep pins when transitioning stopped -> running on the same project so
     // restarting a run keeps the user's trend workspace intact.
-    const [prevProj] = prevScopeRef.current.split("::")
+    const [prevProj, prevRun] = prevScopeRef.current.split("::")
     const [curProj, curRun] = scopeKey.split("::")
     prevScopeRef.current = scopeKey
+    if (prevProj !== curProj || curRun === "stopped" || prevRun === "stopped") setFeedback(null)
     if (prevProj !== curProj) {
       historyRef.current.clear()
       timedRef.current.clear()
@@ -454,9 +460,10 @@ export function MonitorPane({
           }
           actions={
             <>
-              {isRunning && !attached && !otherProject && !statusError && !feedStale && scanTiming && (
-                <ScanDetails timing={scanTiming} observation={observation} devices={lastSnapshot?.device_health ?? []} />
-              )}
+              {scanTiming && scanTiming.running === isRunning && !attached && !otherProject &&
+                !differentRun && !statusError && !feedStale && (scanTiming.running || scanTiming.project === localProject) && (
+                  <ScanDetails timing={scanTiming} observation={observation} devices={lastSnapshot?.device_health ?? []} />
+                )}
               {lastSnapshot && (
                 <span className="whitespace-nowrap font-mono text-xs tabular-nums text-muted-foreground">
                   {faultTrace ? "Last published scan" : stale ? "Last scan" : "scan"} #{Number(lastSnapshot.scan_count)}
@@ -587,6 +594,12 @@ export function MonitorPane({
               className="shrink-0 border-y border-destructive/20 bg-destructive/5 px-4 py-2 text-xs text-destructive"
             >
               {error}
+              {commandError && (
+                <button type="button" className="ml-2 inline-flex items-center gap-1 rounded px-1 underline underline-offset-2 hover:bg-destructive/10"
+                  onClick={() => setFeedback(null)}>
+                  Dismiss command message
+                </button>
+              )}
               {faultTrace && project && !attached && !otherProject && !statusError && (
                 <FaultStack project={project.name} trace={faultTrace} onNavigate={focused ? onFocus : undefined} />
               )}

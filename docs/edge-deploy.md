@@ -1024,6 +1024,25 @@ deadline passes, it skips the remaining ordinary writes. The VM can keep
 running. A write already handed to an adapter may complete. A later
 safe-value acknowledgement cannot establish what the device did in between.
 
+On Windows the dedicated timer-driven scan thread normally requests
+[relative priority +2](https://learn.microsoft.com/en-us/windows/win32/procthread/scheduling-priorities)
+(base 10 in a normal process). This reduces interference from competing
+workers without changing the process, browser or I/O thread priorities.
+IA2 leaves a custom process class or thread priority alone by default.
+IA2 checks the setting before dispatch and reports a verified request in
+`timer.windows_priority`. If the default cannot be verified, the host
+logs a warning. Set `IA2_WINDOWS_SCAN_PRIORITY` before starting the host
+to choose a policy. Use `0` to preserve the inherited setting. An explicit
+`1` or `2` requires a normal process and thread and a successful readback.
+Invalid values and unfulfilled explicit requests fail before the first
+dispatch. Logical simulations and bus-clocked runs ignore this option.
+
+Priority does not reserve CPU time. Measure on the target PC under the
+expected load, including competing builds, storage activity and browser
+use. Isolate timing-sensitive runs from dependency installation and
+other heavy work. Check the required task periods against the recorded
+start delays and execution times before connecting equipment.
+
 On Linux, `IA2_SCAN_TIMER_RT_PRIORITY=1..20` requests
 [`SCHED_RR`](https://man7.org/linux/man-pages/man7/sched.7.html)
 for the timer-driven scan thread. Leave it unset for normal scheduling.

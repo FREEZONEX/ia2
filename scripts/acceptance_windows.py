@@ -15,6 +15,7 @@ from urllib.parse import quote
 from acceptance_documents import assets, screens, verify as verify_documents
 from acceptance_modbus import PROBE, channel, project
 from acceptance_shutdown import verify, verify_device_stop, verify_stop_during_connect
+from acceptance_watchdog import verify as verify_watchdog
 from ia2_local import private_home, requests, serving
 from native_receipts import ownership_screen
 
@@ -176,6 +177,7 @@ def main():
     screens(ide, edge)
     assets(ide, edge)
     for host in (ide, edge):
+        verify_watchdog(host, edge=host == edge)
         for reply in ("ack", "reject", "silent"):
             verify_device_stop(host, edge=host == edge, reply=reply)
         for conflict in (False, True):

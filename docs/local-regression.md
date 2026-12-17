@@ -267,6 +267,11 @@ after program replacement, and cross-file navigation. It follows a
 fault through ST, LD, FBD and SFC and checks that editing the source
 invalidates the old location. The standalone HMI checks distinct
 instances with similar names while values change.
+The watchdog check captures the real writes to 256 loopback registers.
+The fifth late scan must withhold ordinary outputs, followed by a reset
+at the latch and another at shutdown. A separate monitor check compares
+the five delays and execution times with the live API, checks the same
+rows after Stop and verifies that restarting clears the table.
 A separate private ST copy starts with a UTF-8 BOM, non-ASCII characters
 and CRLF line endings. The browser follows a first-line diagnostic,
 cancels a composition, commits Chinese and Japanese text, saves and
@@ -283,6 +288,22 @@ The loopback peer applies a two-register FC16 write and holds its reply
 past the timeout. It then allows reads on the new connection while
 rejecting replacement writes. Both hosts must report fresh input and
 an unconfirmed output until the next accepted write.
+To compare scheduling on the same Windows PC, use a fresh, device-free
+run for each policy. From the verification checkout, point `$bundle` at
+the extracted directory. The check compares the requested policy with
+the timer status, verifies live values and checks the final RETAIN file.
+
+```powershell
+foreach ($level in 0, 1, 2) {
+    python -B scripts/soak-edge.py --binary "$bundle\bin\ia2-runtime.exe" --windows-priority $level --period-ms 5 --scans 10000
+    if ($LASTEXITCODE) { throw "Windows scan check failed at priority $level" }
+}
+```
+
+Level 0 keeps inherited scheduling. Level 2 requests the default relative
+priority explicitly. Observe the missed deadlines as well as the exit
+code. Repeat with representative workloads in isolation from physical I/O.
+
 The Windows script sets `IA2_NO_BROWSER=1` for the portable launch so
 the default profile is untouched. Browser sessions use temporary profiles.
 These checks do not exercise an actual COM port, driver, physical PLC or

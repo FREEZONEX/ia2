@@ -1039,6 +1039,10 @@ It is absent with inherited scheduling. When a timer-driven macOS scan explicitl
 a time constraint, `timer.macos_budget_us` reports the computation
 budget verified at startup. With ordinary macOS time sharing an optional
 `timer.macos_precedence` reports verified relative thread importance.
+On Windows, `timer.windows_priority` reports the relative scan thread
+priority (1 or 2) verified at startup. It is absent when IA2 leaves
+scheduling unchanged or cannot verify the default. The value describes
+the thread setting, independent of dynamic OS priority boosts.
 The system can still miss a deadline.
 
 Only an output latch triggered by consecutive missed deadlines has

@@ -46,6 +46,22 @@ impl Scan<'_> {
                 }
             }
         }
+        #[cfg(windows)]
+        if clock.is_system() && !sync {
+            const KEY: &str = "IA2_WINDOWS_SCAN_PRIORITY";
+            let requested = std::env::var_os(KEY);
+            match iocore::realtime::configure_scan_priority(requested.as_deref()) {
+                Ok(Some(priority)) => task
+                    .state
+                    .windows_priority
+                    .store(priority, Ordering::Relaxed),
+                Ok(None) => {}
+                Err(error) if requested.is_some() => return Err(format!("{KEY}: {error}")),
+                Err(error) => {
+                    tracing::warn!(%error, "could not verify Windows scan thread priority")
+                }
+            }
+        }
         #[cfg(target_os = "macos")]
         if clock.is_system() && !sync {
             const KEY: &str = "IA2_MACOS_SCAN_BUDGET_US";

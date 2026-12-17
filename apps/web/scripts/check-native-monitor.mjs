@@ -179,6 +179,41 @@ try {
   assert.equal(injected.status(), 200)
   const alarm = monitor.getByRole('alert').filter({ hasText: 'scan watchdog' })
   await alarm.filter({ hasText: 'Normal output phase inhibited' }).first().waitFor()
+  const active = await page.request.get(origin + '/api/runtime/status', { headers: owned })
+  const { timer } = await active.json()
+  assert.equal(timer.watchdog.misses.length, 5)
+  async function inspectTrip(stopped) {
+    const trigger = monitor.getByRole('button', {
+      name: stopped ? 'Last scan watchdog' : 'Scan timing and Modbus diagnostics',
+    })
+    await trigger.press('Enter')
+    const dialog = page.getByRole('dialog', { name: stopped ? 'Last scan watchdog' : 'Scan timing' })
+    const table = dialog.getByRole('table', { name: 'Missed deadlines' })
+    await table.waitFor()
+    assert.equal(await table.getByRole('rowheader').count(), 5)
+    for (const miss of timer.watchdog.misses) {
+      const header = page.getByRole('rowheader', { name: '#' + miss.scan_count, exact: true })
+      const row = table.getByRole('row').filter({ has: header })
+      const values = await row.getByRole('cell').evaluateAll(cells => cells.map(c => c.title))
+      assert.deepEqual(values, [miss.start_delay_ns + ' ns', miss.duration_ns + ' ns'])
+    }
+    assert.equal(await dialog.getByText('Observed rate').count(), stopped ? 0 : 1)
+    if (!stopped && timer.windows_priority != null) {
+      await dialog.getByText('+' + timer.windows_priority, { exact: true }).first().waitFor()
+    }
+    assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
+    if (process.env.IA2_BROWSER_EVIDENCE_DIR) {
+      const name = stopped ? 'watchdog-stopped.png' : 'watchdog-live.png'
+      await page.screenshot({ path: resolve(process.env.IA2_BROWSER_EVIDENCE_DIR, name) })
+    }
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'detached' })
+  }
+  await alarm.filter({ hasText: "The run changed before the request arrived (409)" }).first().waitFor()
+  await monitor.getByRole('button', { name: 'Dismiss command message' }).click()
+  await alarm.filter({ hasText: 'Normal output phase inhibited' }).first().waitFor()
+  assert.doesNotMatch(await alarm.first().innerText(), /Write left.Count/)
+  await inspectTrip(false)
   const stopped = await page.request.post(origin + '/api/stop', { data: {}, headers: owned })
   assert.equal(stopped.status(), 200)
   await alarm.filter({ hasText: 'inhibited before shutdown' }).first().waitFor()
@@ -187,10 +222,18 @@ try {
   assert.equal(receipt.pending, false)
   assert.equal(receipt.watchdog_tripped, true)
   assert.match(receipt.latch_reason, /^scan watchdog/)
+  assert.deepEqual(receipt.timer.watchdog, timer.watchdog)
+  await inspectTrip(true)
   const restarted = await page.request.post(origin + '/api/run', { data: {}, headers })
   assert.equal(restarted.status(), 200)
   assert.notEqual((await restarted.json()).run_id, successor)
   await alarm.first().waitFor({ state: 'detached' })
+  await monitor.getByRole('button', { name: 'Scan timing and Modbus diagnostics' }).click()
+  const newTiming = page.getByRole('dialog', { name: 'Scan timing' })
+  await newTiming.getByText('Observed rate').waitFor()
+  assert.equal(await newTiming.getByRole('table', { name: 'Missed deadlines' }).count(), 0)
+  await page.keyboard.press('Escape')
+  console.log('Matched all five watchdog rows before and after Stop and cleared them on restart.')
   console.log('Displayed the active and retired latch and cleared it on the next run.')
   assert.deepEqual(errors, [])
   console.log('Live monitor, run replacement, access, exact 64-bit writes, forces, clamping, numeric gaps, calendar display and cross-file LSP navigation passed.')
