@@ -1,0 +1,3 @@
+# Loaded only for release builds on macOS.
+[build]
+rustc-workspace-wrapper = ".cargo/ia2-rustc.sh"

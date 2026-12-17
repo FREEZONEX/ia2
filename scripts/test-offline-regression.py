@@ -150,6 +150,14 @@ class RegressionRunnerTest(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         directory, report = self.summary()
         self.assertEqual(report["env"]["IA2_BROWSER_EVIDENCE_DIR"], str(directory / "browser"))
+        commands = {step["name"]: step["argv"] for step in report["steps"]}
+        release = commands["release"]
+        if sys.platform == "darwin":
+            config_index = release.index("--config")
+            self.assertEqual(release[config_index + 1], ".cargo/macos-release.toml")
+        else:
+            self.assertNotIn("--config", release)
+        self.assertNotIn("--config", commands["debug-server"])
         calls = self.calls.read_text().splitlines()
         self.assertEqual(calls[-7:], [
             "pnpm --filter @cs/web test",

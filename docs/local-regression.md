@@ -29,6 +29,23 @@ The workbench opens two project pickers and delays the response to the first
 window's Open request. It checks the selected project's URL and language
 service and verifies that the second window stays in the picker.
 
+Run `python3 -B scripts/test-macos-link.py` after changing release link flags.
+It checks that the default Cargo config works without an executable wrapper.
+On macOS it compares signed launcher builds across output paths of different
+lengths for default stripping, `strip=symbols`, and direct Apple `ld`.
+It also checks the launcher's dSYM for profile, `RUSTFLAGS`,
+`CARGO_ENCODED_RUSTFLAGS`, and `cargo rustc` debug overrides.
+
+The offline gate loads `.cargo/macos-release.toml` for its release build on
+macOS. Use that config when building reproducible macOS binaries directly with
+Cargo. It loads `.cargo/ia2-rustc.sh` to inspect the final compiler options and
+strip the debug map at link time for the four release executables. The wrapper
+uses `-S` with Apple `ld` and `-Wl,-S` with a C compiler driver. It forwards
+unrecognized custom linker settings unchanged. To keep debug information,
+override both the debug level and the workspace's `strip = "debuginfo"` with
+`CARGO_PROFILE_RELEASE_DEBUG=2 CARGO_PROFILE_RELEASE_STRIP=none`.
+The macOS release config requires its own `rustc-workspace-wrapper` setting.
+
 Use `--suite native` to build all four release binaries, run real HTTP and CLI
 scenarios and exercise the instrumented scan host. The acceptance script
 uses a temporary HOME, an empty project list and loopback ports assigned by
@@ -182,8 +199,16 @@ missing, repeated or unrecognized write invalidates the sample.
 
 Use a clean checkout of the release commit. Build the Web IDE once after
 generating its bindings. Set `IA2_BUILD_COMMIT` to the full commit ID when
-building the four Rust executables on each target. Use `cargo build --release
---locked -p server -p ia2-runtime -p ia2-cli -p lsp-launcher`. Stage the tested
+building the four Rust executables on each target. On macOS, build with
+the release linker config.
+
+```sh
+cargo build --release --locked --config .cargo/macos-release.toml \
+  -p server -p ia2-runtime -p ia2-cli -p lsp-launcher
+```
+
+On Linux, use `cargo build --release --locked -p server -p ia2-runtime -p ia2-cli
+-p lsp-launcher`. Stage the tested
 executables in `target/bundles/<target>/bin/` for `darwin-arm64`, `linux-arm64`
 and `linux-x86_64`.
 
