@@ -204,7 +204,9 @@ projects open, the demo listener stays off and edits survive a restart.
 To rebuild, use a clean checkout of the Windows commit recorded in `BUILD.json`.
 The Windows supplement was built after the original v0.4.0 tag. The ZIP
 records the exact source revision, as does `bin\ia2-runtime.exe --version`.
-The original Unix downloads and checksums are unchanged.
+The original Unix downloads and checksums are unchanged. Revision 2
+uses a distinct folder and filename ending in `-r2`. The `archive_revision`
+in `BUILD.json` identifies the revised package.
 
 Use a native x64 MSVC Rust toolchain, Visual Studio C++ Build Tools, Python
 3.11 or newer and the locked Web dependencies. The following PowerShell
@@ -228,7 +230,7 @@ $bin = New-Item -ItemType Directory -Force target\bundles\windows-x86_64\bin
 "server", "cs", "ia2-runtime", "lsp-launcher" | ForEach-Object {
     Copy-Item "target\x86_64-pc-windows-msvc\release\$_.exe" $bin -ErrorAction Stop
 }
-python -X utf8 scripts/release/package.py target/bundles target/windows-assets --target windows-x86_64
+python -X utf8 scripts/release/package.py target/bundles target/windows-assets --target windows-x86_64 --revision 2
 if ($LASTEXITCODE) { throw "Packaging failed" }
 $zip = Get-Item target\windows-assets\*.zip
 Expand-Archive -LiteralPath $zip.FullName -DestinationPath target\unpacked -ErrorAction Stop
@@ -238,7 +240,9 @@ if ($LASTEXITCODE) { throw "Windows acceptance failed" }
 
 To check an existing download, use the [Windows verification
 instructions](releases/v0.4.0-windows.md) and a freshly extracted ZIP.
-The later verification scripts also work with the original Windows build.
+The first Windows archive predates the ST input fixes. Use its original
+[verification checkout](https://github.com/FREEZONEX/ia2/tree/f7d3f9b96b6f82b983521b3c59c4ed65036ce17f)
+when reproducing those earlier checks.
 
 The verification script requires installed browser channels and the
 workspace's Playwright Core. It defaults to Edge. It checks the extracted
@@ -254,6 +258,12 @@ after program replacement, and cross-file navigation. It follows a
 fault through ST, LD, FBD and SFC and checks that editing the source
 invalidates the old location. The standalone HMI checks distinct
 instances with similar names while values change.
+A separate private ST copy starts with a UTF-8 BOM, non-ASCII characters
+and CRLF line endings. The browser follows a first-line diagnostic,
+cancels a composition, commits Chinese and Japanese text, saves and
+reopens the file. The check compares every byte with the expected source.
+This uses browser input events and does not operate a physical keyboard
+or test a specific Windows input method.
 The Modbus editor checks include a read-only save, draft recovery and a
 second reader holding the old file open during the retry.
 The loopback peer applies a two-register FC16 write and holds its reply

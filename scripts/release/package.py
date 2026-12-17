@@ -101,7 +101,12 @@ def main():
     parser.add_argument("--web", type=Path, default=ROOT / "apps/web/dist")
     parser.add_argument("--target", choices=(*UNIX_TARGETS, WINDOWS), action="append",
                         help="package only this platform (repeatable, default: all Unix targets)")
+    parser.add_argument("--revision", type=int, default=1,
+                        help="separate corrected archives under the same release (e.g. 2 adds -r2)")
     args = parser.parse_args()
+    if args.revision < 1:
+        parser.error("--revision must be positive")
+    revision = f"-r{args.revision}" if args.revision > 1 else ""
     if git("status", "--porcelain", "--untracked-files=normal"):
         raise SystemExit("Package from a clean checkout.")
     version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
@@ -119,7 +124,8 @@ def main():
             for name in ("README.md", "start-local.sh", "scripts/install-skill.sh"):
                 del files[name]
             guide = (ROOT / "scripts/release/windows.md").read_text(encoding="utf-8")
-            files["README.txt"] = guide.replace("{commit}", commit).replace("\n", "\r\n").encode("utf-8-sig")
+            guide = guide.replace("{commit}", commit).replace("{revision}", revision.replace("-", " "))
+            files["README.txt"] = guide.replace("\n", "\r\n").encode("utf-8-sig")
         for name in PROGRAMS:
             path = args.build / target / "bin" / (name + suffix)
             data = path.read_bytes()
@@ -130,8 +136,10 @@ def main():
             raise SystemExit(f"{target} runtime does not contain the expected IA2_BUILD_COMMIT")
         identity = dict(name="IA2", version=version, target=target, commit=commit,
                         cargo_lock_sha256=digest((ROOT / "Cargo.lock").read_bytes()))
+        if revision:
+            identity["archive_revision"] = args.revision
         files["BUILD.json"] = (json.dumps(identity, indent=2) + "\n").encode()
-        folder = f"ia2-v{version}-{target}-web"
+        folder = f"ia2-v{version}-{target}-web{revision}"
         extension = "zip" if target == WINDOWS else "tar.gz"
         path = args.out / f"{folder}.{extension}"
         pack(path, folder, files, timestamp)

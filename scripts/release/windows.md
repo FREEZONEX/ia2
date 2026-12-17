@@ -1,4 +1,4 @@
-IA2 v0.4.0    Windows x64
+IA2 v0.4.0    Windows x64{revision}
 中文 / English / 日本語
 
 中文
