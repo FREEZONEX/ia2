@@ -291,7 +291,12 @@ to reach tuning and return. It checks that the pinned name leaves the
 register area visible when the operator edits an offset.
 The separate WebKit monitor layout check includes a 390 px viewport.
 It clicks the stale input filter while Pause and Step are visible, verifies
-the names in the table and restores the full list.
+the names in the table and restores the full list. It also checks that
+a startup alarm fits, the count is visible and the acknowledgement button
+references the correct message.
+Offline validation rejects two devices using `COM21` and `\\.\com21`
+while keeping `COM22` and distinct Unix paths separate. This check
+leaves the project stopped and opens no serial port.
 The Modbus editor checks include a read-only save, draft recovery and a
 second reader holding the old file open during the retry. On the six-channel
 project, the test tries Ctrl+S with a reserved unit ID, zero-width scale,

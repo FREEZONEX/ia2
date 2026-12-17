@@ -47,6 +47,7 @@ try {
   browser = await webkit.launch({ headless: true, downloadsPath: resolve(temporary, 'downloads') })
   for (const width of widths) {
     let running = false
+    const alarms = []
     const page = await browser.newPage({ viewport: { width, height: 1000 }, colorScheme: 'dark' })
     page.setDefaultTimeout(10_000)
     page.on('pageerror', error => errors.push(error.message))
@@ -65,7 +66,7 @@ try {
         '/api/projects': [{ name: tree.name, path: tree.path, is_last_opened: true }],
         '/api/iomap': tree.iomap, '/api/tasks': tree.tasks,
         '/api/runtime/status': { running, mode: running ? { kind: 'running' } : null, forces: [], device_health: [], watchdog_tripped: false, last_error: null },
-        '/api/runtime/alarms': [], '/api/runtime/history': { series: [] },
+        '/api/runtime/alarms': alarms, '/api/runtime/history': { series: [] },
         '/api/agent/status': { active: false, session: null, heartbeat: null },
         '/api/library': [], '/api/hmi': [],
       }
@@ -230,6 +231,25 @@ try {
     if (!scrolling.lastColumnVisible || (scrolling.content > scrolling.viewport + 1 && scrolling.scrolled === 0)) {
       throw new Error('All columns must remain reachable by scrolling the Monitor pane')
     }
+    const message = "Device 'feed' — Modbus startup failed before the first poll completed"
+    alarms.push({ id: '__device/feed', variable: 'device:feed', message, severity: 'high',
+      active: true, acked: false, count: 1, raised_at_us: 1_000_000, value_at_raise: 0 })
+    const alarm = monitor.getByText(message, { exact: true })
+    await alarm.scrollIntoViewIfNeeded()
+    if (!await alarm.evaluate(node => node.scrollWidth <= node.clientWidth + 1)) {
+      throw new Error('The alarm cause is truncated')
+    }
+    const ack = monitor.getByRole('button', { name: 'ack', exact: true })
+    const causeId = await alarm.getAttribute('id')
+    if (!causeId || await ack.getAttribute('aria-describedby') !== causeId) {
+      throw new Error('The acknowledgement button must identify the alarm')
+    }
+    const counter = monitor.getByTitle('1 standing alarm', { exact: true })
+    if (!await counter.evaluate(node => {
+      const box = node.getBoundingClientRect()
+      return [box.left + 2, box.right - 2].every(x => node.contains(document.elementFromPoint(x, box.y + box.height / 2)))
+    })) throw new Error('The monitor toolbar clips the alarm count')
+
     measurements.push({ viewport: width, frames: frames.length, deltas, scrolling, inputChecks,
       stable: deltas.every(column => column.xDelta < 0.1 && column.widthDelta < 0.1) })
     await page.close()

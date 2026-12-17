@@ -1,5 +1,6 @@
 import { deviceProblems } from "@/lib/device-health"
 import {
+  AlertCircle,
   ChevronDown,
   ChevronUp,
   Maximize2,
@@ -14,7 +15,7 @@ import {
   X,
 } from "@/components/ui/icons"
 import { outputLatchMessage, projectRuntimeError } from "@/lib/output-latch"
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
@@ -411,6 +412,7 @@ export function MonitorPane({
   )
 
   const alarmCount = standingCount(alarms)
+  const alarmLabel = alarmCount === 1 ? "standing alarm" : "standing alarms"
   const alarmError = alarmAckError || alarmPollError
   const error =
     [
@@ -426,24 +428,26 @@ export function MonitorPane({
       .join(". ") || null
 
   return (
-    <section aria-label="Monitor" className="flex h-full min-h-0 min-w-0 flex-col bg-background">
+    <section aria-label="Monitor" className="@container/monitor flex h-full min-h-0 min-w-0 flex-col bg-background">
       <div className="shrink-0">
         <PaneHeader
           compact={!focused}
           title={focused ? "Runtime monitor" : "Monitor"}
           meta={
             <>
+              {alarmCount > 0 && (
+                <span className="inline-flex shrink-0 items-center text-destructive" title={alarmCount + " " + alarmLabel}>
+                  <AlertCircle aria-hidden="true" className="mr-1 hidden size-3.5 @max-[40rem]/monitor:block" />
+                  {alarmCount}
+                  <span className="ml-1 @max-[40rem]/monitor:sr-only"> {alarmLabel}</span>
+                </span>
+              )}
               {otherProject
                 ? <span className="truncate text-warn">Running in {otherProject}</span>
                 : <RunningPill running={running} isRunning={isRunning} instances={differentRun ? undefined : live?.instances} />}
               {mode && mode !== "running" && (
                 <span className="text-xs text-warn">
                   {mode === "step" ? "Stepping" : "Paused"}
-                </span>
-              )}
-              {alarmCount > 0 && (
-                <span className="text-destructive">
-                  {alarmCount} standing {alarmCount === 1 ? "alarm" : "alarms"}
                 </span>
               )}
               {collapsed && error && (
@@ -466,7 +470,10 @@ export function MonitorPane({
                 )}
               {lastSnapshot && (
                 <span className="whitespace-nowrap font-mono text-xs tabular-nums text-muted-foreground">
-                  {faultTrace ? "Last published scan" : stale ? "Last scan" : "scan"} #{Number(lastSnapshot.scan_count)}
+                  <span className={alarmCount ? "@max-[26rem]/monitor:sr-only" : undefined}>
+                    {faultTrace ? "Last published scan" : stale ? "Last scan" : "scan"}{" "}
+                  </span>
+                  #{Number(lastSnapshot.scan_count)}
                 </span>
               )}
               {onFocus && (
@@ -746,7 +753,7 @@ function RunningPill({
   if (running.kind === "isolated") {
     return (
       <Tag color="highlight" title={`Running ${running.program} from ${running.filePath}`}>
-        <span className="font-mono">{running.program}</span>
+        <span className="truncate font-mono">{running.program}</span>
       </Tag>
     )
   }
@@ -767,13 +774,13 @@ function RunningPill({
             : "tasks.toml has no PROGRAM bindings"
         }
       >
-        <span className="font-mono">{label}</span>
+        <span className="truncate font-mono">{label}</span>
       </Tag>
     )
   }
   return (
     <Tag color="muted" title={`Attached to edge ${running.edge}`}>
-      <span className="font-mono">{running.edge}</span>
+      <span className="truncate font-mono">{running.edge}</span>
       <span className="opacity-60">remote</span>
     </Tag>
   )
@@ -840,7 +847,7 @@ function Tag({
     <span
       title={title}
       className={cn(
-        "inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 font-medium normal-case tracking-normal",
+        "inline-flex min-w-0 items-center gap-1.5 rounded px-1.5 py-0.5 font-medium normal-case tracking-normal",
         color === "highlight"
           ? "bg-highlight/15 text-highlight"
           : "border border-border bg-muted/50 text-muted-foreground",
@@ -1290,17 +1297,28 @@ function AlarmRow({
   onAck: (id: string) => void
   disabled: boolean
 }) {
+  const messageId = useId()
   const standing = alarmStanding(a)
   const tone = ALARM_TONE_CLS[severityTone(a.severity, standing)]
   return (
-    <li className={cn("flex min-h-9 items-center gap-3 px-4 py-1 text-xs", !standing && "opacity-60")}>
+    <li
+      className={cn(
+        "flex min-h-9 items-center gap-x-3 gap-y-1 px-4 py-1 text-xs",
+        "@max-[38rem]/monitor:flex-wrap @max-[38rem]/monitor:py-2",
+        !standing && "opacity-60",
+      )}
+    >
       <span className={cn("shrink-0 rounded px-1 py-px font-mono text-xs", tone.chip)}>
         {a.severity}
       </span>
-      <span className={cn("min-w-0 flex-1 truncate", tone.text)} title={`${a.variable} — ${a.message}`}>
+      <span
+        id={messageId}
+        className={cn("min-w-0 flex-1 wrap-anywhere @max-[38rem]/monitor:order-last @max-[38rem]/monitor:basis-full", tone.text)}
+        title={`${a.variable} — ${a.message}`}
+      >
         {a.message}
       </span>
-      <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground" title="raised at">
+      <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground @max-[38rem]/monitor:ml-auto" title="raised at">
         {a.count === 0 ? "Never raised" : fmtAlarmClock(a.raised_at_us)}
       </span>
       <span
@@ -1318,6 +1336,7 @@ function AlarmRow({
         <button
           type="button"
           onClick={() => onAck(a.id)}
+          aria-describedby={messageId}
           disabled={disabled}
           className="shrink-0 rounded border border-border bg-card px-1.5 py-px font-mono text-xs text-muted-foreground hover:text-foreground"
           title="Acknowledge"
