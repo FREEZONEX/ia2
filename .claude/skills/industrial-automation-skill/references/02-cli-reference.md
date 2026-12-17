@@ -677,7 +677,8 @@ Set `$env:IA2_SERVER` to that URL in PowerShell and run `.\bin\cs.exe ls project
 Do not assume port 3001. A nonempty `IA2_HOME` on the server anchors `~`
 and relative paths, with new projects in `projects/` and settings in `config/`.
 The Windows launcher sets this to its own `state/`. Use Windows paths such
-as `D:\PLC\demo` or `~\projects\demo` on a Windows server.
+as `D:\PLC\demo` or `~\projects\demo` on a Windows server. Open and browse also accept the surrounding
+double quotes from the File Explorer **Copy as path** command.
 
 The IDE resolves the project root when opening it. A different directory
 with the same name, or the same directory under a different name, returns

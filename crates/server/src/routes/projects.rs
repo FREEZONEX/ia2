@@ -348,6 +348,14 @@ fn resolve_user_path(raw: &str) -> PathBuf {
     // env-var path would make tilde/relative paths silently fail to
     // resolve there.
     let trimmed = raw.trim();
+    // Explorer's “Copy as path” includes a pair of quotes. Double quotes
+    // are valid filename characters on Unix, so strip them only on Windows.
+    #[cfg(windows)]
+    let trimmed = trimmed
+        .strip_prefix('"')
+        .and_then(|path| path.strip_suffix('"'))
+        .filter(|path| !path.is_empty())
+        .unwrap_or(trimmed);
     if let Some(rest) = trimmed.strip_prefix('~') {
         // `~`, `~/x`, or `~x` (treat `~x` as `~/x` — nobody means a
         // different user's home in this dialog).

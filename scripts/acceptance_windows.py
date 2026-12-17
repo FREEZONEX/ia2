@@ -68,7 +68,7 @@ def portable(bundle):
             assert again.strip() == f"http://{addr}/"
             for invalid in ("aux.txt", "LPT1", "bad|name", "folder."):
                 call("/api/projects", {"name": invalid}, expect=400)
-            for path in (r"~\projects\native_writes", target.as_posix()):
+            for path in (r"~\projects\native_writes", target.as_posix(), f'  "{target}"  '):
                 assert call("/api/fs/browse?path=" + quote(path, safe=""))["is_project"]
                 info = call("/api/projects/open", {"path": path})
                 assert Path(info["path"]) == target
