@@ -37,7 +37,7 @@ import {
   useDeviceDraft,
   type DeviceEditorProps,
 } from "./deviceEditorShared"
-import { modbusProblem } from "./modbusValidation"
+import { modbusProblem, type ChannelField } from "./modbusValidation"
 import { ModbusProbe, ModbusTelemetry } from "./ModbusReadout"
 import { isRegister, modbusReadOnly, registerWidth } from "./ioWiring"
 
@@ -53,7 +53,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
   const [demoAddr, setDemoAddr] = useState("")
   const [channelQuery, setChannelQuery] = useState("")
   const [pageIndex, setPageIndex] = useState(0)
-  const [editing, setEditing] = useState<number | null>(null)
+  const [results, setResults] = useState<{ channels: ModbusChannel[]; indices: number[] }>()
   const channelsRef = useRef<HTMLElement>(null)
 
   // Discover the server's built-in demo Modbus TCP slave address once.
@@ -74,6 +74,18 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
   const update = (patch: Partial<typeof draft>) =>
     setDraft({ ...draft, ...patch } as Device)
 
+  // Keep the current search results together through edits, including Tab and
+  // pointer transitions. A reload supplies a new channel array.
+  const query = channelQuery.trim().toLowerCase()
+  const filtered = results?.channels === draft.channels
+    ? results.indices
+    : draft.channels.reduce<number[]>((indices, ch, i) => {
+        if (!query || `${ch.name} ${ch.kind} ${ch.address} ${ch.data_type}`.toLowerCase().includes(query)) {
+          indices.push(i)
+        }
+        return indices
+      }, [])
+
   const setChannel = (idx: number, patch: Partial<ModbusChannel>) => {
     const next = [...draft.channels]
     const merged: ModbusChannel = { ...next[idx], ...patch }
@@ -88,19 +100,41 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
     }
     if (!isRegister(merged.kind) || registerWidth(merged) > 1) delete merged.bit
     next[idx] = merged
+    if (query) setResults({ channels: next, indices: filtered })
     update({ channels: next })
   }
 
-  const appendChannels = (added: ModbusChannel[]) => {
-    const first = draft.channels.length
+  const showChannel = (index: number, field: ChannelField = "name") => {
     setChannelQuery("")
-    setPageIndex(Math.floor(first / PAGE_SIZE))
-    update({ channels: [...draft.channels, ...added] })
+    setResults(undefined)
+    setPageIndex(Math.floor(index / PAGE_SIZE))
+    if (field !== "name" && field !== "offset") setExpandedRow(index)
     requestAnimationFrame(() => {
-      const input = channelsRef.current?.querySelector<HTMLInputElement>(`[data-channel-index="${first}"]`)
-      input?.focus()
+      const section = channelsRef.current
+      const target = `[data-channel-row="${index}"] input[data-channel-field="${field}"]`
+      const input = section?.querySelector<HTMLInputElement>(`${target}[aria-invalid="true"]`)
+        ?? section?.querySelector<HTMLInputElement>(target)
+        ?? section?.querySelector<HTMLInputElement>(`[data-channel-index="${index}"]`)
+      input?.focus({ preventScroll: true })
       input?.select()
+      input?.scrollIntoView({ block: "nearest", inline: "nearest" })
     })
+  }
+
+  const toggleTuning = (index: number) => {
+    if (expandedRow === index) {
+      setExpandedRow(null)
+      return
+    }
+    setExpandedRow(index)
+    requestAnimationFrame(() => {
+      channelsRef.current?.querySelector(".ia2-channel-tuning")?.scrollIntoView({ block: "nearest", inline: "nearest" })
+    })
+  }
+
+  const appendChannels = (added: ModbusChannel[]) => {
+    update({ channels: [...draft.channels, ...added] })
+    showChannel(draft.channels.length)
   }
 
   const addChannel = () => {
@@ -122,7 +156,12 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
   const removeChannel = (idx: number) => {
     if (expandedRow === idx) setExpandedRow(null)
     else if (expandedRow != null && expandedRow > idx) setExpandedRow(expandedRow - 1)
-    update({ channels: draft.channels.filter((_, i) => i !== idx) })
+    const channels = draft.channels.filter((_, i) => i !== idx)
+    if (query) {
+      const indices = filtered.filter((i) => i !== idx).map((i) => i > idx ? i - 1 : i)
+      setResults({ channels, indices })
+    }
+    update({ channels })
   }
 
   const applyDemoPreset = () => {
@@ -139,10 +178,6 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
     })
   }
 
-  const query = channelQuery.trim().toLowerCase()
-  const filtered = draft.channels.map((ch, i) => ({ ch, i })).filter(({ ch, i }) =>
-    !query || i === editing || `${ch.name} ${ch.kind} ${ch.address} ${ch.data_type}`.toLowerCase().includes(query),
-  )
   const lastPage = Math.max(0, Math.ceil(filtered.length / PAGE_SIZE) - 1)
   const page = Math.min(lastPage, pageIndex)
   const start = page * PAGE_SIZE
@@ -161,6 +196,8 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
       if (!window.confirm(`This change will leave ${application}.${variable} without a usable link to ${channel}. Save anyway?`)) return
     }
     await save(onSave)
+    // A newer keystroke while saving owns its own set of matches.
+    setResults((current) => current?.channels === draft.channels ? undefined : current)
   }
   const minPoll = draft.transport.kind === "rtu" ? 10 : 5
   const modiconSuspect = draft.channels.some(
@@ -176,7 +213,13 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
         onSave={saveChanges}
         reload={reload}
         conflict={conflict}
-        validation={validation}
+        validation={validation?.message}
+        validationActions={validation?.channels?.map((index) => (
+          <Button key={index} size="xs" variant="outline" aria-label={`Show channel ${index + 1}`}
+            onClick={() => showChannel(index, validation.field)}>
+            Channel {index + 1}
+          </Button>
+        ))}
       />
 
       <div className="min-h-0 flex-1 space-y-6 overflow-auto p-4">
@@ -306,7 +349,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
           </div>
         </section>
 
-        <section ref={channelsRef}>
+        <section ref={channelsRef} className="ia2-modbus-channels">
           <SectionHeader
             title={`Channels · ${draft.channels.length}`}
             action={
@@ -314,6 +357,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
                 <Input type="search" aria-label="Filter channels" placeholder="Name, address or type"
                   className="h-8 w-48 text-xs" value={channelQuery} onChange={(e) => {
                     setChannelQuery(e.target.value)
+                    setResults(undefined)
                     setPageIndex(0)
                   }} />
                 {lastPage > 0 && (
@@ -360,7 +404,15 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
           ) : visibleChannels.length === 0 ? (
             <EmptyBox>No matching channels.</EmptyBox>
           ) : (
-            <div className="min-w-0 overflow-x-auto">
+            <div
+              className="ia2-channel-scroll min-w-0 overflow-x-auto"
+              onFocus={(event) => {
+                // Browsers can leave a tab stop partially clipped at the edge.
+                if (event.currentTarget.contains(event.target) && event.target.matches(":focus-visible")) {
+                  event.target.scrollIntoView({ block: "nearest", inline: "nearest" })
+                }
+              }}
+            >
               <table className="ia2-table w-full min-w-[860px]">
                 <thead className="text-xs text-muted-foreground">
                   <tr className="border-b border-border">
@@ -391,7 +443,8 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
                   </tr>
                 </thead>
                 <tbody>
-                  {visibleChannels.map(({ ch, i }) => {
+                  {visibleChannels.map((i) => {
+                    const ch = draft.channels[i]
                     const isReg = isRegister(ch.kind)
                     const is32 = registerWidth(ch) === 2
                     const isReadOnlyKind =
@@ -408,17 +461,18 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
                       )
                     }
                     const expanded = expandedRow === i
+                    const problem = validation?.channels?.includes(i) ? validation.field : undefined
                     return (
                       <Fragment key={i}>
-                        <tr className="border-b border-border align-top last:border-0">
+                        <tr data-channel-row={i} className="border-b border-border align-top last:border-0">
                           <td className="px-2 py-1.5">
                             <Input
                               aria-label={`Channel name ${i + 1}`}
                               data-channel-index={i}
+                              data-channel-field="name"
+                              aria-invalid={problem === "name" || undefined}
                               value={ch.name}
                               title={ch.name}
-                              onFocus={() => setEditing(i)}
-                              onBlur={() => setEditing(null)}
                               onChange={(e) => setChannel(i, { name: e.target.value })}
                               className="h-8 w-40 font-mono text-[13px]"
                             />
@@ -440,13 +494,13 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
                           <td className="px-2 py-1.5">
                             <Input
                               type="number"
-                              aria-invalid={!Number.isInteger(ch.address) || ch.address < 0 || ch.address + registerWidth(ch) > 65536 || undefined}
+                              data-channel-field="offset"
+                              aria-invalid={problem === "offset" || !Number.isInteger(ch.address) ||
+                                ch.address < 0 || ch.address + registerWidth(ch) > 65536 || undefined}
                               min={0}
                               max={is32 ? 65534 : 65535}
                               aria-label={`Offset for ${ch.name}`}
                               value={Number.isFinite(ch.address) ? ch.address : ""}
-                              onFocus={() => setEditing(i)}
-                              onBlur={() => setEditing(null)}
                               onChange={(e) => setChannel(i, { address: e.currentTarget.valueAsNumber })}
                               className="h-8 w-[84px] px-2 font-mono text-[13px]"
                             />
@@ -496,7 +550,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
                           <td className="px-2 py-1.5">
                             <button
                               type="button"
-                              onClick={() => setExpandedRow(expanded ? null : i)}
+                              onClick={() => toggleTuning(i)}
                               className={cn(
                                 "inline-flex h-8 items-center gap-1 whitespace-nowrap rounded border px-2 font-mono text-xs transition-colors",
                                 badges.length > 0 || expanded
@@ -528,7 +582,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
                           </td>
                         </tr>
                         {expanded && (
-                          <tr className="border-b border-border bg-secondary/25">
+                          <tr data-channel-row={i} className="border-b border-border bg-secondary/25">
                             <td colSpan={9} className="px-4 py-3">
                               <ChannelTuningRow
                                 channel={ch}
@@ -578,7 +632,7 @@ function ChannelTuningRow({
   }
 
   return (
-    <div className="space-y-3 text-xs">
+    <div className="ia2-channel-tuning space-y-3 text-xs">
       <div className="flex flex-wrap items-start gap-x-6 gap-y-3">
         {isReg && (
           <div className="space-y-1.5">
@@ -601,28 +655,28 @@ function ChannelTuningRow({
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-muted-foreground">raw</span>
                 <NumberCell strict
-                  aria-label="Raw minimum" step="any"
+                  data-channel-field="raw" aria-label="Raw minimum" step="any"
                   value={channel.scale.raw_min}
                   onChange={(n) => onChange({ scale: { ...channel.scale!, raw_min: n } })}
                   className="h-7 w-24 font-mono text-xs"
                 />
                 <span>..</span>
                 <NumberCell strict
-                  aria-label="Raw maximum" step="any"
+                  data-channel-field="raw" aria-label="Raw maximum" step="any"
                   value={channel.scale.raw_max}
                   onChange={(n) => onChange({ scale: { ...channel.scale!, raw_max: n } })}
                   className="h-7 w-24 font-mono text-xs"
                 />
                 <span className="text-muted-foreground">→ eng</span>
                 <NumberCell strict
-                  aria-label="Engineering minimum" step="any"
+                  data-channel-field="engineering" aria-label="Engineering minimum" step="any"
                   value={channel.scale.eng_min}
                   onChange={(n) => onChange({ scale: { ...channel.scale!, eng_min: n } })}
                   className="h-7 w-20 font-mono text-xs"
                 />
                 <span>..</span>
                 <NumberCell strict
-                  aria-label="Engineering maximum" step="any"
+                  data-channel-field="engineering" aria-label="Engineering maximum" step="any"
                   value={channel.scale.eng_max}
                   onChange={(n) => onChange({ scale: { ...channel.scale!, eng_max: n } })}
                   className="h-7 w-20 font-mono text-xs"
@@ -657,7 +711,7 @@ function ChannelTuningRow({
               <NumberCell strict
                 min={0}
                 max={15}
-                aria-label="Packed register bit"
+                data-channel-field="bit" aria-label="Packed register bit"
                 value={channel.bit}
                 onChange={(n) => onChange({ bit: n })}
                 className="h-7 w-20 font-mono text-xs"
@@ -671,7 +725,7 @@ function ChannelTuningRow({
             <span className="block text-muted-foreground">Write deadband</span>
             <NumberCell strict
               min={0}
-              aria-label="Write deadband" step="any"
+              data-channel-field="deadband" aria-label="Write deadband" step="any"
               value={channel.deadband ?? 0}
               onChange={(n) => onChange({ deadband: n === 0 ? undefined : n })}
               className="h-7 w-24 font-mono text-xs"
@@ -700,7 +754,7 @@ function ChannelTuningRow({
               />
               {channel.failsafe?.mode === "value" && (
                 <NumberCell strict
-                  aria-label="Custom safe value" step="any"
+                  data-channel-field="failsafe" aria-label="Custom safe value" step="any"
                   value={channel.failsafe.value}
                   onChange={(n) => setFailsafe("value", n)}
                   className="h-7 w-24 font-mono text-xs"

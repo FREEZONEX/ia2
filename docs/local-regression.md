@@ -67,9 +67,13 @@ write across the bank boundary. On Linux it also drives the serial adapter
 over a private PTY at 9600 and 115200 baud. A PTY cannot verify electrical
 timing or transceiver direction. The `release` suite also uses WebKit to
 change a range while its response is delayed, navigate with unsaved
-changes, and keep typing while a device reload or save is pending.
+changes, and keep a filtered row visible while editing during a save.
+The filter refreshes after the last edit is saved.
 A [browser check](../apps/web/scripts/check-modbus-tuning.mjs) also edits six mapped channels in the IDE.
-The IDE and edge then run that saved project in turn. The peer checks
+It renames a filtered row, uses Tab and Tune, jumps from duplicate-name
+and overlapping-output errors to the affected fields, and checks that
+only the corrected configuration is saved. The IDE and edge then run that
+saved project in turn. The peer checks
 reversed and clamped scaling, a float spanning offsets 65534–65535 in
 DCBA order echoed as BADC, and a masked write that preserves adjacent bits.
 Run just the wire checks after building the binaries with

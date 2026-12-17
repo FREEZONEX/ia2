@@ -133,10 +133,20 @@ try {
   await page.getByText(/form changed while loading/).waitFor()
   assert.equal(await offset.inputValue(), '25')
   await commit()
+  const filter = field('Filter channels')
+  await filter.fill('25')
   await offset.fill('26')
   await delay('/api/devices/loop', 'PUT', () => save.click(), () => offset.fill('27'))
-  await commit()
+  // The acknowledgement for 26 must leave the later edit visible.
+  await page.getByText('Saving…', { exact: true }).waitFor({ state: 'hidden' })
   assert.equal(await offset.inputValue(), '27')
+  await commit()
+  await page.getByText('No matching channels.', { exact: true }).waitFor()
+  await filter.clear()
+  assert.equal(await offset.inputValue(), '27')
+  const saved = await page.request.get(origin + '/api/devices/loop')
+  assert.equal(saved.status(), 200)
+  assert.equal((await saved.json()).channels[0].address, 27)
   if (process.platform === 'win32') {
     // Only the fresh project just created by acceptance_modbus.py.
     const dir = join(process.env.IA2_ACCEPTANCE_HOME, 'Documents/IA2/observer/devices')
