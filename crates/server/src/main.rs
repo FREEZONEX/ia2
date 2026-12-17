@@ -16,6 +16,8 @@ mod operation_routes;
 mod routes;
 mod runtime_routes;
 mod state;
+#[cfg(windows)]
+mod windows;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -91,12 +93,24 @@ struct Cli {
     /// no authentication, so a page on any other origin could drive it.
     #[arg(long = "allow-origin", value_name = "ORIGIN")]
     allow_origin: Vec<String>,
+
+    #[cfg(windows)]
+    #[arg(skip)]
+    desktop: Option<std::fs::File>,
+}
+
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    #[cfg(windows)]
+    let Some(cli) = windows::configure(cli)?
+    else {
+        return Ok(());
+    };
+    serve(cli)
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
-
+async fn serve(cli: Cli) -> anyhow::Result<()> {
     let (console, _drain) = ia2_http::console::start(std::io::stderr())?;
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -475,7 +489,7 @@ async fn main() -> anyhow::Result<()> {
         .with_state(state);
 
     let shutdown = ia2_http::shutdown_signal()?;
-    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    let listener = ia2_http::bind(bind_addr).await?;
     let local = listener.local_addr()?;
     if !demo_addr.is_empty() {
         if let Err(e) = state_for_shutdown.start_demo(&demo_addr).await {
@@ -487,6 +501,10 @@ async fn main() -> anyhow::Result<()> {
         Ok("1") => println!("IA2_LISTEN_ADDR={local}"),
         Ok("url") => println!("http://{local}/"),
         _ => {}
+    }
+    #[cfg(windows)]
+    if let Some(desktop) = &cli.desktop {
+        windows::ready(desktop, local)?;
     }
     tracing::info!(addr = %local, "server listening");
     // Agent-activity watchdog: every 500 ms, check whether the last

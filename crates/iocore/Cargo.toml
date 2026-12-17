@@ -19,3 +19,6 @@ rustix = { version = "1.1", features = ["thread", "time"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 mach2 = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_Threading"] }

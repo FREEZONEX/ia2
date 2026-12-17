@@ -107,6 +107,12 @@ returns **412 Precondition Failed** without writing; re-read the document
 and reapply the edit. Weak `If-Match` tags never authorize a write.
 `If-None-Match: *` allows creation only when the backing file is absent.
 
+On Windows a sharing reader can keep reading the previous bytes after a
+save. If Windows refuses replacement because the destination is locked
+or read-only, document `PUT` returns **409**. Keep the working copy,
+resolve the file access problem and retry with the same version. A `412`
+still requires re-reading the document.
+
 Manifest and document reads require regular files. The project store
 accepts up to 16 MiB per document on disk, counting actual bytes read.
 The same byte budget and a 4,096-file ceiling apply independently to the
@@ -344,11 +350,11 @@ are unsupported.
 | `GET` | `/health` | Liveness. Returns `HealthStatus`. `console_dropped` counts diagnostic events dropped by the process console writer. `demo_modbus_addr` is the bound address of this server’s running demo listener, including the assigned port for `127.0.0.1:0`. It is empty when disabled, unavailable or stopped. | Convenience root path |
 | `GET` | `/api/health` | Same as `/health` under the `/api` namespace | For agents that scope to `/api` |
 | `GET` | `/api/projects` | List discoverable projects. Returns `ProjectListing[]`. | |
-| `POST` | `/api/projects` | Create a new project with `CreateProjectRequest`. | Conflicting template files or an existing manifest return `409`. Exact defaults can be reused after an interruption. The manifest is published last. |
-| `POST` | `/api/projects/open` | Open an existing project with `OpenProjectRequest { path }`. | The response uses the canonical root. A conflicting open name or directory returns `409`. |
+| `POST` | `/api/projects` | Create a new project with `CreateProjectRequest`. Windows rejects reserved file names, trailing dots and spaces, and invalid path characters with 400. | Conflicting template files or an existing manifest return `409`. Exact defaults can be reused after an interruption. The manifest is published last. |
+| `POST` | `/api/projects/open` | Open an existing project with `OpenProjectRequest { path }`. | The response uses the canonical root. Ordinary Windows paths use Explorer notation. A conflicting open name or directory returns `409`. |
 | `POST` | `/api/projects/close` | Close the selected project. | Also stops its run. Closing the last one persists an empty selection for the next startup. |
 | `GET` | `/api/projects/open-list` | Every project the server currently has open + which is the active fallback. Returns `OpenProjectsList`. | Multi-window IDE picker |
-| `GET` | `/api/fs/browse?path=` | List the sub-directories of `path` (default `~/Documents/IA2`) for the Open-project folder picker — directories only, dotfiles hidden, each flagged `is_project` (has a `project.toml`). Returns `FsListing`. | A browser has no native OS folder dialog |
+| `GET` | `/api/fs/browse?path=` | List the sub-directories of `path` (default projects directory). As for project open, relative paths and `~` start at the server home. A nonempty `IA2_HOME` overrides that home and places projects under `projects/` and settings under `config/`. The portable Windows launcher sets it to `state/` beside the executable. Returns directories for the Open-project folder picker, dotfiles hidden, each flagged `is_project` (has a `project.toml`). Returns `FsListing`. | A browser has no native OS folder dialog |
 | `GET` | `/api/project` | Returns `ProjectTree` (applications, devices, edges, iomap, tasks, folder lists). | With no active project, an unscoped request returns 409. An explicit project that is no longer open returns 400. |
 | `POST` | `/api/project/migrate-tasks` | One-shot migrate inline-CONFIGURATION blocks in POU files into `tasks.toml`. Idempotent. Returns `MigrationResponse`. | Legacy projects only |
 | `POST` | `/api/project/validate` | Compile and statically validate the I/O map without starting devices. Returns `Vec<CheckDiagnostic>` (empty = ok). Recognizes configured EtherCAT gear routes: seven read/write parameters and two read-only feedback channels; unknown names, feedback writes, gear/PDO name collisions on referenced devices, and an Output mapping onto the PDO bytes an in-cycle gear engine writes each scan are errors (collisions previously surfaced only when the device connected; the engine-owned bytes were previously accepted and then silently discarded every cycle). Unreferenced devices still need connect-time validation. | Pre-flight check before Run/Deploy |
@@ -508,6 +514,10 @@ TCP and 10 ms for RTU. Zero disables `output_refresh_ms`. Use
 `slave_id` 1–247 for RTU and gateways. Direct TCP also accepts 0 and 255.
 The RTU driver waits at least 3.5 character times through 19,200 baud and
 1.75 ms above that, or a longer `inter_frame_delay_ms` when configured.
+The IDE can save a Linux target's `transport.rs485` setting on Windows.
+A Windows host refuses to open a local port with this setting. A probe
+returns `ok: false` with the reason. Omit the setting for an adapter
+that handles direction automatically.
 
 Channel offsets are zero-based. A 32-bit value occupies two consecutive
 registers. The last offset must fit in 0–65535. Readback aliases may

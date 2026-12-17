@@ -6,6 +6,26 @@ for online debugging against it.
 Run `ia2-runtime --version` to inspect the version and embedded source
 commit offline. It exits without opening a project or contacting a device.
 
+## Windows host
+
+The portable ZIP starts a local IDE on an ephemeral loopback port. The
+console prints the address. Launching `IA2.exe` without arguments reuses
+that server for the same folder. Closing a tab leaves it running. Stop the
+project and use Ctrl+C in the console for an orderly shutdown. Forced process
+termination cannot complete a final RETAIN save or output confirmation.
+
+Quit IA2 before copying the whole `state` directory to a new extraction.
+Startup restores projects under `state` relative to the new location.
+External projects retain their absolute paths. Restoring the open tabs
+does not start any controller.
+
+The Windows bundle includes `bin/ia2-runtime.exe` for local operation.
+The Linux deployment flow still requires a **Linux** runtime built for the
+edge CPU. Do not upload the Windows executable as the Linux service.
+Use `nic = "_sim"` for EtherCAT on Windows. A physical NIC is rejected.
+Modbus TCP was exercised on loopback. A Windows serial adapter, RS-485 bus
+and hardware timing require separate validation.
+
 ## What this is
 
 The IDE has three top-level concepts:
@@ -981,7 +1001,11 @@ the wait through `EVFILT_USER` on macOS and the same futex on Linux.
 The next scheduled deadline remains unchanged. Pausing leaves the same
 interruptible timer in charge of pulse expiry and queued commands. These
 wakeups do not execute a program or consume a debug step.
-Neither path spins. Linux inherits the caller's scheduling priority by default.
+Windows uses an interruptible [high-resolution waitable timer](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-createwaitabletimerexw)
+with a relative due time computed from the monotonic deadline. The
+simulated EtherCAT cycle has its own timer. IA2 does not change the global
+Windows clock resolution. These waits do not spin and provide no hard
+real-time guarantee. Linux inherits the caller's scheduling priority by default.
 With ordinary scheduling a failed native wait logs a warning and uses
 a fallback. Explicit Linux timer priority and Mach budget requests require
 the native timer. A failed wait then faults the run.

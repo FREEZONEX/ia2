@@ -74,9 +74,7 @@ impl Lease {
             }
         }
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        File::open(parent)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| format!("archive parent sync: {e}"))?;
+        project::sync_directory(parent).map_err(|e| format!("archive parent sync: {e}"))?;
         let hash = digest(bytes);
         let path = dir.join(format!("{hash}.json"));
         preserve(&path, bytes)?;
@@ -85,9 +83,7 @@ impl Lease {
         if !note.exists() {
             preserve(&note, &metadata)?;
         }
-        File::open(&dir)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| format!("archive directory sync: {e}"))?;
+        project::sync_directory(&dir).map_err(|e| format!("archive directory sync: {e}"))?;
         Ok(path.to_string_lossy().into_owned())
     }
     pub fn save(
@@ -138,9 +134,7 @@ fn create_durable_dirs(path: &Path) -> Result<(), String> {
     } else {
         parent
     };
-    File::open(sync_parent)
-        .and_then(|f| f.sync_all())
-        .map_err(|e| format!("state directory creation sync: {e}"))
+    project::sync_directory(sync_parent).map_err(|e| format!("state directory creation sync: {e}"))
 }
 
 fn preserve(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -149,7 +143,12 @@ fn preserve(path: &Path, bytes: &[u8]) -> Result<(), String> {
         if read_checkpoint(path).map_err(|e| e.to_string())? != bytes {
             return Err("archive name exists with different bytes; original preserved".into());
         }
-        return File::open(path)
+        // FlushFileBuffers requires a writable handle on Windows.
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        options.write(true);
+        return project::open_regular(path, &mut options)
             .and_then(|f| f.sync_all())
             .map_err(|e| e.to_string());
     }

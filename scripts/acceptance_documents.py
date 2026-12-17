@@ -324,12 +324,18 @@ def assets(server, edge):
                 (ide, web / "assets/late.js", "/assets/late.js", 404),
             ):
                 path.unlink(missing_ok=True)
-                os.mkfifo(path)
-                fetch(client, route, refused)
-                path.unlink()
-                path.symlink_to(js)
-                fetch(client, route, refused)
-                path.unlink()
+                if hasattr(os, "mkfifo"):
+                    os.mkfifo(path)
+                    fetch(client, route, refused)
+                    path.unlink()
+                    path.symlink_to(js)
+                    fetch(client, route, refused)
+                    path.unlink()
+                else:
+                    # A directory is not a file. No Developer Mode needed.
+                    path.mkdir()
+                    fetch(client, route, refused)
+                    path.rmdir()
                 path.write_bytes(b"updated")
                 if fetch(client, route, 200)[0] != b"updated":
                     raise RuntimeError("asset did not recover")

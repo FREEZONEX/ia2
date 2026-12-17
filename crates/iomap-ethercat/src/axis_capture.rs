@@ -159,7 +159,9 @@ pub(crate) struct Attempt<'a> {
     mapping: &'a Mapping,
 }
 
+#[cfg(any(unix, test))]
 impl Attempt<'_> {
+    #[cfg(unix)]
     pub(crate) fn slave(self) -> usize {
         usize::from(self.mapping.slave)
     }
@@ -187,7 +189,9 @@ impl Attempt<'_> {
             error_code: u16::from_le_bytes(self.raw(bytes, ERROR)?),
         })
     }
+}
 
+impl Attempt<'_> {
     pub(crate) fn sim_pdo(
         self,
         read: impl Fn(&str) -> Option<ChannelValue>,
@@ -210,6 +214,13 @@ impl Attempt<'_> {
     }
 }
 
+#[cfg_attr(
+    not(any(unix, test)),
+    expect(
+        dead_code,
+        reason = "only the physical bus can time out or fail an exchange"
+    )
+)]
 pub(crate) enum Reply {
     Received {
         dc_ns: u64,

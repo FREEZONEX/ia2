@@ -1,11 +1,12 @@
 // Exercise the installed WebSocket bridge and its private stdio child.
 // Send a burst of edits and requests, so a stale answer cannot pass by timing.
 import assert from 'node:assert/strict'
+import { deferred } from './acceptance-browser.mjs'
 
 // An exception in a later WebSocket callback escapes the initial
 // evaluate() promise. Report that exception before a protocol timeout.
 async function runSession(page, script, input) {
-  const error = Promise.withResolvers()
+  const error = deferred()
   page.once('pageerror', error.reject)
   try {
     return await Promise.race([page.evaluate(script, input), error.promise])

@@ -471,6 +471,14 @@ async fn establish(
             Ok(tcp::attach_slave(stream, Slave(slave_id)))
         }
         ModbusTransport::Rtu(p) => {
+            // A Windows engineering station can edit a Linux deployment
+            // without accidentally driving its local port in another mode.
+            #[cfg(windows)]
+            if p.rs485.is_some() {
+                return Err(IoError::Connect(
+                    "transport.rs485 requires Linux RTS direction control. Windows did not open the port. For an auto-direction adapter, set RS485 direction to Off.".into(),
+                ));
+            }
             let builder = tokio_serial::new(p.serial_device.trim(), p.baud_rate)
                 .data_bits(match p.data_bits {
                     ModbusDataBits::Five => SerialDataBits::Five,
@@ -494,6 +502,7 @@ async fn establish(
                     device = p.serial_device
                 ))
             })?;
+            #[cfg(not(windows))]
             if let Some(rs485) = &p.rs485 {
                 #[cfg(target_os = "linux")]
                 apply_rs485_linux(&stream, rs485).map_err(|e| {
@@ -618,6 +627,11 @@ fn annotate_rtu_connect_failure(transport: &ModbusTransport, err: IoError) -> Io
         || msg.contains("CRC")
         || msg.contains("Broken pipe");
     if rtu_without_rs485 && symptom {
+        #[cfg(windows)]
+        return IoError::Transport(format!(
+            "{msg} — the RTU port opened but there was no valid reply. Check baud, parity, slave ID and wiring. Windows needs an auto-direction adapter or driver support. The transport.rs485 setting for RTS-gated adapters requires Linux."
+        ));
+        #[cfg(not(windows))]
         return IoError::Transport(format!(
             "{msg} — the RTU port opened but no valid response came back. If your USB-485 \
              adapter is RTS-gated (its transmitter is driven by RTS/DE), the master never \

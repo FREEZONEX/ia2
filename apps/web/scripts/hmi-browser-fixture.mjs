@@ -1,6 +1,7 @@
 // Loopback services for the shared HMI journey. The gateway changes only SSE;
 // document edits, status, writes, readback, and static assets use the real binaries.
 import assert from 'node:assert/strict'
+import { deferred } from './acceptance-browser.mjs'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { createServer, request } from 'node:http'
@@ -125,8 +126,8 @@ export async function streamGateway(upstream, entry, resources) {
     // Hold actual running-status replies across an observable UI/feed change.
     holdStatus() {
       assert.equal(heldStatus, null, 'Only one status hold can be active')
-      const { promise: captured, resolve: acknowledge } = Promise.withResolvers()
-      const { promise: released, resolve: release } = Promise.withResolvers()
+      const { promise: captured, resolve: acknowledge } = deferred()
+      const { promise: released, resolve: release } = deferred()
       const statusRequests = []
       heldStatus = { statusRequests, acknowledge, released }
       return {

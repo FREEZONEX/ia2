@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::fsutil::{move_new, temporary_file, Staged};
+use crate::fsutil::{move_new, sync_directory, temporary_file, Staged};
 use crate::library_permissions;
 use crate::store::{
     validate_single_segment, LIBRARY_SLUG_PREFIX, MAX_SOURCE_BYTES, MAX_SOURCE_FILES,
@@ -1050,25 +1050,13 @@ fn write_image(mut file: File, bytes: &[u8], mode: u32) -> io::Result<File> {
 }
 
 fn private_directory(path: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        fs::DirBuilder::new().mode(0o700).create(path)
     }
-    builder.create(path)
-}
-
-fn sync_directory(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    return File::open(path)?.sync_all();
-    // This platform's standard File API provides file sync, but no
-    // portable directory sync. The journal still handles process exit.
     #[cfg(not(unix))]
-    {
-        let _ = path;
-        Ok(())
-    }
+    fs::create_dir(path)
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {

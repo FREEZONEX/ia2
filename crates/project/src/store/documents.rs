@@ -356,6 +356,15 @@ impl ProjectStore {
             {
                 Err(StoreError::DocumentChanged)
             }
+            #[cfg(windows)]
+            Err(e) if e.kind() == ErrorKind::PermissionDenied
+                || e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32) =>
+            {
+                Err(StoreError::ProjectConflict(format!(
+                    "Could not save {}. Check folder permissions, read-only attributes and open files. {e}",
+                    crate::display_path(&path)
+                )))
+            }
             Err(e) => Err(e.into()),
             Ok(_) => Ok(DocumentVersion::new(path, Some(bytes))),
         }

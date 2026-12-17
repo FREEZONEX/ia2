@@ -64,7 +64,7 @@ station IDs 1–247 for serial and gateway traffic. Direct TCP also accepts
 
 - `serial_device`: macOS `/dev/cu.usbserial-*`, Linux `/dev/ttyUSB0`, Windows `COM3`.
 - `data_bits` `five|six|seven|eight` (def `eight`) · `stop_bits` `one|two` (def `one`) · `parity` `none|even|odd` (def `none`). Defaults are 8-N-1, so `{ "kind":"rtu", "serial_device":"…", "baud_rate":9600 }` suffices.
-- `rs485` (optional, **Linux only**): half-duplex direction control (`TIOCSRS485`) for RTS-gated USB-485 adapters — add it when the port opens but every request times out with baud/parity/slave/wiring correct. Shape `{ "rts_on_send": true, "rx_during_tx": false, "delay_rts_before_send_ms": 0, "delay_rts_after_send_ms": 0 }`; omit for auto-direction adapters. Still silent after enabling → suspect the adapter itself.
+- `rs485` (optional, **Linux only**): half-duplex direction control (`TIOCSRS485`) for RTS-gated USB-485 adapters — add it when the port opens but every request times out with baud/parity/slave/wiring correct. Shape `{ "rts_on_send": true, "rx_during_tx": false, "delay_rts_before_send_ms": 0, "delay_rts_after_send_ms": 0 }`; omit for auto-direction adapters. Windows can edit this option for a Linux target. A Windows local run or probe refuses to open a port with this option enabled. Still silent after enabling → suspect the adapter itself.
 
 ### Channel `kind`
 | kind | Modbus fn | read | write |
@@ -153,7 +153,7 @@ distinct outputs.
 }
 ```
 
-- `nic`: `"_sim"` (or `""`) → in-memory simulator, runs anywhere (macOS/CI). A real name (`"eth0"`) → real `ethercrab` master, **Linux + `CAP_NET_RAW` only**.
+- `nic`: `"_sim"` (or `""`) → in-memory simulator, including on Windows. The Windows build rejects physical EtherCAT NICs. A real name (`"eth0"`) → real `ethercrab` master, **Linux + `CAP_NET_RAW` only**.
 - `dc_sync` (def `"off"`): `"off"` = free-run (IO couplers). `"sync0"` = SYNC0 pulse at `cycle_us` — **servo drives (SV660N) need it to reach OP** or SAFE-OP→OP times out. `slaves[].dc_sync` overrides per-SubDevice for mixed buses (bus `"off"`, servo `"sync0"`); the bus goes DC if *any* slave is `"sync0"`, and `"off"` slaves free-run inside it.
 - `dc_static_sync_iterations` (def `0`): init-time drift compensation (FRMW burst). `0` is right for short buses; on a non-RT host one lost frame aborts init with `Timeout(Pdu)`. Raise to `1000`–`10000` on long DC buses.
 - `slaves[].init_sdo`: CoE writes applied in **PRE-OP on every connect**, in order, before PDO mapping — how non-persisting drives get set each power-up (SV660N needs `0x6060 = 8`; PDO remap goes here too). Each entry `{ index, sub_index, value, bits (8|16|32) }`, decimal (`24672` = `0x6060`). A failed write aborts init.

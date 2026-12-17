@@ -14,7 +14,7 @@ pub mod telemetry;
 
 pub use guard::*;
 pub use gzip::Coding;
-pub use lifecycle::{serve_until, shutdown_signal};
+pub use lifecycle::{bind, serve_until, shutdown_signal};
 
 /// Only named projections cross the SSH proxy. Older clients and
 /// invocations without an explicit view keep the complete debug status.

@@ -1,14 +1,16 @@
 // Drive an actual IDE served by acceptance_modbus.py. Delay real responses to
 // check which edit owns the result when the user keeps typing.
 import assert from 'node:assert/strict'
-import { webkit } from 'playwright-core'
+import { chmod, open, readFile, readdir, stat } from 'node:fs/promises'
+import { join } from 'node:path'
+import { deferred, launchBrowser } from './acceptance-browser.mjs'
 
 const origin = process.env.SRV
 assert.equal(process.env.IA2_ACCEPTANCE_WEB, '1')
 assert.equal(process.env.HOME, process.env.IA2_ACCEPTANCE_HOME)
 assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/)
 const errors = []
-const browser = await webkit.launch()
+const browser = await launchBrowser()
 
 try {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } })
@@ -29,17 +31,18 @@ try {
   const port = field('Port')
   const offset = field('Offset for feed')
   const channels = () => page.locator('[data-channel-index]').evaluateAll(inputs => inputs.map(x => x.value))
-  async function commit() {
+  async function commit(shortcut = false) {
     const reply = page.waitForResponse(r => r.url().endsWith('/api/devices/loop') && r.request().method() === 'PUT')
-    await save.click()
+    if (shortcut) await page.keyboard.press('Control+s')
+    else await save.click()
     assert.equal((await reply).status(), 200)
     await page.waitForFunction(() => [...document.querySelectorAll('button')].some(
       b => b.textContent.trim() === 'Test & Probe' && !b.disabled))
     assert(await save.isDisabled())
   }
   async function delay(path, method, action, edit) {
-    const fetched = Promise.withResolvers()
-    const resume = Promise.withResolvers()
+    const fetched = deferred()
+    const resume = deferred()
     const pattern = origin + path
     const handler = async route => {
       if (route.request().method() !== method) return route.fallback()
@@ -76,10 +79,15 @@ try {
   await id.fill('255')
   await button('RTU (serial)').click()
   assert(await save.isDisabled())
+  await page.getByLabel(/^Slave ID/).fill('17')
+  await field('Serial device').fill('COM21')
+  await button('TCP').click()
+  await button('RTU (serial)').click()
+  assert.equal(await field('Serial device').inputValue(), 'COM21')
   await button('TCP').click()
   assert.equal(await port.inputValue(), original)
   await id.fill('255')
-  await commit()
+  await commit(true)
 
   await button('Test & Probe').click()
   await probe.getByText('1/1 read').waitFor()
@@ -129,8 +137,40 @@ try {
   await delay('/api/devices/loop', 'PUT', () => save.click(), () => offset.fill('27'))
   await commit()
   assert.equal(await offset.inputValue(), '27')
+  if (process.platform === 'win32') {
+    // Only the fresh project just created by acceptance_modbus.py.
+    const dir = join(process.env.IA2_ACCEPTANCE_HOME, 'Documents/IA2/observer/devices')
+    const config = join(dir, 'loop.toml')
+    const before = await readFile(config)
+    const { mode } = await stat(config)
+    await offset.fill('28')
+    try {
+      await chmod(config, 0o444)
+      const reply = page.waitForResponse(r => r.url().endsWith('/api/devices/loop') && r.request().method() === 'PUT')
+      await page.keyboard.press('Control+s')
+      assert.equal((await reply).status(), 409)
+      await page.getByText(/Could not save/).first().waitFor()
+      assert.equal(await offset.inputValue(), '28')
+      assert(await save.isEnabled())
+      assert.deepEqual(await readFile(config), before)
+      assert.deepEqual(await readdir(dir), ['loop.toml'])
+    } finally {
+      await chmod(config, mode)
+    }
+    // Reproduce a reader that opens the device during a save. Its handle
+    // must still see the old bytes while the path names the new version.
+    const reader = await open(config, 'r')
+    try {
+      await commit(true)
+      assert.deepEqual(await reader.readFile(), before)
+      assert.notDeepEqual(await readFile(config), before)
+    } finally {
+      await reader.close()
+    }
+    console.log('Modbus kept the draft and retried the save with an active reader.')
+  }
   assert.deepEqual(errors, [])
-  console.log('Modbus WebKit passed (range, late replies, draft navigation, edits during save)')
+  console.log('Modbus passed (range, late replies, draft navigation, edits during save)')
 } finally {
   await browser.close()
 }

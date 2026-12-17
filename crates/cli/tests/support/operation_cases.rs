@@ -44,6 +44,7 @@ fn until(mut poll: impl FnMut() -> Option<Value>) -> Value {
 struct Run<'a> {
     server: &'a TestServer,
     target: Value,
+    renew_every: Duration,
 }
 
 impl<'a> Run<'a> {
@@ -52,11 +53,46 @@ impl<'a> Run<'a> {
             .args(["--project", "operation_smoke", "run"])
             .assert()
             .success();
-        let target = until(|| {
+        let view = until(|| {
             let status = Self::get(server, GROUP);
-            (status["fresh"] == true).then(|| status["target"].clone())
+            (status["fresh"] == true).then_some(status)
         });
-        Self { server, target }
+        Self {
+            server,
+            target: view["target"].clone(),
+            renew_every: Duration::from_millis(view["lease_ms"].as_u64().unwrap() / 3),
+        }
+    }
+
+    // Match the operator panel's renewals. Starting a sequence of CLI
+    // processes on a busy Windows host can itself outlast a control lease.
+    // Stop and join before a handoff or the deliberate expiry under test.
+    fn renew_until_stopped(&self, lease: &str) -> impl FnOnce() {
+        let url = format!("{}{API}", self.server.base);
+        let body = json!({"target": self.target, "command": {"action":"renew", "lease":lease}});
+        let interval = self.renew_every;
+        let (stop, receiver) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let client = ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(2))
+                .build();
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                receiver.recv_timeout(interval)
+            {
+                client
+                    .post(&url)
+                    .set("X-IA2-Project", "operation_smoke")
+                    .set("X-IA2-Origin", "cs")
+                    .send_json(&body)
+                    .unwrap()
+                    .into_json::<Value>()
+                    .unwrap();
+            }
+        });
+        move || {
+            drop(stop);
+            worker.join().unwrap();
+        }
     }
 
     fn get(server: &TestServer, path: &str) -> Value {
@@ -187,6 +223,7 @@ fn operation_api_preserves_versions_across_rejection_handoff_start_and_stop() {
     let alice = id(1);
     let bob = id(2);
     run.command(json!({"action":"acquire","lease":alice,"owner":"Alice"}), 0);
+    let stop_alice = run.renew_until_stopped(&alice);
     assert_eq!(
         run.command(json!({"action":"acquire","lease":bob,"owner":"Bob"}), 2)["code"],
         "controller_busy"
@@ -245,10 +282,12 @@ fn operation_api_preserves_versions_across_rejection_handoff_start_and_stop() {
         "stale_check"
     );
 
+    stop_alice();
     run.command(
         json!({"action":"transfer","lease":alice,"next_lease":bob,"owner":"Bob"}),
         0,
     );
+    let stop_bob = run.renew_until_stopped(&bob);
     assert_eq!(
         run.command(json!({"action":"renew","lease":alice}), 2)["code"],
         "lease_required"
@@ -297,6 +336,7 @@ fn operation_api_preserves_versions_across_rejection_handoff_start_and_stop() {
     run.receipt(&id(21), "stop_confirmed");
     run.receipt(&id(20), "unknown");
     run.write("test_hold_commit", 0, 0);
+    stop_bob();
     assert_eq!(run.status()["plc"]["accepted_version"], version);
     assert_eq!(run.status()["armed"], false);
 }
@@ -322,6 +362,7 @@ fn operation_lease_expiration_and_missing_start_echo_have_distinct_receipts() {
     let lease = id(51);
     let acquire = json!({"action":"acquire","lease":lease,"owner":"Short-lived controller"});
     run.command(acquire.clone(), 0);
+    let stop_renewing = run.renew_until_stopped(&lease);
     let accepted = run.commit(
         &lease,
         &run.check(&lease, "22", "0.5", "1.8", 0),
@@ -329,6 +370,7 @@ fn operation_lease_expiration_and_missing_start_echo_have_distinct_receipts() {
         "accepted",
     );
     run.command(json!({"action":"start","lease":lease,"accepted_version":accepted["parameter_version"],"operation_id":id(53)}), 0);
+    stop_renewing();
     run.receipt(&id(53), "running");
     let drop = run.receipt(&id(53), "operator_stopped");
     assert_eq!(
@@ -349,6 +391,7 @@ fn operation_lease_expiration_and_missing_start_echo_have_distinct_receipts() {
         json!({"action":"acquire","lease":fresh,"owner":"Recovered controller"}),
         0,
     );
+    let stop_renewing = run.renew_until_stopped(&fresh);
     run.write("test_mute_start", 1, 0);
     let accepted = run.commit(
         &fresh,
@@ -368,6 +411,7 @@ fn operation_lease_expiration_and_missing_start_echo_have_distinct_receipts() {
         accepted["parameter_version"]
     );
 
+    stop_renewing();
     let restarted = Run::begin(&server);
     assert_ne!(restarted.target["instance"], run.target["instance"]);
     assert_eq!(

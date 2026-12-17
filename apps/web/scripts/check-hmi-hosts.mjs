@@ -6,22 +6,22 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { webkit } from 'playwright-core'
+import { browserName, browserPath, launchBrowser } from './acceptance-browser.mjs'
 import { startBackend, streamGateway } from './hmi-browser-fixture.mjs'
 
 const web = fileURLToPath(new URL('..', import.meta.url))
 const root = resolve(web, '../..')
 const dist = resolve(process.argv[2] ?? join(web, 'dist'))
 const binaries = resolve(process.env.CARGO_TARGET_DIR ?? join(root, 'target'), 'debug')
-const serverBinary = join(binaries, 'server')
-const runtimeBinary = join(binaries, 'ia2-runtime')
-assert.notEqual(process.platform, 'win32', 'Run this isolated-server check on macOS or Linux')
+const suffix = process.platform === 'win32' ? '.exe' : ''
+const serverBinary = resolve(process.argv[3] ?? join(binaries, 'server' + suffix))
+const runtimeBinary = resolve(process.argv[4] ?? join(binaries, 'ia2-runtime' + suffix))
 await Promise.all([access(serverBinary), access(runtimeBinary), access(join(dist, 'hmi.html'))])
 const sandbox = await mkdtemp(join(tmpdir(), 'ia2-hmi-hosts-'))
 const evidence = process.env.IA2_BROWSER_EVIDENCE_DIR && join(process.env.IA2_BROWSER_EVIDENCE_DIR, 'hmi-hosts')
 const profileDir = join(sandbox, 'profile')
 const resources = []
-const results = { browser: 'WebKit', executable: webkit.executablePath(), dist, entries: {} }
+const results = { browser: browserName, executable: browserPath, dist, entries: {} }
 const hash = bytes => createHash('sha256').update(bytes).digest('hex')
 const node = (page, id) => page.locator(`[data-hmi-id="${id}"]`)
 const button = (page, name) => page.getByRole('button', { name, exact: true })
@@ -597,7 +597,7 @@ try {
   const ide = await startBackend(serverBinary,
     ['--bind', '127.0.0.1:0', '--demo-modbus-addr', '', '--static-dir', dist],
     { cwd: profileDir, env: {
-      HOME: profileDir, XDG_CONFIG_HOME: config, IA2_LIBRARY_DIR: join(root, 'library'),
+      HOME: profileDir, IA2_HOME: process.platform === 'win32' ? profileDir : undefined, XDG_CONFIG_HOME: config, IA2_LIBRARY_DIR: join(root, 'library'),
       LSP_LAUNCHER: undefined,
     } }, resources)
   for (const path of [project, aux]) {
@@ -617,7 +617,7 @@ try {
   const panelGateway = await streamGateway(panel, 'panel', resources)
   const status = await readJson(panel + '/status')
   results.runtime = { buildCommit: status.build_commit, project: status.project }
-  browser = await webkit.launch()
+  browser = await launchBrowser()
   results.version = browser.version()
   log('browser', { version: results.version, executable: results.executable, ...results.runtime })
   await writeJourney(browser, 'panel', panel, panelGateway)

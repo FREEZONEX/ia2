@@ -76,6 +76,10 @@ POU/device/edge/HMI needs neither flag; its creation response protects its
 initial write. Config resources (`iomap`, `tasks`, `alarms`, `northbound`)
 always have a readable default, so capture their version first.
 
+On Windows, a **409 / exit 2** reporting a locked or read-only file means
+the save failed. Resolve the file access problem, keep the draft and retry
+with the same ETag.
+
 On **412 / exit 2**, re-read and reapply your edit; do not just fetch a newer
 ETag and retry the old body. `cs api` sends this guard only with an explicit `--if-match`.
 Use `--force` only for a deliberate full replacement, not to silence a
@@ -667,6 +671,13 @@ cs agent run --label "..." -- bash -c '...'    # REQUIRED wrapper for multi-step
 cs agent enter --label "..." / cs agent leave  # script-managed session variant
 ```
 
+
+The portable Windows ZIP starts with `IA2.exe` and prints a loopback URL.
+Set `$env:IA2_SERVER` to that URL in PowerShell and run `.\bin\cs.exe ls projects`.
+Do not assume port 3001. A nonempty `IA2_HOME` on the server anchors `~`
+and relative paths, with new projects in `projects/` and settings in `config/`.
+The Windows launcher sets this to its own `state/`. Use Windows paths such
+as `D:\PLC\demo` or `~\projects\demo` on a Windows server.
 
 The IDE resolves the project root when opening it. A different directory
 with the same name, or the same directory under a different name, returns

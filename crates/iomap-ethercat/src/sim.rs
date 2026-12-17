@@ -33,32 +33,74 @@ pub struct SimEthercat {
 /// Closing the only sender interrupts even a multi-minute cycle wait.
 /// Keep the handle until join, including if shutdown is cancelled.
 struct Worker {
-    stop: Option<mpsc::Sender<()>>,
+    stop: Option<Stop>,
     handle: JoinHandle<()>,
+}
+
+#[cfg(not(windows))]
+type Stop = mpsc::Sender<()>;
+
+#[cfg(windows)]
+struct Stop(mpsc::Sender<()>, iocore::realtime::TimerWake);
+
+#[cfg(windows)]
+impl Drop for Stop {
+    fn drop(&mut self) {
+        // Publish before waking so a receiver cannot miss the stop
+        // between leaving the timer wait and checking its channel.
+        let _ = self.0.send(());
+        let _ = self.1.wake();
+    }
+}
+
+struct CycleWait {
+    stop: mpsc::Receiver<()>,
+    #[cfg(windows)]
+    timer: iocore::realtime::DeadlineTimer,
+}
+
+impl CycleWait {
+    fn stopping(&mut self, deadline: Instant) -> bool {
+        // Windows recv_timeout alone can stretch a 2 ms gear cycle to a
+        // whole system tick. Share the interruptible scan timer instead.
+        #[cfg(windows)]
+        if let Err(error) = self.timer.wait(deadline) {
+            tracing::error!(%error, "simulated EtherCAT cycle timer failed");
+            return true;
+        }
+        !matches!(
+            self.stop
+                .recv_timeout(deadline.saturating_duration_since(Instant::now())),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        )
+    }
 }
 
 impl Worker {
     fn start(
         name: &'static str,
-        run: impl FnOnce(mpsc::Receiver<()>) + Send + 'static,
+        run: impl FnOnce(CycleWait) + Send + 'static,
     ) -> Result<Self, IoError> {
         let (stop, receiver) = mpsc::channel();
+        #[cfg(windows)]
+        let (timer, wake) = iocore::realtime::DeadlineTimer::open()
+            .map_err(|e| IoError::Connect(format!("cannot time {name}: {e}")))?;
+        #[cfg(windows)]
+        let stop = Stop(stop, wake);
+        let wait = CycleWait {
+            stop: receiver,
+            #[cfg(windows)]
+            timer,
+        };
         let handle = thread::Builder::new()
             .name(name.into())
-            .spawn(move || run(receiver))
+            .spawn(move || run(wait))
             .map_err(|e| IoError::Connect(format!("cannot start {name}: {e}")))?;
         Ok(Self {
             stop: Some(stop),
             handle,
         })
     }
-}
-
-fn stopping(stop: &mpsc::Receiver<()>, wait: Duration) -> bool {
-    !matches!(
-        stop.recv_timeout(wait),
-        Err(mpsc::RecvTimeoutError::Timeout)
-    )
 }
 
 /// A scan blocked in begin() must also wake if the clock unwinds.
@@ -72,6 +114,13 @@ impl Drop for Clock {
 
 impl SimEthercat {
     pub async fn connect(name: String, config: &EthercatConfig) -> Result<Self, IoError> {
+        #[cfg(not(unix))]
+        if !crate::is_sim_nic(&config.nic) {
+            return Err(IoError::Connect(
+                "physical EtherCAT is unavailable on this platform; use a Linux runtime for a real bus"
+                    .into(),
+            ));
+        }
         crate::cycle::validate(config)?;
         let (model, discovered) = Model::load(&name, config)?;
         let gears = model.has_followers();
@@ -89,9 +138,9 @@ impl SimEthercat {
             )?)
         } else if gears {
             let model = model.clone();
-            Some(Worker::start("ec-sim-gear", move |stop| loop {
+            Some(Worker::start("ec-sim-gear", move |mut wait| loop {
                 model.lock().tick();
-                if stopping(&stop, period) {
+                if wait.stopping(Instant::now() + period) {
                     break;
                 }
             })?)
@@ -157,7 +206,7 @@ fn start_clock(
             })
             .collect::<Vec<_>>()
     });
-    Worker::start("ec-sim-cycle", move |stop| {
+    Worker::start("ec-sim-cycle", move |mut wait| {
         let clock = Clock(clock);
         let clock = &clock.0;
         let session = capture.as_ref().and_then(|capture| {
@@ -196,7 +245,7 @@ fn start_clock(
                 session.finish(attempt, tx, Instant::now(), selected_ticket, command, reply);
             }
             clock.publish(image, deadline);
-            if stopping(&stop, deadline.saturating_duration_since(Instant::now())) {
+            if wait.stopping(deadline) {
                 break;
             }
         }

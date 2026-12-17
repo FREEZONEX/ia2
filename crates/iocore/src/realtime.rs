@@ -10,8 +10,12 @@ pub use darwin::{set_current_thread_precedence, DeadlineTimer, TimerWake};
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{DeadlineTimer, TimerWake};
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::{DeadlineTimer, TimerWake};
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod unsupported {
     use super::*;
     pub enum DeadlineTimer {}
@@ -36,7 +40,7 @@ mod unsupported {
         }
     }
 }
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub use unsupported::{DeadlineTimer, TimerWake};
 
 /// Set the calling thread's Linux timer slack to 1 ns (minimum coalescing).

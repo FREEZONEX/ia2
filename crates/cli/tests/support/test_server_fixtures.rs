@@ -347,6 +347,7 @@ fn real_server(sandbox: &Path, bind: SocketAddr) -> Command {
     cmd.args(["--bind", &bind.to_string(), "--demo-modbus-addr", ""])
         .env("IA2_PRINT_LISTEN_ADDR", "1")
         .env_remove("IA2_ALLOWED_ORIGINS")
+        .env_remove("IA2_HOME")
         .env("HOME", sandbox)
         .env("XDG_CONFIG_HOME", sandbox.join("config"))
         .current_dir(sandbox);

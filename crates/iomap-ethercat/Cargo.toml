@@ -8,8 +8,6 @@ publish.workspace = true
 [dependencies]
 tokio.workspace = true
 parking_lot.workspace = true
-ethercrab.workspace = true
-ethercrab-wire = "0.3"
 smol.workspace = true
 serde.workspace = true
 thiserror.workspace = true
@@ -19,6 +17,12 @@ async-trait.workspace = true
 iocore = { path = "../iocore" }
 project = { path = "../project" }
 esi = { path = "../esi" }
+
+# The physical worker uses EtherCrab's asynchronous Unix socket pump.
+# Windows simulations need neither the driver nor a packet capture DLL.
+[target.'cfg(unix)'.dependencies]
+ethercrab.workspace = true
+ethercrab-wire = "0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

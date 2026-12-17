@@ -116,7 +116,7 @@ def project(home, transport, channels, body, io="", *, programs=(("main", "Main"
 def running(host, *args, **kwargs):
     with private_home() as (home, env):
         path = project(home, *args, **kwargs)
-        edge = host.name == "ia2-runtime"
+        edge = host.stem == "ia2-runtime"
         cmd = [host, "--project-dir", path, "--state-dir", home / "state"] if edge else [host]
         with serving(cmd, env) as (addr, _), closing(HTTPConnection(addr, timeout=10)) as client:
             call = requests(client)

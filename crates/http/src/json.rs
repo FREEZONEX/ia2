@@ -143,12 +143,21 @@ async fn encode<T: serde::Serialize, E: IntoResponse>(
             Err(error) => return error.into_response(),
         };
         match serde_json::to_vec(&value) {
-            Ok(data) => (
-                headers,
-                [(header::CONTENT_TYPE, "application/json")],
-                leased(data, permit),
-            )
-                .into_response(),
+            Ok(data) => {
+                let bytes = leased(data, permit);
+                // Winsock can accept one write larger than SO_SNDBUF.
+                // Present bounded frames to the transport so a stalled
+                // reader retains its slot. Slices share the original lease.
+                const FRAME: usize = 64 * 1024;
+                if cfg!(windows) && bytes.len() > FRAME {
+                    let chunks = (0..bytes.len())
+                        .step_by(FRAME)
+                        .map(|i| bytes.slice(i..(i + FRAME).min(bytes.len())))
+                        .collect();
+                    return (headers, crate::gzip::json_parts(chunks)).into_response();
+                }
+                (headers, [(header::CONTENT_TYPE, "application/json")], bytes).into_response()
+            }
             Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
         }
     })

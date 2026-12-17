@@ -30,6 +30,7 @@ fn the_attach_forward_exits_on_bind_failure_and_targets_edge_loopback() {
 /// stdin, against a tmpdir INSTALL_DIR. macOS `mv` lacks GNU's
 /// `-Tf`, so the test PATH carries a tiny shim that emulates the
 /// one invocation shape the script uses (replace a symlink).
+#[cfg(unix)]
 fn run_deploy_script(
     install_dir: &std::path::Path,
     script: &InstallScript,
@@ -48,7 +49,6 @@ fn run_deploy_script(
         "#!/bin/bash\nif [ \"$1\" = \"-Tf\" ]; then rm -rf \"$3\"; exec /bin/mv \"$2\" \"$3\"; fi\nexec /bin/mv \"$@\"\n",
     )
     .unwrap();
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&mv, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -95,6 +95,7 @@ fn run_deploy_script(
     child.wait_with_output().unwrap()
 }
 
+#[cfg(unix)]
 #[test]
 fn deploy_script_extracts_swaps_symlink_and_prints_version() {
     let tmp = tempfile::tempdir().unwrap();
@@ -106,7 +107,6 @@ fn deploy_script_extracts_swaps_symlink_and_prints_version() {
     std::fs::create_dir_all(stage.join("myproj/pous")).unwrap();
     std::fs::write(stage.join("myproj/project.toml"), "name = \"myproj\"\n").unwrap();
     std::fs::write(stage.join("ia2-runtime"), "#!/bin/sh\nexit 0\n").unwrap();
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(
@@ -151,6 +151,7 @@ fn deploy_script_extracts_swaps_symlink_and_prints_version() {
 /// controllable: `systemctl is-enabled` succeeds only when the `enabled`
 /// marker exists, and any `restart` fails. `sudo -n <cmd>` just runs
 /// `<cmd>`, so the sudo path reaches the same shim.
+#[cfg(unix)]
 fn write_systemctl_shims(install_dir: &std::path::Path) {
     let shim = install_dir.join(".shim");
     std::fs::create_dir_all(&shim).unwrap();
@@ -175,7 +176,6 @@ fn write_systemctl_shims(install_dir: &std::path::Path) {
     // Force two deployments into the same timestamp: a rollback must
     // not point at a directory the failed deployment already overwrote.
     std::fs::write(shim.join("date"), "#!/bin/sh\necho 2026-09-17T00-00-00Z\n").unwrap();
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         for f in ["systemctl", "sudo", "date"] {
@@ -184,6 +184,7 @@ fn write_systemctl_shims(install_dir: &std::path::Path) {
     }
 }
 
+#[cfg(unix)]
 fn stage_project(tmp: &std::path::Path, marker: &str) -> std::path::PathBuf {
     let stage = tmp.join(format!("stage-{marker}"));
     std::fs::create_dir_all(stage.join("myproj")).unwrap();
@@ -193,7 +194,6 @@ fn stage_project(tmp: &std::path::Path, marker: &str) -> std::path::PathBuf {
     )
     .unwrap();
     std::fs::write(stage.join("ia2-runtime"), "#!/bin/sh\nexit 0\n").unwrap();
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(
@@ -210,6 +210,7 @@ fn stage_project(tmp: &std::path::Path, marker: &str) -> std::path::PathBuf {
 /// box had never successfully started — while the error told the operator
 /// "the edge still runs the previous version". Neither that process
 /// claim nor the next restart target was guaranteed.
+#[cfg(unix)]
 #[test]
 fn a_failed_restart_rolls_the_current_symlink_back() {
     let tmp = tempfile::tempdir().unwrap();
@@ -287,6 +288,7 @@ fn a_failed_restart_rolls_the_current_symlink_back() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn first_install_restart_failure_removes_unconfirmed_current() {
     let tmp = tempfile::tempdir().unwrap();
@@ -316,6 +318,7 @@ fn first_install_restart_failure_removes_unconfirmed_current() {
         .is_some());
 }
 
+#[cfg(unix)]
 #[test]
 fn deploy_script_fails_loudly_without_runtime_binary() {
     let tmp = tempfile::tempdir().unwrap();

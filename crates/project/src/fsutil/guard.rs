@@ -14,7 +14,11 @@ pub(crate) fn move_new(source: &Path, target: &Path) -> io::Result<()> {
         renameat_with(CWD, source, CWD, target, RenameFlags::NOREPLACE)?;
         Ok(())
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        move_windows(source, target, false)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         match fs::symlink_metadata(target) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(source, target),
@@ -22,6 +26,46 @@ pub(crate) fn move_new(source: &Path, target: &Path) -> io::Result<()> {
             Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
         }
     }
+}
+
+// Flush the file before this call. Windows cannot fsync a directory via
+// File::open. Ask for a write-through rename and never permit copy/delete
+// across volumes. Without REPLACE_EXISTING this is also an exclusive claim.
+#[cfg(windows)]
+fn move_windows(source: &Path, target: &Path, replace: bool) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    fn wide(path: &Path) -> io::Result<Vec<u16>> {
+        // Use an extended-length absolute parent, including when a staged
+        // version hash takes an otherwise short path beyond MAX_PATH.
+        let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let full = fs::canonicalize(parent)?.join(path.file_name().ok_or_else(invalid)?);
+        let mut units: Vec<u16> = full.as_os_str().encode_wide().collect();
+        if units.contains(&0) {
+            return Err(invalid());
+        }
+        units.push(0);
+        Ok(units)
+    }
+
+    let from = wide(source)?;
+    let to = wide(target)?;
+    let mut flags = MOVEFILE_WRITE_THROUGH;
+    if replace {
+        flags |= MOVEFILE_REPLACE_EXISTING;
+    }
+    // SAFETY: both paths are NUL-terminated and live until the call returns.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub enum AtomicGuard<'a> {
@@ -38,6 +82,8 @@ pub enum AtomicGuard<'a> {
 pub(crate) struct Staged {
     path: PathBuf,
     cleanup: bool,
+    #[cfg(windows)]
+    write_through: bool,
 }
 
 impl Drop for Staged {
@@ -55,7 +101,21 @@ impl Staged {
         Self {
             path,
             cleanup: true,
+            #[cfg(windows)]
+            write_through: true,
         }
+    }
+
+    pub(crate) fn sync_parent(self, dir: &Path) -> io::Result<()> {
+        #[cfg(windows)]
+        if !self.write_through {
+            return Err(io::Error::other(
+                "file replaced while open, directory write-through not confirmed",
+            ));
+        }
+        // On Unix this removes a verified, displaced file before fsync.
+        drop(self);
+        super::sync_directory(dir)
     }
 
     pub(crate) fn publish(
@@ -74,12 +134,32 @@ impl Staged {
     }
 
     fn replace(&mut self, target: &Path) -> io::Result<()> {
+        #[cfg(windows)]
+        if let Err(error) = move_windows(&self.path, target, true) {
+            if error.kind() != io::ErrorKind::PermissionDenied {
+                return Err(error);
+            }
+            // MoveFileExW fails even if a reader permits deletion. Rust
+            // falls back to FileRenameInfoEx, so the reader can finish with
+            // the old bytes. Never unlink the original, and never do this
+            // for a create-only move. The data was already flushed.
+            fs::rename(&self.path, target)?;
+            self.write_through = false;
+        }
+        #[cfg(not(windows))]
         fs::rename(&self.path, target)?;
         self.cleanup = false;
         Ok(())
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    fn create(&mut self, target: &Path) -> io::Result<()> {
+        move_new(&self.path, target)?;
+        self.cleanup = false;
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     fn create(&mut self, target: &Path) -> io::Result<()> {
         fs::hard_link(&self.path, target)
     }

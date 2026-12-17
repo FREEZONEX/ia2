@@ -7,8 +7,8 @@ use crate::state::AppState;
 use axum::extract::{Query, State};
 use axum::Json;
 use project::{
-    default_projects_dir, load_last_opened, save_last_opened, PouFile, ProjectListing,
-    ProjectManifest, ProjectStore, ProjectTree,
+    default_projects_dir, display_path, load_last_opened, save_last_opened, PouFile,
+    ProjectListing, ProjectManifest, ProjectStore, ProjectTree, WorkspacePaths,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -85,7 +85,7 @@ pub async fn fs_browse(Query(q): Query<BrowseQuery>) -> Result<Json<FsListing>, 
 fn browse(q: BrowseQuery) -> FsListing {
     let dir = match q.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(p) => {
-            let pb = PathBuf::from(p);
+            let pb = resolve_user_path(p);
             if pb.is_dir() {
                 pb
             } else {
@@ -95,10 +95,7 @@ fn browse(q: BrowseQuery) -> FsListing {
         None => default_projects_dir(),
     };
 
-    let parent = dir
-        .parent()
-        .map(|p| p.to_string_lossy().to_string())
-        .filter(|s| !s.is_empty());
+    let parent = dir.parent().map(display_path).filter(|s| !s.is_empty());
 
     let mut entries = Vec::new();
     if let Ok(rd) = fs::read_dir(&dir) {
@@ -114,7 +111,7 @@ fn browse(q: BrowseQuery) -> FsListing {
             let is_project = p.join("project.toml").is_file();
             entries.push(FsEntry {
                 name,
-                path: p.to_string_lossy().to_string(),
+                path: display_path(&p),
                 is_project,
             });
         }
@@ -128,7 +125,7 @@ fn browse(q: BrowseQuery) -> FsListing {
 
     FsListing {
         is_project: dir.join("project.toml").is_file(),
-        path: dir.to_string_lossy().to_string(),
+        path: display_path(&dir),
         parent,
         entries,
     }
@@ -158,7 +155,7 @@ pub async fn create_project(
             return Err(ApiError::Conflict(format!(
                 "project '{}' is already open at '{}'",
                 req.name,
-                existing.root().display()
+                display_path(existing.root())
             )));
         }
         let root = default_projects_dir().join(&req.name);
@@ -194,7 +191,7 @@ fn activate(
 ) -> Result<Json<ProjectInfo>, ApiError> {
     let info = ProjectInfo {
         name: store.name().into(),
-        path: store.root().display().to_string(),
+        path: display_path(store.root()),
     };
     let root = store.root().to_owned();
     let previous = state.projects.lock().documents(store.name());
@@ -275,7 +272,7 @@ pub async fn list_open_projects(State(state): State<AppState>) -> Json<OpenProje
         .iter()
         .map(|store| OpenProjectInfo {
             name: store.name().to_string(),
-            path: store.root().display().to_string(),
+            path: display_path(store.root()),
         })
         .collect();
     Json(OpenProjectsList { projects, active })
@@ -354,7 +351,7 @@ fn resolve_user_path(raw: &str) -> PathBuf {
     if let Some(rest) = trimmed.strip_prefix('~') {
         // `~`, `~/x`, or `~x` (treat `~x` as `~/x` — nobody means a
         // different user's home in this dialog).
-        let rest = rest.strip_prefix('/').unwrap_or(rest);
+        let rest = rest.trim_start_matches(std::path::is_separator);
         if let Some(home) = project::home_dir() {
             return home.join(rest);
         }
@@ -380,10 +377,11 @@ fn resolve_user_path(raw: &str) -> PathBuf {
 /// projects so the file travels with the user's workspace.
 pub fn save_open_projects(state: &AppState) {
     let path = open_projects_state_path();
+    let workspace = WorkspacePaths::current();
     let guard = state.projects.lock();
-    let paths: Vec<String> = guard
+    let paths = guard
         .iter()
-        .map(|store| store.root().display().to_string())
+        .map(|store| workspace.record(store.root()))
         .collect();
     let payload = OpenProjectsPersistence {
         paths,
@@ -425,12 +423,13 @@ pub fn load_open_projects(state: &AppState) -> bool {
             return true;
         }
     };
+    let workspace = WorkspacePaths::current();
     let mut guard = state.projects.lock();
-    for p in &payload.paths {
-        let opened =
-            ProjectStore::open_checked(PathBuf::from(p), |store| guard.check_identity(store));
+    for path in payload.paths {
+        let p = workspace.restore(path);
+        let opened = ProjectStore::open_checked(p.clone(), |store| guard.check_identity(store));
         if let Err(e) = opened.and_then(|store| guard.insert_and_activate(store)) {
-            tracing::warn!(path = %p, %e, "could not re-open project; skipping");
+            tracing::warn!(path = %p.display(), %e, "could not re-open project; skipping");
         }
     }
     if let Some(name) = payload.active {
@@ -449,7 +448,7 @@ fn open_projects_state_path() -> PathBuf {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct OpenProjectsPersistence {
-    paths: Vec<String>,
+    paths: Vec<PathBuf>,
     active: Option<String>,
 }
 
@@ -490,7 +489,7 @@ fn listing_for(path: &Path, last_opened: Option<&Path>) -> Option<ProjectListing
     let manifest: ProjectManifest = toml::from_str(&text).ok()?;
     Some(ProjectListing {
         name: manifest.name,
-        path: path.display().to_string(),
+        path: display_path(path),
         is_last_opened: last_opened == Some(path),
     })
 }

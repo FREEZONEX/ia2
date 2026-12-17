@@ -7,13 +7,13 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
-import { webkit } from 'playwright-core'
+import { launchBrowser } from './acceptance-browser.mjs'
 
 const web = fileURLToPath(new URL('..', import.meta.url))
 const root = resolve(web, '../..')
 const dist = resolve(process.argv[2] ?? join(web, 'dist'))
-const runtime = resolve(process.env.CARGO_TARGET_DIR ?? join(root, 'target'), 'debug',
-  process.platform === 'win32' ? 'ia2-runtime.exe' : 'ia2-runtime')
+const debug = join(process.env.CARGO_TARGET_DIR ?? join(root, 'target'), 'debug')
+const runtime = resolve(process.argv[3] ?? join(debug, process.platform === 'win32' ? 'ia2-runtime.exe' : 'ia2-runtime'))
 await Promise.all([access(runtime), access(join(dist, 'hmi.html'))])
 const dir = await mkdtemp(join(tmpdir(), 'ia2-operator-'))
 let child, closed, browser
@@ -44,8 +44,7 @@ try {
     if (address) { origin = 'http://' + address[1]; break }
   }
   assert.ok(origin, 'runtime did not publish its loopback address')
-  browser = await webkit.launch()
-  console.log(`WebKit ${browser.version()} (${webkit.executablePath()}) · ${runtime} · ${dist}`)
+  browser = await launchBrowser()
   const page = await browser.newPage({ viewport: { width: 800, height: 480 }, hasTouch: true })
   const writes = []
   page.on('request', request => {

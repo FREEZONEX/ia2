@@ -100,7 +100,7 @@ impl Scan<'_> {
                 tracing::warn!(%error,"failed to tighten scan timer slack; keeping kernel default");
             }
         }
-        if !clock.is_system() || !cfg!(any(target_os = "linux", target_os = "macos")) {
+        if !clock.is_system() || !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             return Ok(None);
         }
         match iocore::realtime::DeadlineTimer::open() {

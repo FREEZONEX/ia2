@@ -489,7 +489,8 @@ pub struct ModbusRtuParams {
 }
 
 /// Linux RS485 (`TIOCSRS485`) direction-control settings for an RTU port.
-/// Only applied on Linux; ignored (with a warning) elsewhere.
+/// Applied on Linux. Windows refuses a local connection requesting
+/// this mode before opening the port. Other hosts warn and ignore it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ModbusRs485 {

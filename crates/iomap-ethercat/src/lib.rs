@@ -19,16 +19,24 @@ mod axis_capture;
 mod bits;
 pub mod cam;
 mod cycle;
+#[cfg(unix)]
 mod cycle_timer;
 mod esi_map;
 pub mod gear;
+#[cfg(unix)]
 mod real;
+#[cfg(unix)]
 mod sdo;
 mod sim;
 mod validate;
 
+#[cfg(unix)]
 use async_trait::async_trait;
-use iocore::{ChannelValue, IoDevice, IoError};
+#[cfg(unix)]
+use iocore::IoError;
+#[cfg(any(unix, test))]
+use iocore::{ChannelValue, IoDevice};
+#[cfg(any(unix, test))]
 use project::EthercatConfig;
 
 /// Assemble a modular coupler's channel list from its ESI XML + detected
@@ -62,15 +70,23 @@ pub struct SlaveDiscovery {
     pub product_id: u32,
 }
 
+/// SimEthercat::connect checks the NIC before constructing the model.
+/// A real NIC request must never silently fall back to simulated I/O.
+#[cfg(not(unix))]
+pub use sim::SimEthercat as EthercatDevice;
+
 /// Public façade — internally an enum so the bridge / runtime see one
 /// type regardless of mode.
+#[cfg(unix)]
 pub struct EthercatDevice(Inner);
 
+#[cfg(unix)]
 enum Inner {
     Sim(sim::SimEthercat),
     Real(Box<real::RealEthercat>),
 }
 
+#[cfg(unix)]
 impl EthercatDevice {
     pub async fn connect(name: String, config: &EthercatConfig) -> Result<Self, IoError> {
         if is_sim_nic(&config.nic) {
@@ -102,6 +118,7 @@ fn is_sim_nic(nic: &str) -> bool {
     project::is_ethercat_sim_nic(nic)
 }
 
+#[cfg(unix)]
 #[async_trait]
 impl IoDevice for EthercatDevice {
     fn sdo_upload_handle(&self) -> Option<std::sync::Arc<dyn iocore::sdo::SdoUpload>> {

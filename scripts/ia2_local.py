@@ -6,12 +6,14 @@ import json
 import os
 from pathlib import Path
 import re
-import selectors
+import queue
+import signal
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
@@ -46,35 +48,43 @@ def loopback(command, env):
         yield address
 
 
-def announced_address(stream):
-    with selectors.DefaultSelector() as selector:
-        selector.register(stream, selectors.EVENT_READ)
-        if not selector.select(20):
-            raise TimeoutError("timed out starting IA2")
-    announcement = stream.readline(128).strip()
-    prefix = "IA2_LISTEN_ADDR="
-    if not announcement.startswith(prefix):
-        raise RuntimeError(f"missing listener address: {announcement}")
-    addr = announcement[len(prefix):]
-    if not addr.startswith("127.0.0.1:") or not addr[10:].isdigit():
-        raise RuntimeError(f"unexpected listener {addr}")
-    return addr
+def announced_address(stream, *, portable=False):
+    # Windows selectors only support sockets. Bound the complete line read
+    # on all hosts, including the case of a partially written announcement.
+    lines = queue.Queue(maxsize=1)
+    threading.Thread(target=lambda: lines.put(stream.readline(128)), daemon=True).start()
+    try:
+        announcement = lines.get(timeout=20).strip()
+    except queue.Empty:
+        raise TimeoutError("timed out starting IA2") from None
+    pattern = r"http://(127\.0\.0\.1:\d{1,5})/" if portable else r"IA2_LISTEN_ADDR=(127\.0\.0\.1:\d{1,5})"
+    match = re.fullmatch(pattern, announcement)
+    if not match or not 0 < int(match[1].split(":")[1]) <= 65535:
+        raise RuntimeError(f"unexpected listener: {announcement}")
+    return match[1]
 
 
 @contextmanager
-def serving(command, env, *, expected_exit=0):
-    with subprocess.Popen([*command, "--bind", "127.0.0.1:0"], cwd=env["HOME"], env=env,
-                          stdout=subprocess.PIPE, text=True) as proc:
+def serving(command, env, *, expected_exit=0, portable=False):
+    args = command if portable else [*command, "--bind", "127.0.0.1:0"]
+    with subprocess.Popen(args, cwd=env["HOME"], env=env,
+                          stdout=subprocess.PIPE, text=True, encoding="utf-8",
+                          creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0) as proc:
         try:
-            yield announced_address(proc.stdout), proc
+            yield announced_address(proc.stdout, portable=portable), proc
         finally:
-            proc.terminate()
             try:
+                if proc.poll() is None:
+                    # TerminateProcess never reaches the RETAIN shutdown path.
+                    if os.name == "nt":
+                        proc.send_signal(signal.CTRL_BREAK_EVENT)
+                    else:
+                        proc.terminate()
                 proc.wait(timeout=8)
-            except subprocess.TimeoutExpired:
+            except (subprocess.TimeoutExpired, OSError) as error:
                 proc.kill()
                 proc.wait()
-                raise RuntimeError(f"{command[0]} did not exit after SIGTERM") from None
+                raise RuntimeError(f"{command[0]} did not shut down cleanly") from error
         if proc.returncode != expected_exit:
             raise RuntimeError(f"{command[0]} exited with {proc.returncode}")
 
@@ -82,14 +92,16 @@ def serving(command, env, *, expected_exit=0):
 @contextmanager
 def private_home():
     """Exclude local configuration and user-controlled device defaults."""
-    if os.name != "posix":
-        raise RuntimeError("HOME isolation requires macOS or Linux")
     with tempfile.TemporaryDirectory(prefix="ia2-local-") as tmp:
         env = {k: v for k, v in os.environ.items() if not k.startswith("IA2_")}
         env.pop("LSP_LAUNCHER", None)
         env.update(HOME=tmp, XDG_CONFIG_HOME=tmp, XDG_DATA_HOME=tmp,
                    IA2_PRINT_LISTEN_ADDR="1", DEMO_MODBUS_ADDR="", RUST_LOG="error",
                    IA2_ACCEPTANCE_HOME=tmp)
+        if os.name == "nt":
+            # Playwright supplies a private browser profile. Replacing Known
+            # Folder environment variables breaks the installed browser.
+            env["IA2_HOME"] = tmp
         yield Path(tmp), env
 
 
@@ -109,6 +121,8 @@ def isolated(server, static_dir=None, *, demo=False):
         if static_dir:
             command.extend(["--static-dir", static_dir])
             env["IA2_ACCEPTANCE_WEB"] = "1"
+            if os.name == "nt":
+                env["IA2_WINDOWS_BROWSER"] = os.environ.get("IA2_WINDOWS_BROWSER", "msedge")
             if "PLAYWRIGHT_BROWSERS_PATH" not in env:
                 cache = (Path.home() / "Library/Caches" if sys.platform == "darwin"
                          else Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")))

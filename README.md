@@ -14,6 +14,17 @@ or read the [English, Chinese and Japanese release notes](docs/releases/v0.4.0.m
 The binary packages include the Web IDE, CLI, runtime, language server,
 library, offline examples and a local launcher.
 
+**Windows x64** · [Download the ZIP](https://github.com/FREEZONEX/ia2/releases/download/v0.4.0/ia2-v0.4.0-windows-x86_64-web.zip),
+choose **Extract All** into a writable folder and double-click **IA2.exe**.
+No installer or development tools are required. The console prints the local
+URL. Keep it open, select **native_writes → Tasks → Run project**, then
+search for **Tick** in Monitor. Choose **Stop project** and press Ctrl+C
+in the console to exit. A second launch from the same folder uses the
+existing server. Quit before copying the `state` folder into a fresh extraction.
+Internal projects move with it. Back up external projects separately.
+The unsigned Windows package has its own source revision in `BUILD.json`.
+See [Windows checks and limits](docs/local-regression.md#windows-x64).
+
 https://github.com/user-attachments/assets/e363937c-cf95-4b37-971d-4bcc532c960f
 
 [Video credits](docs/assets/showreel-credits.md)
@@ -232,7 +243,8 @@ scanning. After Stop check `teardown.watchdog_tripped` and `teardown.latch_reaso
 If five consecutive deadlines triggered it, `teardown.timer.watchdog` preserves
 each start delay and execution duration. Linux inherits scheduling by default.
 When explicitly requested, `cs runtime status` shows the timer thread's
-verified `SCHED_RR` priority. On macOS the [scan thread](docs/edge-deploy.md#experimental-scan-diagnostics-offline-preparation)
+verified `SCHED_RR` priority. Windows uses an interruptible high-resolution
+timer with the normal system scheduler. On macOS the [scan thread](docs/edge-deploy.md#experimental-scan-diagnostics-offline-preparation)
 requests higher relative importance under ordinary time sharing. Set
 `IA2_MACOS_SCAN_PRECEDENCE=0` before launching IA2 to inherit the launcher policy.
 `expect_never` checks consecutive published samples and fails on a gap.

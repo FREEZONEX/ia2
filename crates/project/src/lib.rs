@@ -54,8 +54,8 @@ pub use fbd::{
     FbdBlock, FbdInputBinding, FbdInputSource, FbdOutputBinding, FbdPosition, FbdProgram,
 };
 pub use fsutil::{
-    create_stream, discard_interrupted_writes, open_regular, read_regular, same_file, write_atomic,
-    write_versioned, ContentHash,
+    create_stream, discard_interrupted_writes, open_regular, read_regular, same_file,
+    sync_directory, write_atomic, write_versioned, ContentHash,
 };
 pub use gear_channels::{validate_gear_channel_names, GearParam, GearReadback, GEAR_TARGET_BYTES};
 pub use hmi::{
@@ -70,8 +70,8 @@ pub use ld::{
 };
 pub use library_transaction::is_library_transaction_artifact;
 pub use paths::{
-    default_projects_dir, default_state_path, home_dir, load_last_opened, migrate_legacy_dirs,
-    save_last_opened,
+    default_projects_dir, default_state_path, display_path, home_dir, load_last_opened,
+    migrate_legacy_dirs, save_last_opened, WorkspacePaths,
 };
 pub use sfc::{SfcAction, SfcProgram, SfcQualifier, SfcStep, SfcTransition};
 pub use store::{

@@ -10,10 +10,12 @@ fn home() -> PathBuf {
 
 #[test]
 fn absolute_path_passes_through() {
-    assert_eq!(
-        resolve_user_path("/Users/x/Documents/IA2/demo"),
-        PathBuf::from("/Users/x/Documents/IA2/demo")
-    );
+    let path = if cfg!(windows) {
+        r"C:\Users\x\Documents\IA2\demo"
+    } else {
+        "/Users/x/Documents/IA2/demo"
+    };
+    assert_eq!(resolve_user_path(path), PathBuf::from(path));
 }
 
 #[test]
@@ -39,8 +41,13 @@ fn relative_path_anchors_to_home() {
 
 #[test]
 fn whitespace_is_trimmed() {
+    let path = if cfg!(windows) {
+        r"C:\abs\path"
+    } else {
+        "/abs/path"
+    };
     assert_eq!(
-        resolve_user_path("  /abs/path  "),
-        PathBuf::from("/abs/path")
+        resolve_user_path(&format!("  {path}  ")),
+        PathBuf::from(path)
     );
 }

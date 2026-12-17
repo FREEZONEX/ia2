@@ -97,6 +97,7 @@ impl Fixture {
                 ])
                 .arg(&registry)
                 .current_dir(scratch.path())
+                .env_remove("IA2_HOME")
                 .env("HOME", &home)
                 .env("XDG_CONFIG_HOME", home.join("config"))
                 .env("RUST_LOG", "server=info")

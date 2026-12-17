@@ -1389,6 +1389,10 @@ fn validate_path(name: &str) -> Result<(), StoreError> {
         return Err(StoreError::InvalidName(name.into()));
     }
     for segment in name.split('/') {
+        #[cfg(windows)]
+        if !crate::paths::windows_name(segment) {
+            return Err(StoreError::InvalidName(name.into()));
+        }
         if segment.is_empty()
             || segment.starts_with('.')
             || segment.contains('\\')
@@ -1947,8 +1951,10 @@ mod tests {
 
     // ---- crash-safe saves ----------------------------------------------
 
+    #[cfg(unix)]
     const TORN_ROOT_ENV: &str = "IA2_TORN_WRITE_ROOT";
 
+    #[cfg(unix)]
     fn iomap_with(n: usize) -> IoMap {
         let mut text = String::new();
         for i in 0..n {
@@ -1960,11 +1966,13 @@ mod tests {
         toml::from_str(&text).unwrap()
     }
 
+    #[cfg(unix)]
     const TORN_FILE_ENV: &str = "IA2_TORN_WRITE_FILE";
 
     /// The child half of the test below: overwrite one file with contents
     /// larger than the file-size limit the parent imposed, so the kernel
     /// stops the process partway through the write.
+    #[cfg(unix)]
     fn torn_write_child(root: &Path, which: &str) {
         let store = ProjectStore::open(root.to_path_buf()).unwrap();
         let result = match which {

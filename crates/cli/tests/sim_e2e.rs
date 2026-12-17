@@ -54,8 +54,8 @@ struct TestServer {
 /// with their real projects open. `dirs` derives those paths from `HOME`
 /// (plus `XDG_CONFIG_HOME` on Linux, where the projects dir without a
 /// `user-dirs.dirs` falls back to `./projects` under the working directory),
-/// so all three point into `sandbox`. On Windows `dirs` uses known folders,
-/// which these variables do not move.
+/// so all three point into `sandbox`. Windows Known Folders ignore those
+/// variables. Use the same explicit workspace as the portable launcher.
 fn spawn_server(sandbox: &Path) -> TestServer {
     spawn_server_with(sandbox, &[], &[])
 }
@@ -98,6 +98,11 @@ fn spawn_server_on(
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("IA2_PRINT_LISTEN_ADDR", "1")
         .current_dir(sandbox);
+    if cfg!(windows) {
+        command.env("IA2_HOME", &home);
+    } else {
+        command.env_remove("IA2_HOME");
+    }
     let (base, child) =
         test_server::start(command, bind, &logs, std::time::Duration::from_secs(10))
             .unwrap_or_else(|error| panic!("{error}"));
@@ -129,19 +134,13 @@ impl TestServer {
     /// Checked rather than assumed: a server that ignored `HOME` would still
     /// pass every other assertion here while rewriting the real files.
     fn assert_state_sandboxed(&self, proj: &Path) {
-        if cfg!(windows) {
-            // Known folders ignore `HOME` (see `spawn_server`), so there is
-            // no sandbox to check.
-            return;
-        }
-
-        // `dirs::config_dir()` for the HOME the server was given.
-        let config_dir = if cfg!(target_os = "macos") {
-            self.home.join("Library/Application Support")
+        let state_file = if cfg!(windows) {
+            self.home.join("config/state.toml")
+        } else if cfg!(target_os = "macos") {
+            self.home.join("Library/Application Support/IA2/state.toml")
         } else {
-            self.home.join(".config")
+            self.home.join(".config/IA2/state.toml")
         };
-        let state_file = config_dir.join("IA2/state.toml");
         let text = std::fs::read_to_string(&state_file).unwrap_or_else(|e| {
             panic!("opening a project must write {}: {e}", state_file.display())
         });
@@ -694,7 +693,7 @@ fn a_web_page_cannot_drive_the_real_server_but_cs_and_the_hosted_ui_can() {
     let server = spawn_server(tmp.path());
     let addr = server.base.trim_start_matches("http://").to_string();
     let json = ("content-type", "application/json");
-    let open_body = format!("{{\"path\":\"{}\"}}", proj.display());
+    let open_body = serde_json::json!({ "path": proj }).to_string();
 
     // A foreign page: every kind of request is refused, and the refusal carries no CORS headers.
     let evil = ("origin", "https://evil.example");

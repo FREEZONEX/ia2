@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pack a clean checkout and three sets of tested release binaries. Python 3.11+."""
+"""Pack a clean checkout and tested release binaries. Python 3.11+."""
 import argparse
 import gzip
 import hashlib
@@ -8,10 +8,13 @@ import json
 from pathlib import Path
 import subprocess
 import tarfile
+import time
 import tomllib
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
-TARGETS = ("darwin-arm64", "linux-arm64", "linux-x86_64")
+UNIX_TARGETS = ("darwin-arm64", "linux-arm64", "linux-x86_64")
+WINDOWS = "windows-x86_64"
 PROGRAMS = ("server", "cs", "ia2-runtime", "lsp-launcher")
 
 
@@ -29,7 +32,12 @@ def sums(files):
 
 def check_binary(data, path, target):
     # Refuse a mix-up of target directories before generating checksums.
-    if target == "darwin-arm64":
+    if target == WINDOWS:
+        pe = int.from_bytes(data[60:64], "little")
+        valid = (data.startswith(b"MZ") and pe >= 64
+                 and data[pe:pe + 6] == b"PE\0\0\x64\x86"
+                 and data[pe + 24:pe + 26] == b"\x0b\x02")
+    elif target == "darwin-arm64":
         valid = data[:8] == bytes.fromhex("cffaedfe0c000001")
     else:
         machine = 183 if target == "linux-arm64" else 62
@@ -67,6 +75,14 @@ def payload(web):
 
 def pack(path, folder, files, timestamp):
     files["SHA256SUMS"] = sums({name: digest(data) for name, data in files.items()})
+    if path.suffix == ".zip":
+        with zipfile.ZipFile(path, "x") as archive:
+            for name, data in sorted(files.items()):
+                item = zipfile.ZipInfo(f"{folder}/{name}", time.gmtime(timestamp)[:6])
+                item.create_system = 0
+                item.external_attr = 0x20
+                archive.writestr(item, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+        return
     with path.open("xb") as raw, gzip.GzipFile(
         filename="", fileobj=raw, mode="wb", mtime=0, compresslevel=9
     ) as stream, tarfile.open(fileobj=stream, mode="w|") as tar:
@@ -83,31 +99,41 @@ def main():
     parser.add_argument("build", type=Path, help="contains <platform>/bin for each platform")
     parser.add_argument("out", type=Path, help="a new directory for the release assets")
     parser.add_argument("--web", type=Path, default=ROOT / "apps/web/dist")
+    parser.add_argument("--target", choices=(*UNIX_TARGETS, WINDOWS), action="append",
+                        help="package only this platform (repeatable, default: all Unix targets)")
     args = parser.parse_args()
     if git("status", "--porcelain", "--untracked-files=normal"):
         raise SystemExit("Package from a clean checkout.")
-    version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+    version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
     commit = git("rev-parse", "HEAD")
     timestamp = int(git("show", "-s", "--format=%ct", "HEAD"))
     common = payload(args.web)
     archives = {}
     args.out.mkdir(parents=True)
-    for target in TARGETS:
+    for target in dict.fromkeys(args.target or UNIX_TARGETS):
         files = common.copy()
         if target == "darwin-arm64":
             files["open-local.command"] = (ROOT / "scripts/release/open-local.command").read_bytes()
+        suffix = ".exe" if target == WINDOWS else ""
+        if target == WINDOWS:
+            for name in ("README.md", "start-local.sh", "scripts/install-skill.sh"):
+                del files[name]
+            guide = (ROOT / "scripts/release/windows.md").read_text(encoding="utf-8")
+            files["README.txt"] = guide.replace("{commit}", commit).replace("\n", "\r\n").encode("utf-8-sig")
         for name in PROGRAMS:
-            path = args.build / target / "bin" / name
+            path = args.build / target / "bin" / (name + suffix)
             data = path.read_bytes()
             check_binary(data, path, target)
-            files[f"bin/{name}"] = data
-        if commit.encode() not in files["bin/ia2-runtime"]:
+            key = "IA2.exe" if target == WINDOWS and name == "server" else f"bin/{name}{suffix}"
+            files[key] = data
+        if commit.encode() not in files["bin/ia2-runtime" + suffix]:
             raise SystemExit(f"{target} runtime does not contain the expected IA2_BUILD_COMMIT")
         identity = dict(name="IA2", version=version, target=target, commit=commit,
                         cargo_lock_sha256=digest((ROOT / "Cargo.lock").read_bytes()))
         files["BUILD.json"] = (json.dumps(identity, indent=2) + "\n").encode()
         folder = f"ia2-v{version}-{target}-web"
-        path = args.out / f"{folder}.tar.gz"
+        extension = "zip" if target == WINDOWS else "tar.gz"
+        path = args.out / f"{folder}.{extension}"
         pack(path, folder, files, timestamp)
         archives[path.name] = digest(path.read_bytes())
         print(path.name, archives[path.name], flush=True)

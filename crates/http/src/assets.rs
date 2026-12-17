@@ -112,7 +112,10 @@ impl AsyncSeek for Asset {
 }
 
 fn directory(root: &Path) -> ServeDir<web::DefaultServeDirFallback, Regular> {
+    // Only the explicit IDE and panel entries below can serve an index.
+    // A directory replacing a file must not redirect to another document.
     ServeDir::with_backend(root, Regular(Path::new(".").join(root).into()))
+        .append_index_html_on_directories(false)
 }
 
 pub fn files(root: &Path) -> MethodRouter {

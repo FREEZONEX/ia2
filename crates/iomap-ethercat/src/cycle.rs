@@ -21,6 +21,10 @@ const TRACE_CAPACITY: usize = 32;
 /// Returned to the worker so diagnostics can separate wakeup from selection
 /// delay without logging or doing file I/O while holding the handoff lock.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    not(any(unix, test)),
+    expect(dead_code, reason = "the simulated bus has no distributed clock")
+)]
 pub(crate) struct DcSelectionMiss {
     pub sequence: u64,
     pub checked_at: Instant,
@@ -152,6 +156,7 @@ impl<T: Clone> Gate<T> {
     pub fn is_faulted(&self) -> bool {
         self.faulted.load(Ordering::Acquire)
     }
+    #[cfg(any(unix, test))]
     pub fn status(&self) -> CycleStatus {
         Self::copy_status(self.state.lock().expect("cycle gate poisoned"))
     }
@@ -365,6 +370,7 @@ impl<T: Clone> Gate<T> {
 // Production callers always sample the monotonic clock after acquiring the lock.
 #[cfg(test)]
 impl<T: Clone> Gate<T> {
+    #[cfg(unix)]
     pub(crate) fn consume_before_at(
         &self,
         now: Instant,

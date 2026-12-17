@@ -155,8 +155,14 @@ fn lsp_launcher_path() -> PathBuf {
     }
     let mut path = std::env::current_exe().expect("current_exe");
     path.pop();
-    path.push("lsp-launcher");
-    path
+    #[cfg(windows)]
+    {
+        let packaged = path.join("bin/lsp-launcher.exe");
+        if packaged.is_file() {
+            return packaged;
+        }
+    }
+    path.join(format!("lsp-launcher{}", std::env::consts::EXE_SUFFIX))
 }
 
 async fn handle_lsp_ws(mut socket: WebSocket, state: AppState, project: Option<String>) {

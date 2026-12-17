@@ -25,12 +25,27 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Unix needs a separate directory barrier after a rename. Windows
+/// requests write-through at the time the staged file is published.
+pub fn sync_directory(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    return fs::File::open(path)?.sync_all();
+    #[cfg(not(unix))]
+    {
+        if !fs::metadata(path)?.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        Ok(())
+    }
+}
+
 /// Replace `path` with `contents` so that a reader — or the next start after
 /// a crash — sees either the whole previous file or the whole new one.
 ///
 /// The data is written to a temporary in the same directory, flushed to
-/// disk, and renamed over the target; the directory is then synced so the
-/// rename itself survives a power cut. The temporary is a dot-file ending in
+/// disk and renamed over the target. Unix syncs the parent directory;
+/// Windows requests a write-through move. A fallback rename over an open
+/// file reports unconfirmed durability. The temporary is a dot-file ending in
 /// `.tmp`, which every project listing already skips; a crash can leave one
 /// behind. Readers never load it as live state.
 ///
@@ -201,6 +216,15 @@ fn commit(
                 "expected a regular file at the destination",
             ));
         }
+        // Windows refuses to replace a read-only destination. Copying
+        // its attribute onto a temporary would prevent cleanup as well.
+        #[cfg(windows)]
+        Ok(meta) if meta.permissions().readonly() => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "file is read-only",
+            ));
+        }
         Ok(meta) => Some(meta.permissions()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
@@ -219,9 +243,8 @@ fn commit(
     drop(file);
     stage(WriteStage::Rename)?;
     tmp.publish(&target, guard)?;
-    drop(tmp);
     let directory_sync_error = stage(WriteStage::DirectorySync)
-        .and_then(|_| fs::File::open(&dir).and_then(|d| d.sync_all()))
+        .and_then(|_| tmp.sync_parent(&dir))
         .err()
         .map(|e| e.to_string());
     Ok(AtomicWriteReceipt {

@@ -2285,6 +2285,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "ts-rs",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3840,6 +3841,7 @@ dependencies = [
  "tracing-subscriber",
  "ts-rs",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

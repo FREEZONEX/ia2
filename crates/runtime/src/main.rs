@@ -210,7 +210,7 @@ async fn async_main() -> Result<ExitCode> {
     // runtime that cannot be reached never starts driving the plant — and a
     // second instance started over a live one (say, a system unit and a user
     // unit on the same port) fails here instead of contending for the bus.
-    let listener = tokio::net::TcpListener::bind(args.bind)
+    let listener = ia2_http::bind(args.bind)
         .await
         .with_context(|| format!("binding {}", args.bind))?;
     let local = listener.local_addr()?;

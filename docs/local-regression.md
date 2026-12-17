@@ -199,6 +199,59 @@ check all four `--version` results and repeat acceptance on the extracted binari
 Run `./start-local.sh` in a fresh writable copy and check that the two example
 projects open, the demo listener stays off and edits survive a restart.
 
+### Windows x64
+
+Use a clean checkout of the Windows commit recorded in `BUILD.json`.
+The Windows supplement was built after the original v0.4.0 tag. The ZIP
+records the exact source revision, as does `bin\ia2-runtime.exe --version`.
+The original Unix downloads and checksums are unchanged.
+
+Use a native x64 MSVC Rust toolchain, Visual Studio C++ Build Tools, Python
+3.11 or newer and the locked Web dependencies. The following PowerShell
+example stages a Windows-only build. Use fresh output directories and
+stop on a failed external command. The Web assets may also come from a
+separate build of the same frontend.
+
+```powershell
+$env:IA2_BUILD_COMMIT = (git rev-parse HEAD)
+$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = "-C target-feature=+crt-static"
+$env:CARGO_PROFILE_RELEASE_STRIP = "symbols"
+cargo build --locked --target x86_64-pc-windows-msvc -p server
+if ($LASTEXITCODE) { throw "Test server build failed" }
+cargo test --locked --workspace --lib --bins --tests --target x86_64-pc-windows-msvc
+if ($LASTEXITCODE) { throw "Rust tests failed" }
+pnpm --filter @cs/web build
+if ($LASTEXITCODE) { throw "Web build failed" }
+cargo build --release --locked --target x86_64-pc-windows-msvc -p server -p ia2-runtime -p ia2-cli -p lsp-launcher
+if ($LASTEXITCODE) { throw "Rust build failed" }
+$bin = New-Item -ItemType Directory -Force target\bundles\windows-x86_64\bin
+"server", "cs", "ia2-runtime", "lsp-launcher" | ForEach-Object {
+    Copy-Item "target\x86_64-pc-windows-msvc\release\$_.exe" $bin -ErrorAction Stop
+}
+python -X utf8 scripts/release/package.py target/bundles target/windows-assets --target windows-x86_64
+if ($LASTEXITCODE) { throw "Packaging failed" }
+$zip = Get-Item target\windows-assets\*.zip
+Expand-Archive -LiteralPath $zip.FullName -DestinationPath target\unpacked -ErrorAction Stop
+python -B -X utf8 scripts/acceptance_windows.py "target\unpacked\$($zip.BaseName)" --browser msedge --browser chrome
+if ($LASTEXITCODE) { throw "Windows acceptance failed" }
+```
+
+The verification script requires installed browser channels and the
+workspace's Playwright Core. It defaults to Edge. It checks the extracted
+files, launches a private copy in a path containing spaces and non-ASCII
+characters, exercises second launch, restart and migration to a second
+folder with the original still present, then runs the IDE and
+edge against a loopback Modbus TCP station. It checks rejected and silent
+stop writes, RETAIN conflicts, the language server, browser editing,
+concurrent saves, stalled downloads, the HMI and the operator panel.
+The Modbus editor checks include a read-only save, draft recovery and a
+second reader holding the old file open during the retry.
+It sets `IA2_NO_BROWSER=1` for the portable launch so the default profile
+is untouched. Browser sessions use temporary profiles. These checks do
+not exercise an actual COM port, driver, physical PLC or real-time scheduler.
+The Unix release suite still covers its shell deployment fixtures and
+the Linux pseudo-terminal exercises.
+
 ## Evidence
 
 Each run creates a new evidence directory under `target/offline-regression/`.

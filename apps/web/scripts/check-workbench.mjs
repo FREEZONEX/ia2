@@ -8,18 +8,19 @@ import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { webkit } from 'playwright-core'
+import { deferred, launchBrowser } from './acceptance-browser.mjs'
 import { checkSavedWorkspace } from './check-native-lsp.mjs'
 
 const web = fileURLToPath(new URL('..', import.meta.url))
 const root = resolve(web, '../..')
-const binary = resolve(process.env.CARGO_TARGET_DIR ?? join(root, 'target'), 'debug/server')
+const debug = join(process.env.CARGO_TARGET_DIR ?? join(root, 'target'), 'debug')
+const binary = resolve(process.argv[3] ?? join(debug, process.platform === 'win32' ? 'server.exe' : 'server'))
 const dist = resolve(process.argv[2] ?? join(web, 'dist'))
 
 // Observe the editor's own WebSocket. Each request, reply and acknowledgement
 // must belong to the same connection, in that order.
 function observeEditorLsp(page, url) {
-  const ready = Promise.withResolvers()
+  const ready = deferred()
   const sessions = []
   page.on('websocket', socket => {
     if (socket.url() !== url) return
@@ -57,15 +58,16 @@ function observeEditorLsp(page, url) {
   }
 }
 
-// The server uses OS Known Folders on Windows. A child HOME isolates its store on POSIX.
-assert.notEqual(process.platform, 'win32', 'Run this isolated-server check on macOS or Linux')
 await Promise.all([access(binary), access(join(dist, 'index.html'))])
 const home = await mkdtemp(join(tmpdir(), 'ia2-workbench-'))
-const project = join(home, 'Documents/IA2/sim_smoke')
+// Windows Known Folders ignore HOME. Use the server's private workspace.
+const portable = process.platform === 'win32'
+const projects = join(home, portable ? 'projects' : 'Documents/IA2')
+const project = join(projects, 'sim_smoke')
 let server, closed, browser
 try {
   await cp(join(root, 'examples/sim_smoke'), project, { recursive: true })
-  const other = join(home, 'Documents/IA2/other_project')
+  const other = join(projects, 'other_project')
   await cp(project, other, { recursive: true })
   await writeFile(join(other, 'project.toml'), 'name = "other_project"\nversion = "0.1"\n')
   // Only sim_smoke has this declaration. Its URI contains a separator,
@@ -83,6 +85,7 @@ try {
   server = spawn(binary, ['--bind', '127.0.0.1:0', '--demo-modbus-addr', '', '--static-dir', dist], {
     cwd: home, env: {
       ...process.env, HOME: home, XDG_CONFIG_HOME: config, IA2_PRINT_LISTEN_ADDR: '1',
+      IA2_HOME: portable ? home : undefined,
       IA2_LIBRARY_DIR: join(root, 'library'),
       LSP_LAUNCHER: undefined, // Exercise the server's default sibling lookup.
     },
@@ -96,8 +99,7 @@ try {
     if (match) { origin = 'http://' + match[1]; break }
   }
   assert.ok(origin, 'Server did not publish its loopback address')
-  browser = await webkit.launch()
-  console.log(`WebKit ${browser.version()} (${webkit.executablePath()}) · ${binary} · ${dist}`)
+  browser = await launchBrowser()
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce' })
   page.setDefaultTimeout(8000)
   const errors = []
@@ -191,7 +193,8 @@ try {
       .find(line => /FUNCTION.*TankLimit/.test(line.textContent))
     return cursor && declaration && cursor.style.top === declaration.style.top
   })
-  await editor.locator('.inputarea:focus').waitFor({ state: 'attached' })
+  // Monaco can use a native EditContext on Chromium or a textarea on WebKit.
+  await editor.locator('.inputarea:focus, .native-edit-context:focus').waitFor({ state: 'attached' })
   await page.keyboard.press('Shift+F12')
   const peek = page.locator('.reference-zone-widget')
   await peek.getByText('main.st', { exact: true }).first().click()
@@ -311,6 +314,6 @@ try {
   try { await browser?.close() } finally {
     server?.kill()
     if (closed) await closed
-    await rm(home, {recursive: true, force: true})
+    await rm(home, {recursive: true, force: true, maxRetries: 3})
   }
 }

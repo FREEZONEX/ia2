@@ -5,6 +5,19 @@ use std::io;
 use std::time::Duration;
 use tokio::net::TcpListener;
 
+/// Windows IPv6 sockets default to IPv6-only. Enable IPv4 exactly when
+/// binding an explicitly mapped address. Keep normal IPv6 binds unchanged.
+pub async fn bind(addr: std::net::SocketAddr) -> io::Result<TcpListener> {
+    #[cfg(windows)]
+    if matches!(addr.ip(), std::net::IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some()) {
+        let socket = tokio::net::TcpSocket::new_v6()?;
+        socket2::SockRef::from(&socket).set_only_v6(false)?;
+        socket.bind(addr)?;
+        return socket.listen(1024);
+    }
+    TcpListener::bind(addr).await
+}
+
 /// Register synchronously, before announcing the listener to a supervisor.
 #[cfg(unix)]
 pub fn shutdown_signal() -> io::Result<impl Future<Output = ()>> {
@@ -21,9 +34,16 @@ pub fn shutdown_signal() -> io::Result<impl Future<Output = ()>> {
 
 #[cfg(windows)]
 pub fn shutdown_signal() -> io::Result<impl Future<Output = ()>> {
-    let mut interrupt = tokio::signal::windows::ctrl_c()?;
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
+    let mut interrupt = ctrl_c()?;
+    let mut stop_group = ctrl_break()?;
+    let mut close_console = ctrl_close()?;
     Ok(async move {
-        let _ = interrupt.recv().await;
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = stop_group.recv() => {}
+            _ = close_console.recv() => {}
+        }
     })
 }
 
@@ -37,11 +57,10 @@ pub async fn serve_until<T>(
     teardown: impl Future<Output = T>,
 ) -> (T, io::Result<()>) {
     let (stop, closed) = tokio::sync::oneshot::channel::<()>();
-    // On macOS simultaneous large snapshots can grow each socket's send
-    // queue into megabytes. Exhausting the kernel packet pool then aborts
-    // unrelated responses with ENOBUFS. Let slow readers apply backpressure
-    // earlier without splitting or retrying HTTP messages.
-    #[cfg(target_os = "macos")]
+    // Large automatic send queues can consume the macOS packet pool
+    // (ENOBUFS) or absorb entire unread documents on Windows. Apply
+    // backpressure before a slow reader can release its response slot.
+    #[cfg(any(target_os = "macos", windows))]
     let listener = {
         use axum::serve::ListenerExt;
         listener.tap_io(|tcp| {
