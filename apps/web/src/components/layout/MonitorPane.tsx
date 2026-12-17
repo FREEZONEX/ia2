@@ -513,12 +513,12 @@ export function MonitorPane({
         </div>
       )}
       {!collapsed && (
-        <div id="monitor-content" className="flex min-h-0 flex-1 flex-col">
+        <div id="monitor-content" className="flex min-h-0 flex-1 flex-col overflow-y-auto">
           {(vars.length > 0 || (isRunning && !attached && !otherProject)) && (
-            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-2">
+            <div className="@container flex shrink-0 flex-wrap items-center gap-2 px-4 py-2">
               {vars.length > 0 && (
-                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-                  <label className="flex h-8 min-w-40 max-w-72 flex-1 items-center gap-2 rounded border border-input bg-background px-2">
+                <>
+                  <label className="flex h-8 min-w-28 max-w-72 flex-1 items-center gap-2 rounded border border-input bg-background px-2">
                     <Search className="size-4 shrink-0 text-muted-foreground" />
                     <input
                       aria-label="Search variables"
@@ -543,7 +543,7 @@ export function MonitorPane({
                   </label>
                   {(pinned.size > 0 || forces.size > 0 || staleCount > 0 || quickFilter !== "all") && (
                     <div
-                      className="inline-flex items-center rounded border border-border bg-secondary/40 p-0.5 text-xs"
+                      className="inline-flex max-w-full flex-wrap items-center rounded border border-border bg-secondary/40 p-0.5 text-xs @max-[38rem]:order-last @max-[38rem]:basis-full"
                       role="group"
                       aria-label="Filter variables"
                     >
@@ -561,7 +561,7 @@ export function MonitorPane({
                           type="button"
                           onClick={() => setQuickFilter(key)}
                           className={cn(
-                            "rounded px-2 py-0.5 transition-colors",
+                            "whitespace-nowrap rounded px-2 py-0.5 transition-colors @max-[38rem]:flex-1",
                             quickFilter === key
                               ? "bg-card font-medium text-foreground shadow-2xs"
                               : "text-muted-foreground hover:text-foreground",
@@ -572,7 +572,7 @@ export function MonitorPane({
                       ))}
                     </div>
                   )}
-                </div>
+                </>
               )}
               {isRunning && !attached && <ScanOverruns observation={observation} />}
               {isRunning && !attached && (
@@ -585,13 +585,13 @@ export function MonitorPane({
                   onStep={() => void command("Step", () => stepRuntime(1, runId))}
                 />
               )}
-              {attached && <span className="text-xs text-muted-foreground">Remote values · read only</span>}
+              {attached && <span className="ml-auto text-xs text-muted-foreground">Remote values · read only</span>}
             </div>
           )}
           {error && (
             <div
               role="alert"
-              className="shrink-0 border-y border-destructive/20 bg-destructive/5 px-4 py-2 text-xs text-destructive"
+              className="max-h-20 shrink-0 overflow-auto break-words border-y border-destructive/20 bg-destructive/5 px-4 py-2 text-xs text-destructive"
             >
               {error}
               {commandError && (
@@ -610,7 +610,7 @@ export function MonitorPane({
               {pendingCommand}… waiting for confirmation
             </div>
           )}
-          <div className="min-h-0 flex-1 overflow-auto [scrollbar-gutter:stable]">
+          <div className="min-h-24 flex-1 overflow-auto [scrollbar-gutter:stable]">
             {isRunning && !attached && !otherProject && (alarms.length > 0 || !!alarmError) && (
               <AlarmsSection
                 alarms={alarms}
@@ -795,7 +795,7 @@ function DebugToolbar({
   onStep: () => void
 }) {
   return (
-    <div className="flex items-center gap-2" aria-label="Scan controls" aria-busy={!!pending}>
+    <div className="ml-auto flex shrink-0 items-center gap-2" aria-label="Scan controls" aria-busy={!!pending}>
       {mode === "paused" || mode === "step" ? (
         <Button size="sm" disabled={disabled} onClick={onResume} title="Resume continuous scanning">
           <Play />

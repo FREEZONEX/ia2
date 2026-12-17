@@ -37,6 +37,7 @@ const server = createServer(async (request, response) => {
 })
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
 const origin = `http://127.0.0.1:${server.address().port}`
+const widths = [1836, 1280, 800, 480, 390]
 const measurements = []
 const errors = []
 const inputNames = ['actual_axis_position', 'actual_axis_position_with_long_variable_name']
@@ -44,7 +45,7 @@ let browser
 
 try {
   browser = await webkit.launch({ headless: true, downloadsPath: resolve(temporary, 'downloads') })
-  for (const width of [1836, 1280, 800, 480]) {
+  for (const width of widths) {
     let running = false
     const page = await browser.newPage({ viewport: { width, height: 1000 }, colorScheme: 'dark' })
     page.setDefaultTimeout(10_000)
@@ -187,6 +188,21 @@ try {
             passed: (stale ? badgeCount === 1 && visibility?.passed === true : badgeCount === 0)
               && editors === expectedControls && forceButtons === expectedControls })
         }
+        if (stale && running) {
+          const filter = monitor.getByRole('button', { name: 'Stale (2)', exact: true })
+          const visible = await filter.evaluate(button => {
+            const box = button.getBoundingClientRect()
+            return [box.left + 3, box.right - 3].every(x =>
+              button.contains(document.elementFromPoint(x, box.y + box.height / 2)))
+          })
+          if (!visible) throw new Error('Scan controls obscure the stale input filter')
+          await filter.click()
+          const rows = await monitor.locator('tbody th').evaluateAll(nodes => nodes.map(n => n.title))
+          if (rows.length !== inputNames.length || !inputNames.every(name => rows.includes(name))) {
+            throw new Error('Filtered rows do not match stale inputs')
+          }
+          await monitor.getByRole('button', { name: 'All', exact: true }).click()
+        }
         if (stale) await page.screenshot({ path: resolve(output, `monitor-stale-${mode}-${width}.png`) })
       }
     }
@@ -224,7 +240,7 @@ try {
   await browser?.close()
   await new Promise(resolve => server.close(resolve))
 }
-const passed = measurements.length === 4 && measurements.every(result => result.stable && result.inputChecks.every(check => check.passed)) && errors.length === 0
+const passed = measurements.length === widths.length && measurements.every(result => result.stable && result.inputChecks.every(check => check.passed)) && errors.length === 0
 const result = { browser: 'WebKit', data: 'Offline synthetic snapshots; API calls mocked, external requests blocked', measurements, errors, passed }
 await writeFile(resolve(output, 'result.json'), JSON.stringify(result, null, 2) + '\n')
 console.log(JSON.stringify({ passed, output, measurements, errors }, null, 2))
