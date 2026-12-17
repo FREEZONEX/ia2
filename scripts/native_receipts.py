@@ -282,16 +282,19 @@ def receipts(addr, edge, project="native_writes"):
         conn.close()
 
 
-def verify_binding_checks(request):
+def ownership_screen():
     # The last two references are deliberately invalid. Keep this
     # negative screen in the private copy only.
     tags = {"source": "mühle_ος.VALUE", "spare": "mühle_οσ.value", "copy": "MÜHLE_ΟΣ.MIRRORED",
             "absent": "mühle_οσ.mirrored", "ambiguous": "value"}
     nodes = [dict(id=key, type="value", x=20, y=20 + i * 50, w=270, h=40, bind={"value": tag})
              for i, (key, tag) in enumerate(tags.items())]
-    doc = dict(version=1, title="Instance ownership", level=2, grid=dict(w=320, h=300, snap=4),
-               root=dict(id="root", type="group", children=nodes))
-    request("PUT", "/api/hmi/ownership", doc)
+    return dict(version=1, title="Instance ownership", level=2, grid=dict(w=320, h=300, snap=4),
+                root=dict(id="root", type="group", children=nodes))
+
+
+def verify_binding_checks(request):
+    request("PUT", "/api/hmi/ownership", ownership_screen())
     issues = request("GET", "/api/hmi/ownership/check")
     check({i["node_id"] for i in issues} == {"absent", "ambiguous"}, issues)
 

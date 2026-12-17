@@ -1,12 +1,12 @@
 // The temporary screen and isolated scanner come from native_receipts.py.
 import assert from 'node:assert/strict'
-import { webkit } from 'playwright-core'
+import { launchBrowser } from './acceptance-browser.mjs'
 
 assert.equal(process.env.IA2_ACCEPTANCE_WEB, '1')
 assert.equal(process.env.HOME, process.env.IA2_ACCEPTANCE_HOME)
 assert.match(process.argv[2], /^127\.0\.0\.1:\d+$/)
 const origin = 'http://' + process.argv[2]
-const browser = await webkit.launch()
+const browser = await launchBrowser()
 try {
   const page = await browser.newPage()
   const errors = []
@@ -40,7 +40,7 @@ try {
   }
   assert.ok(await page.evaluate(() => window.mirrored.length > 0))
   assert.deepEqual(errors, [])
-  console.log('WebKit verified distinct instance ownership, unknown and ambiguous names across deltas.')
+  console.log('Verified distinct instance ownership, unknown and ambiguous names across deltas.')
 } finally {
   await browser.close()
 }

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { mkdir } from 'node:fs/promises'
 import { resolve } from 'node:path'
-import { webkit } from 'playwright-core'
+import { launchBrowser } from './acceptance-browser.mjs'
 import { checkLanguageService } from './check-native-lsp.mjs'
 
 const origin = process.env.SRV
@@ -11,7 +11,7 @@ assert.equal(process.env.IA2_ACCEPTANCE_WEB, '1')
 assert.equal(process.env.HOME, process.env.IA2_ACCEPTANCE_HOME)
 assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/)
 const errors = []
-const browser = await webkit.launch()
+const browser = await launchBrowser()
 try {
   const page = await browser.newPage({ viewport: { width: 1640, height: 1300 } })
   page.setDefaultTimeout(12_000)
@@ -131,7 +131,7 @@ try {
 
   await page.waitForFunction(() => window.streamCheck.deltas >= 3)
   assert.ok(subscriptions.includes('gzip'), JSON.stringify(subscriptions))
-  console.log('WebKit decoded live gzip events before EOF.')
+  console.log('Decoded live gzip events before EOF.')
   const beforeLoss = await page.evaluate(() => {
     window.streamCheck.drop = true
     return window.streamCheck
@@ -140,7 +140,7 @@ try {
   await page.waitForFunction(() => window.streamCheck.dropped && window.streamCheck.recovery > 0)
   await row('Echo').getByText('4000000000', { exact: true }).waitFor()
   await write('Narrow', 37, 37)
-  console.log('WebKit restored a full snapshot after one omitted delivery.', await page.evaluate(() => window.streamCheck))
+  console.log('Restored a full snapshot after one omitted delivery.', await page.evaluate(() => window.streamCheck))
 
   // Hold an actual edit in transit. Replace the program with one using
   // exactly the same variable names, then release the delayed request.
@@ -191,9 +191,9 @@ try {
   assert.equal(restarted.status(), 200)
   assert.notEqual((await restarted.json()).run_id, successor)
   await alarm.first().waitFor({ state: 'detached' })
-  console.log('WebKit showed the live and retired latch and cleared it on the next run.')
+  console.log('Displayed the active and retired latch and cleared it on the next run.')
   assert.deepEqual(errors, [])
-  console.log('Live WebKit monitor, run replacement, access, exact 64-bit writes, forces, clamping, numeric gaps, calendar display and cross-file LSP navigation passed.')
+  console.log('Live monitor, run replacement, access, exact 64-bit writes, forces, clamping, numeric gaps, calendar display and cross-file LSP navigation passed.')
 } finally {
   await browser.close()
 }

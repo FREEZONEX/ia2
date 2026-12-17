@@ -16,6 +16,7 @@ from acceptance_documents import assets, screens, verify as verify_documents
 from acceptance_modbus import PROBE, channel, project
 from acceptance_shutdown import verify, verify_device_stop, verify_stop_during_connect
 from ia2_local import private_home, requests, serving
+from native_receipts import ownership_screen
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -119,6 +120,41 @@ def serial_configuration(ide):
     print("Linux direction control refused on Windows before opening a port")
 
 
+def debug_examples(bundle, browser, evidence):
+    """Open only device-free copies of the examples shipped in this ZIP."""
+    for check, name in (("monitor", "native_writes"), ("faults", "native_faults"),
+                        ("instances", "native_instances")):
+        with private_home() as (home, env):
+            project = shutil.copytree(bundle / "examples" / name, home / name)
+            assert not (project / "devices").exists()
+            env.update(IA2_WINDOWS_BROWSER=browser, IA2_ACCEPTANCE_WEB="1",
+                       PATH=os.pathsep.join((str(bundle / "bin"), env["PATH"])))
+            if evidence:
+                env["IA2_BROWSER_EVIDENCE_DIR"] = evidence
+            if check == "instances":
+                (project / "hmi").mkdir(exist_ok=True)
+                (project / "hmi/ownership.hmi.json").write_text(
+                    json.dumps(ownership_screen()), encoding="utf-8")
+                command = [bundle / "bin/ia2-runtime.exe", "--project-dir", project,
+                           "--state-dir", home / "state"]
+            else:
+                command = [bundle / "IA2.exe"]
+            command.extend(["--static-dir", bundle / "web"])
+            with (serving(command, env) as (addr, _),
+                  closing(HTTPConnection(addr, timeout=10)) as client):
+                call = requests(client)
+                tests = ["node", f"apps/web/scripts/check-native-{check}.mjs"]
+                if check == "instances":
+                    call("/write", {"name": "MÜHLE_ΟΣ.value", "value": 7})
+                    tests.append(addr)
+                else:
+                    env["SRV"] = "http://" + addr
+                    call("/api/projects/open", {"path": str(project)})
+                    if check == "monitor":
+                        call("/api/run", {"kind": "project"})
+                subprocess.run(tests, cwd=ROOT, env=env, timeout=120, check=True)
+
+
 def main():
     if sys.platform != "win32" or not __debug__:
         raise RuntimeError("Use native Windows Python 3.11+ without -O")
@@ -144,6 +180,7 @@ def main():
         env = dict(os.environ, IA2_WINDOWS_BROWSER=browser)
         if "IA2_BROWSER_EVIDENCE_DIR" in env:
             env["IA2_BROWSER_EVIDENCE_DIR"] = str(Path(env["IA2_BROWSER_EVIDENCE_DIR"]) / browser)
+        debug_examples(root, browser, env.get("IA2_BROWSER_EVIDENCE_DIR"))
         subprocess.run([sys.executable, "-B", "-X", "utf8", "scripts/acceptance_modbus.py",
                         ide, edge, web], cwd=ROOT, env=env, timeout=240, check=True)
         for name, hosts in (("workbench", [ide]), ("operator-panel", [edge]), ("hmi-hosts", [ide, edge])):

@@ -201,7 +201,7 @@ projects open, the demo listener stays off and edits survive a restart.
 
 ### Windows x64
 
-Use a clean checkout of the Windows commit recorded in `BUILD.json`.
+To rebuild, use a clean checkout of the Windows commit recorded in `BUILD.json`.
 The Windows supplement was built after the original v0.4.0 tag. The ZIP
 records the exact source revision, as does `bin\ia2-runtime.exe --version`.
 The original Unix downloads and checksums are unchanged.
@@ -236,6 +236,10 @@ python -B -X utf8 scripts/acceptance_windows.py "target\unpacked\$($zip.BaseName
 if ($LASTEXITCODE) { throw "Windows acceptance failed" }
 ```
 
+To check an existing download, use the [Windows verification
+instructions](releases/v0.4.0-windows.md) and a freshly extracted ZIP.
+The later verification scripts also work with the original Windows build.
+
 The verification script requires installed browser channels and the
 workspace's Playwright Core. It defaults to Edge. It checks the extracted
 files, launches a private copy in a path containing spaces and non-ASCII
@@ -244,6 +248,12 @@ folder with the original still present, then runs the IDE and
 edge against a loopback Modbus TCP station. It checks rejected and silent
 stop writes, RETAIN conflicts, the language server, browser editing,
 concurrent saves, stalled downloads, the HMI and the operator panel.
+In each browser it runs the packaged examples on private copies. It
+checks exact 64-bit writes, a missed monitor update, a write arriving
+after program replacement, and cross-file navigation. It follows a
+fault through ST, LD, FBD and SFC and checks that editing the source
+invalidates the old location. The standalone HMI checks distinct
+instances with similar names while values change.
 The Modbus editor checks include a read-only save, draft recovery and a
 second reader holding the old file open during the retry.
 The loopback peer applies a two-register FC16 write and holds its reply
