@@ -160,7 +160,8 @@ async function writeJourney(browser, entry, upstream, gateway) {
   const page = await context.newPage()
   page.setDefaultTimeout(8000)
   const receipt = results.entries[entry] = { writes: [], pageErrors: [], geometry: [], refusals: {} }
-  const assets = []
+  const documents = []
+  const loaded = []
   page.on('pageerror', error => receipt.pageErrors.push(String(error)))
   page.on('request', request => {
     const path = new URL(request.url()).pathname
@@ -173,13 +174,12 @@ async function writeJourney(browser, entry, upstream, gateway) {
     const document = response.request().resourceType() === 'document'
     if (url.origin !== gateway.origin || (!document && !/\.(?:js|css)$/.test(url.pathname))) return
     const file = document ? (entry === 'ide' ? 'index.html' : 'hmi.html') : url.pathname.slice(1)
-    if (response.status() === 304) {
-      assets.push(Promise.resolve({ file, status: 304 }))
-      return
-    }
-    assets.push(Promise.all([response.body(), readFile(join(dist, file))]).then(
-      ([served, local]) => ({ file, status: response.status(), served: hash(served), local: hash(local) }),
-      error => ({ file, error: String(error) }),
+    const status = response.status()
+    loaded.push({ file, status })
+    if (!document || status === 304) return
+    documents.push(response.body().then(
+      body => ({ file, status, served: hash(body) }),
+      error => ({ file, status, error: String(error) }),
     ))
   })
 
@@ -409,17 +409,21 @@ async function writeJourney(browser, entry, upstream, gateway) {
     assert.equal(receipt.writes.length, 1)
     receipt.readback = { before, after: readback, alarm: 'level_high' }
     log('readback', { entry, writes: receipt.writes, ...receipt.readback })
-    receipt.assets = await Promise.all(assets)
-    assert.ok(receipt.assets.some(asset => asset.file === (entry === 'ide' ? 'index.html' : 'hmi.html')))
-    assert.ok(receipt.assets.some(asset => asset.file.endsWith('.js')))
+    receipt.loaded = loaded
+    receipt.assets = [...await Promise.all(documents), ...gateway.assets]
+    assert.ok(loaded.some(asset => asset.file === (entry === 'ide' ? 'index.html' : 'hmi.html')))
+    assert.ok(loaded.some(asset => asset.file.endsWith('.js')))
     const verified = new Set()
-    for (const asset of receipt.assets.filter(asset => asset.status !== 304)) {
-      assert.equal(asset.status, 200, asset.error ?? asset.file)
-      assert.equal(asset.served, asset.local, asset.file)
+    for (const asset of receipt.assets) {
+      if (asset.status === 304) continue
+      assert.equal(asset.status, 200, asset.file)
+      asset.local = hash(await readFile(join(dist, asset.file)))
+      assert.equal(asset.served, asset.local, asset.error ?? asset.file)
       verified.add(asset.file)
     }
-    for (const asset of receipt.assets.filter(asset => asset.status === 304)) {
-      assert.ok(verified.has(asset.file), `Cached ${asset.file} has no verified response in this journey`)
+    for (const asset of [...loaded, ...gateway.assets]) {
+      assert.ok(asset.status === 200 || asset.status === 304, `${asset.file}: ${asset.status}`)
+      assert.ok(verified.has(asset.file), `No verified response for ${asset.file} in this journey`)
     }
     assert.deepEqual(receipt.pageErrors, [])
   } catch (error) {
