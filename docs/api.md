@@ -1423,6 +1423,11 @@ a successful replacement. If nonzero, `output_error` names one and
 `healthy` is false. A good poll or an unrelated write cannot clear that
 failure. A write rejection alone does not make a fresh input stale.
 The count is independent of stop acknowledgements and physical feedback.
+Status and input snapshots have separate sampling times. A quick reconnect
+may finish between samples. A client can see fresh inputs and a connected
+transport while an earlier write is still unconfirmed. Use
+`unconfirmed_outputs` for that condition and `transport_errors` to track
+transfer failures across reconnects.
 
 The IDE and edge subscribe their alarm and history consumers before the
 first scan. They evaluate process alarms from published snapshots, including

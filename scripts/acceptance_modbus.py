@@ -284,6 +284,76 @@ END_PROGRAM
             assert call(status)["device_health"][0]["healthy"]
 
 
+def verify_late_write(host):
+    """A fresh input after reconnect must not confirm a timed-out FC16."""
+    applied = threading.Event()
+    resume = threading.Event()
+    rejected = threading.Event()
+    accept = threading.Event()
+
+    class DelayedStation(Station):
+        def reply(self, pdu):
+            if pdu[0] == 16:
+                if not applied.is_set():
+                    response = super().reply(pdu)
+                    applied.set()
+                    assert resume.wait(8)
+                    return response
+                if not accept.is_set():
+                    rejected.set()
+                    return bytes([0x90, 2])
+            elif pdu[0] == 3 and applied.is_set():
+                # Do not race the snapshot cadence against a 40 ms reconnect.
+                # Hold the first read until the caller can observe the outage.
+                assert resume.wait(8)
+            return super().reply(pdu)
+
+    body = """PROGRAM Main
+VAR feedback, commandWord : UDINT; END_VAR
+commandWord := feedback;
+END_PROGRAM
+"""
+    channels = channel("feedback", 65534, extra='data_type="u32"')
+    channels += channel("commandWord", 0, "write", extra='data_type="u32"')
+    io = mapping("feedback") + mapping("commandWord", direction="output")
+    with DelayedStation() as peer:
+        peer.words.update({65534: 1, 65535: 2})
+        with running(host, peer.transport, channels, body, io) as (call, status):
+            def observed(*, online, confirmed):
+                report = call(status)
+                snap = report.get("last_snapshot") if status == "/status" else call("/api/runtime/snapshot")
+                if not snap or not report["device_health"]:
+                    return False
+                dev = report["device_health"][0]
+                diag = dev["modbus"]
+                value = next(v for v in snap["vars"] if v["name"] == "feedback")
+                if diag["connected"] != online or value["input"]["stale"] != (not online):
+                    return False
+                if value["bits"] != (0x30004 if online else 0x10002):
+                    return False
+                if confirmed:
+                    return dev["healthy"] and not diag["unconfirmed_outputs"] and diag["write_count"] > 0
+                return (not dev["healthy"] and diag["unconfirmed_outputs"] == 1
+                        and "commandWord" in diag["output_error"] and not diag["write_count"])
+
+            try:
+                until(lambda: applied.is_set() and peer.connections >= 2
+                      and observed(online=False, confirmed=False),
+                      "lost write acknowledgement and stale input")
+                assert (peer.words[0], peer.words[1]) == (1, 2)
+                peer.words.update({65534: 3, 65535: 4})
+                resume.set()
+                until(lambda: rejected.is_set() and observed(online=True, confirmed=False),
+                      "fresh input with the write still unconfirmed")
+                assert (peer.words[0], peer.words[1]) == (1, 2)
+                accept.set()
+                until(lambda: observed(online=True, confirmed=True), "replacement write acknowledgement")
+                assert (peer.words[0], peer.words[1]) == (3, 4)
+            finally:
+                resume.set()
+    print(f"{host.name} kept FC16 unconfirmed through reconnect until the next accepted write.")
+
+
 def verify_fairness(host):
     targets = [f"cmd{i}" for i in range(1, 13)]
     declarations = ", ".join(targets) + " : UINT;"
@@ -457,5 +527,6 @@ if __name__ == "__main__":
         verify_images(binary)
         verify_scaling(binary)
         verify_recovery(binary)
+        verify_late_write(binary)
         verify_fairness(binary)
         print(f"Modbus {binary.name} passed (loopback TCP, process images, recovery)")

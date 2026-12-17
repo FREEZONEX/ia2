@@ -246,9 +246,14 @@ stop writes, RETAIN conflicts, the language server, browser editing,
 concurrent saves, stalled downloads, the HMI and the operator panel.
 The Modbus editor checks include a read-only save, draft recovery and a
 second reader holding the old file open during the retry.
-It sets `IA2_NO_BROWSER=1` for the portable launch so the default profile
-is untouched. Browser sessions use temporary profiles. These checks do
-not exercise an actual COM port, driver, physical PLC or real-time scheduler.
+The loopback peer applies a two-register FC16 write and holds its reply
+past the timeout. It then allows reads on the new connection while
+rejecting replacement writes. Both hosts must report fresh input and
+an unconfirmed output until the next accepted write.
+The Windows script sets `IA2_NO_BROWSER=1` for the portable launch so
+the default profile is untouched. Browser sessions use temporary profiles.
+These checks do not exercise an actual COM port, driver, physical PLC or
+real-time scheduler.
 The Unix release suite still covers its shell deployment fixtures and
 the Linux pseudo-terminal exercises.
 
