@@ -541,6 +541,11 @@ probe budget is 15 s, including connection and read retries.
 `decoded` is display text. Floating-point readings may use scientific
 notation to preserve small values. Use `raw_hex` for the exact wire words.
 
+For Modbus TCP, DNS and connection attempts share one `timeout_ms` budget.
+If a name resolves to both IPv6 and IPv4, the other family can connect
+while the preferred one is still pending. Only one connection carries
+Modbus requests. IPv4-mapped IPv6 addresses use IPv4 sockets.
+
 | Method | Path | Purpose |
 |---|---|---|
 | `POST` | `/api/devices` | Create a device. Body: `CreateDeviceRequest { name, protocol }`. |

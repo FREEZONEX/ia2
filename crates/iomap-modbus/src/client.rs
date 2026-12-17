@@ -440,6 +440,68 @@ impl ModbusDevice {
     }
 }
 
+/// One deadline covers DNS and both address families. A failed IPv6
+/// handshake can take longer than the whole Modbus timeout on Windows,
+/// even when localhost has a working IPv4 station. Only the selected
+/// stream is ever handed to Modbus. Losing connects are dropped in place.
+async fn connect_tcp(
+    host: &str,
+    port: u16,
+    deadline: tokio::time::Instant,
+) -> std::io::Result<tokio::net::TcpStream> {
+    use tokio::net::{lookup_host, TcpStream};
+
+    let mut addresses = lookup_host((host, port)).await?.map(|mut addr| {
+        // Winsock's IPv6-only client sockets reject IPv4-mapped literals.
+        addr.set_ip(addr.ip().to_canonical());
+        addr
+    });
+    let first = addresses.next().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "host has no addresses",
+        )
+    })?;
+    let Some(second) = addresses.next() else {
+        return TcpStream::connect(first).await;
+    };
+    let (preferred, alternate): (Vec<_>, Vec<_>) = [first, second]
+        .into_iter()
+        .chain(addresses)
+        .partition(|addr| addr.is_ipv4() == first.is_ipv4());
+    let primary = TcpStream::connect(preferred.as_slice());
+    if alternate.is_empty() {
+        return primary.await;
+    }
+
+    // Stagger the second family, preserving the resolver's preference.
+    // Don't wait out the head start after an immediate refusal.
+    let delay = if first.ip().is_loopback() {
+        Duration::from_millis(10)
+    } else {
+        (deadline.saturating_duration_since(tokio::time::Instant::now()) / 4)
+            .clamp(Duration::from_millis(10), Duration::from_millis(250))
+    };
+    let fallback = TcpStream::connect(alternate.as_slice());
+    tokio::pin!(primary, fallback);
+    match tokio::time::timeout(delay, &mut primary).await {
+        Ok(Ok(socket)) => return Ok(socket),
+        Ok(Err(_)) => return fallback.await,
+        Err(_) => {}
+    }
+    tokio::select! {
+        biased;
+        result = &mut primary => match result {
+            Ok(socket) => Ok(socket),
+            Err(_) => fallback.await,
+        },
+        result = &mut fallback => match result {
+            Ok(socket) => Ok(socket),
+            Err(_) => primary.await,
+        },
+    }
+}
+
 /// Open the configured transport: TCP resolves hostnames or IP literals and
 /// connects within `timeout`; RTU opens the serial port and applies optional
 /// Linux `TIOCSRS485` flags.
@@ -450,24 +512,22 @@ async fn establish(
 ) -> Result<Context, IoError> {
     match transport {
         ModbusTransport::Tcp(p) => {
-            // Try every address of a dual-stack host under one deadline,
-            // including DNS. A v4-only slave may follow a refused ::1.
             let host = p.host.trim();
             let host = host
                 .strip_prefix('[')
                 .and_then(|v| v.strip_suffix(']'))
                 .unwrap_or(host);
-            let stream =
-                tokio::time::timeout(timeout, tokio::net::TcpStream::connect((host, p.port)))
-                    .await
-                    .map_err(|_| {
-                        IoError::Connect(format!(
-                            "connect to {host}:{} timed out after {}ms",
-                            p.port,
-                            timeout.as_millis()
-                        ))
-                    })?
-                    .map_err(|e| IoError::Connect(format!("connect to {host}:{}: {e}", p.port)))?;
+            let deadline = tokio::time::Instant::now() + timeout;
+            let stream = tokio::time::timeout_at(deadline, connect_tcp(host, p.port, deadline))
+                .await
+                .map_err(|_| {
+                    IoError::Connect(format!(
+                        "connect to {host}:{} timed out after {}ms",
+                        p.port,
+                        timeout.as_millis()
+                    ))
+                })?
+                .map_err(|e| IoError::Connect(format!("connect to {host}:{}: {e}", p.port)))?;
             Ok(tcp::attach_slave(stream, Slave(slave_id)))
         }
         ModbusTransport::Rtu(p) => {

@@ -36,6 +36,11 @@ station IDs 1–247 for serial and gateway traffic. Direct TCP also accepts
 0 and 255. Use a positive port, timeout, polling interval and baud rate.
 
 ### TCP
+
+Both the probe and the runtime apply a single connection deadline to DNS,
+IPv6 and IPv4. Only the selected socket exchanges Modbus frames. Use a
+literal IP address to target a specific endpoint.
+
 ```json
 {
   "name": "hmi", "protocol": "modbus",

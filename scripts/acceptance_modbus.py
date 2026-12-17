@@ -136,6 +136,34 @@ def until(check, description, limit=5):
         time.sleep(0.02)
 
 
+def verify_tcp_addresses(host):
+    """An IPv4-only station must remain reachable on a dual-stack PC."""
+    addresses = ["::ffff:127.0.0.1"]
+    try:
+        local = {row[4][0] for row in socket.getaddrinfo("localhost", 0, type=socket.SOCK_STREAM)}
+    except socket.gaierror:
+        local = set()
+    if "127.0.0.1" in local and local <= {"127.0.0.1", "::1"}:
+        addresses.append("localhost")
+    else:
+        print("Skipping localhost, no unambiguous IPv4 loopback mapping")
+    body = "PROGRAM Main VAR input1 : UINT; seen : UINT; END_VAR seen := input1; END_PROGRAM\n"
+    for address in addresses:
+        with Station() as peer:
+            peer.words[17] = 12345
+            transport = peer.transport.replace("127.0.0.1", address)
+            with running(host, transport, channel("input1", 17), body, mapping("input1")) as (call, status):
+                def observed():
+                    snap = call(status)["last_snapshot"] if status == "/status" else call("/api/runtime/snapshot")
+                    return snap and any(v["name"] == "seen" and v["bits"] == 12345 for v in snap["vars"])
+
+                until(observed, f"{address} input on {host.name}")
+                if status != "/status":
+                    assert call(PROBE, {})["ok"]
+            assert peer.frames and all(frame == (1, bytes.fromhex("0300110001")) for frame in peer.frames)
+            print(f"{host.name} read IPv4 station using {address}")
+
+
 def verify_images(host):
     """A changing input must agree across aliases, a write span across all words."""
     inputs = [f"in{i}" for i in range(512)]
@@ -425,6 +453,7 @@ if __name__ == "__main__":
         for rate in (9600, 115200):
             verify_serial(server, rate)
     for binary in (server, edge):
+        verify_tcp_addresses(binary)
         verify_images(binary)
         verify_scaling(binary)
         verify_recovery(binary)
