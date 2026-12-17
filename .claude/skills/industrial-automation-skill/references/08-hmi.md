@@ -161,6 +161,13 @@ writing. Preserve both query strings through proxies. Full snapshots
 and complete status also work. The panel projection omits the force
 table and variable image, and reports only `attention` under `retain`.
 
+On local screens, a change in device health triggers a status refresh.
+Alarm bars share the read with the standalone header. The normal interval
+is two seconds, with closely spaced changes coalesced. Attached edge
+summaries retain their ten-second interval. Read actual write receipts
+and feedback when checking an output. A refreshed alarm bar cannot
+confirm delivery.
+
 The canvas requires a connected feed with an advancing snapshot inside a
 freshness budget: 2 seconds, or twice the runtime's scan cadence when that is
 slower (capped at 30 s), because `scan_count` advances once per PLC scan and

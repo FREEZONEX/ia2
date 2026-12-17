@@ -18,11 +18,7 @@ import { EmptyState } from "@/components/ui/empty-state"
 import { Button } from "@/components/ui/button"
 
 import { HmiCanvas } from "@/components/hmi/HmiCanvas"
-import {
-  HmiHostProvider,
-  type HmiHost,
-  type HmiRuntimeState,
-} from "@/components/hmi/host"
+import { HmiHostProvider, type HmiHost } from "@/components/hmi/host"
 import {
   COMMS_LOST_POLLS,
   derivePanelHealth,
@@ -31,6 +27,7 @@ import {
   type PanelTone,
 } from "@/components/hmi/panel-health"
 import { panelFetch } from "@/components/hmi/panel-fetch"
+import { usePanelStatus } from "@/components/hmi/use-panel-status"
 import { useThemeToggle } from "@/lib/dark-mode"
 import { cn } from "@/lib/utils"
 import { encodeForWrite, runHeaders, writeNotice } from "@/lib/write-encoding"
@@ -81,7 +78,6 @@ export function HmiStandalone() {
   const [slug, setSlug] = useState<string | null>(slugFromLocation)
   const [screens, setScreens] = useState<HmiListEntry[] | null>(null)
   const [listError, setListError] = useState<string | null>(null)
-  const [project, setProject] = useState("")
   const connected = useConnected()
   const { theme, toggle } = useThemeToggle()
 
@@ -115,44 +111,6 @@ export function HmiStandalone() {
       loadScreens()
     }
   }, [connected, screens, listError, loadScreens])
-
-  // Shell-level /status poll: the header must distinguish running /
-  // paused / fault / comms-lost on its own — the alarmbar is per-screen
-  // and a screen may not include one. The same poll carries the standing
-  // alarm count for the compact header chip.
-  const [edgeState, setEdgeState] = useState<HmiRuntimeState | null>(null)
-  const [failedPolls, setFailedPolls] = useState(0)
-  const [alarmsStanding, setAlarmsStanding] = useState(0)
-  useEffect(() => {
-    let cancelled = false
-    let timer: ReturnType<typeof setTimeout> | null = null
-    const tick = async () => {
-      const generation = liveFeedStore.getGeneration()
-      try {
-        const s = await panelStatus()
-        if (cancelled || generation !== liveFeedStore.getGeneration()) return
-        setProject(s.project ?? "")
-        const state = edgeRuntimeState(s)
-        setEdgeState(state)
-        // This poll runs for the whole session, screen or no screen, so it is
-        // the panel's reliable source for the write-freshness budget.
-        liveFeedStore.setScanPeriodMs(state.scanPeriodMs, generation)
-        setAlarmsStanding(s.alarms_standing ?? 0)
-        setFailedPolls(0)
-      } catch {
-        if (!cancelled && generation === liveFeedStore.getGeneration()) setFailedPolls((n) => n + 1)
-      } finally {
-        // Always reschedule even when generation changed mid-flight (e.g. SSE
-        // reconnected during a poll) so the /status heartbeat never dies.
-        if (!cancelled) timer = setTimeout(() => void tick(), 2000)
-      }
-    }
-    void tick()
-    return () => {
-      cancelled = true
-      if (timer !== null) clearTimeout(timer)
-    }
-  }, [])
 
   // The standalone edge stream omits the project's AppEvent envelope.
   const [fullSnapshots, setFullSnapshots] = useState(false)
@@ -211,8 +169,14 @@ export function HmiStandalone() {
       nav: (target) => navigate(target),
       // mode + device_health ride along so the alarmbar can tell
       // paused / device-down apart from a healthy green run.
-      runtimeState: async () =>
-        edgeRuntimeState(await panelStatus()),
+      runtimeState: async () => {
+        const status = await panelStatus()
+        return {
+          ...edgeRuntimeState(status),
+          project: status.project ?? "",
+          alarmsStanding: status.alarms_standing ?? 0,
+        }
+      },
       // Runtime-side surfaces on this same origin (root-relative), same
       // shapes as the IDE's /api/runtime/* endpoints.
       history: (vars, opts) =>
@@ -238,6 +202,10 @@ export function HmiStandalone() {
   const title =
     (slug && screens?.find((s) => s.path === slug)?.title) || slug || ""
 
+  // The shell stays subscribed even on screens with no alarm bar.
+  const { state: edgeState, failedPolls } = usePanelStatus(host)
+  const project = edgeState?.project ?? ""
+  const alarmsStanding = edgeState?.alarmsStanding ?? 0
   const health = derivePanelHealth(edgeState, failedPolls)
   // No chip until a poll succeeded or comms are confirmed lost — a
   // one-frame STOPPED flash on load would be noise, not information.

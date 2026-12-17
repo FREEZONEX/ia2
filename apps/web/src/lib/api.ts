@@ -485,9 +485,9 @@ export function eventsUrl(): string {
  *  agent docs / GET endpoint surface. The IDE uses this on mount and
  *  after detach to recover `running_info` (the page-reload case where
  *  no SSE `started` event will fire for an already-running program). */
-export async function fetchRuntimeStatus(): Promise<RuntimeStatus> {
+export async function fetchRuntimeStatus(signal?: AbortSignal): Promise<RuntimeStatus> {
   return jsonOrThrow(
-    await apiFetch(`/api/runtime/status`),
+    await apiFetch(`/api/runtime/status`, { signal, cache: "no-store" }),
     "GET /api/runtime/status",
   )
 }

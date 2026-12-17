@@ -12,9 +12,10 @@ export function deviceProblem(device: DeviceHealth): string | null {
 }
 
 export function deviceProblems(devices: DeviceHealth[] | undefined | null): string[] {
-  return (devices ?? []).flatMap(device => {
+  const problems: string[] = []
+  for (const device of devices ?? []) {
     const problem = deviceProblem(device)
-    if (!problem) return []
-    return [device.modbus ? device.name + " (" + problem + ")" : device.name]
-  })
+    if (problem) problems.push(device.modbus ? device.name + " (" + problem + ")" : device.name)
+  }
+  return problems
 }

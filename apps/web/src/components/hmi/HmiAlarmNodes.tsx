@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react"
+import { useState } from "react"
 import { Button } from "@/components/ui/button"
 import { alarmStanding, fmtAlarmClock, severityTone, standingCount, type AlarmTone } from "@/lib/alarms"
 import { cn } from "@/lib/utils"
-import { liveFeedStore, useRunId } from "@/state/live-feed"
+import { useRunId } from "@/state/live-feed"
 import { useLiveAlarms } from "@/lib/use-live-alarms"
-import type { HmiHost, HmiRuntimeState } from "./host"
+import type { HmiHost } from "./host"
+import { usePanelStatus } from "./use-panel-status"
 import { derivePanelHealth, type PanelTone } from "./panel-health"
 
 /** Fault + run-state strip. Calm when nothing is wrong (ISA-101: color
@@ -50,33 +51,7 @@ function PriorityMark({ shape, className }: { shape: PriorityShape; className?: 
 }
 
 export function AlarmBar({ host, summary = false }: { host: HmiHost; summary?: boolean }) {
-  const [state, setState] = useState<HmiRuntimeState | null>(null)
-  const [failedPolls, setFailedPolls] = useState(0)
-  useEffect(() => {
-    let cancelled = false
-    let timer: ReturnType<typeof setTimeout> | null = null
-    const tick = async () => {
-      const generation = liveFeedStore.getGeneration()
-      try {
-        const s = await host.runtimeState()
-        if (!cancelled && generation === liveFeedStore.getGeneration()) {
-          setState(s)
-          setFailedPolls(0)
-          liveFeedStore.setScanPeriodMs(s.scanPeriodMs, generation)
-        }
-      } catch {
-        if (!cancelled && generation === liveFeedStore.getGeneration()) setFailedPolls((n) => n + 1)
-      }
-      // Remote summaries make a shared SSH-backed read. Keep them off
-      // the faster local poll and never queue a second outstanding call.
-      if (!cancelled) timer = setTimeout(() => void tick(), host.alarmSummaryOnly ? 10_000 : 2000)
-    }
-    void tick()
-    return () => {
-      cancelled = true
-      if (timer !== null) clearTimeout(timer)
-    }
-  }, [host])
+  const { state, failedPolls } = usePanelStatus(host)
   const unavailable = host.alarmSummaryOnly && failedPolls > 0
   const health = derivePanelHealth(state, failedPolls)
   if (summary) {

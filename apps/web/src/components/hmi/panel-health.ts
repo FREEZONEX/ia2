@@ -21,9 +21,8 @@ import { outputLatchMessage } from "@/lib/output-latch"
 
 import type { HmiRuntimeState } from "./host"
 
-/** Consecutive failed status polls (2 s cadence) before the panel calls
- *  the runtime unreachable. One miss is a network blip; two is a dead
- *  runtime — keeping the last state green forever is not an option. */
+/** Two failed display reads indicate lost communication. Local retries
+ *  wait two seconds even when multiple device conditions change. */
 export const COMMS_LOST_POLLS = 2
 
 export type PanelTone = "ok" | "idle" | "warn" | "alert"
