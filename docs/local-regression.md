@@ -68,6 +68,10 @@ over a private PTY at 9600 and 115200 baud. A PTY cannot verify electrical
 timing or transceiver direction. The `release` suite also uses WebKit to
 change a range while its response is delayed, navigate with unsaved
 changes, and keep typing while a device reload or save is pending.
+A [browser check](../apps/web/scripts/check-modbus-tuning.mjs) also edits six mapped channels in the IDE.
+The IDE and edge then run that saved project in turn. The peer checks
+reversed and clamped scaling, a float spanning offsets 65534–65535 in
+DCBA order echoed as BADC, and a masked write that preserves adjacent bits.
 Run just the wire checks after building the binaries with
 `python3 -B scripts/acceptance_modbus.py target/release/server target/release/ia2-runtime`.
 Append `apps/web/dist` to include WebKit against a built IDE.
@@ -232,7 +236,8 @@ $bin = New-Item -ItemType Directory -Force target\bundles\windows-x86_64\bin
 }
 python -X utf8 scripts/release/package.py target/bundles target/windows-assets --target windows-x86_64 --revision 2
 if ($LASTEXITCODE) { throw "Packaging failed" }
-$zip = Get-Item target\windows-assets\*.zip
+$zip = Get-Item -Path 'target\windows-assets\ia2-*-windows-x86_64-web-r2.zip' -ErrorAction Stop
+if (@($zip).Count -ne 1) { throw "Expected one Windows r2 ZIP" }
 Expand-Archive -LiteralPath $zip.FullName -DestinationPath target\unpacked -ErrorAction Stop
 python -B -X utf8 scripts/acceptance_windows.py "target\unpacked\$($zip.BaseName)" --browser msedge --browser chrome
 if ($LASTEXITCODE) { throw "Windows acceptance failed" }
@@ -265,7 +270,11 @@ reopens the file. The check compares every byte with the expected source.
 This uses browser input events and does not operate a physical keyboard
 or test a specific Windows input method.
 The Modbus editor checks include a read-only save, draft recovery and a
-second reader holding the old file open during the retry.
+second reader holding the old file open during the retry. On the six-channel
+project, the test tries Ctrl+S with a reserved unit ID, zero-width scale,
+negative deadband, bit 16, a two-register overrun and overlapping outputs.
+Only the corrected configuration may reach disk. The test uses unit 0
+in Edge and 255 in Chrome on a direct loopback TCP connection.
 The loopback peer applies a two-register FC16 write and holds its reply
 past the timeout. It then allows reads on the new connection while
 rejecting replacement writes. Both hosts must report fresh input and

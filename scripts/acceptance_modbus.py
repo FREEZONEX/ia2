@@ -77,6 +77,10 @@ class Station(ThreadingTCPServer):
                 self.fault = None
                 return None
             return pdu
+        if fc == 22:
+            or_mask, = struct.unpack(">H", pdu[5:])
+            self.words[addr] = (self.words[addr] & n) | (or_mask & ~n)
+            return pdu
         assert fc == 16 and pdu[5] == n * 2
         values = struct.unpack(f">{n}H", pdu[6:])
         self.words.update(enumerate(values, addr))
@@ -425,6 +429,64 @@ def verify_probe(server, web):
             assert all(p[0] in (1, 3) for _, p in peer.frames)
 
 
+def verify_channel_edits(server, edge, web):
+    """Run the same browser-edited device file on both hosts without hand edits."""
+    body = """PROGRAM Main
+VAR
+    flowIn, flowOut, tempIn, tempOut : REAL;
+    flagIn, maskOut : BOOL;
+END_VAR
+flowOut := flowIn;
+tempOut := tempIn;
+maskOut := flagIn;
+END_PROGRAM
+"""
+    inputs = {"flowIn": 10, "tempIn": 65535, "flagIn": 20}
+    outputs = {"flowOut": 1002, "tempOut": 1010, "maskOut": 1012}
+    channels = "".join(channel(k, v) for k, v in inputs.items())
+    channels += "".join(channel(k, v, "write") for k, v in outputs.items())
+    links = "".join(mapping(k) for k in inputs) + "".join(mapping(k, direction="output") for k in outputs)
+
+    with Station() as peer, isolated(server, web) as (addr, env), closing(HTTPConnection(addr, timeout=10)) as c:
+        home = Path(env["HOME"])
+        path = project(home, peer.transport, channels, body, links, poll=25, extra="max_span_gap=0")
+        call = requests(c)
+        call("/api/projects/open", {"path": str(path)})
+        unit = 0 if env.get("IA2_WINDOWS_BROWSER") == "msedge" else 255
+        subprocess.run(["node", "apps/web/scripts/check-modbus-tuning.mjs", str(unit)],
+                       env=dict(env, SRV="http://" + addr), cwd=ROOT, check=True, timeout=60)
+        assert not peer.frames and not call("/api/project/validate", {})
+        device = path / "devices/loop.toml"
+        saved = device.read_bytes()
+
+        def exercise():
+            start = len(peer.frames)
+            # Two reversed scale endpoints, an interior value, clamping, and
+            # one step larger than the configured 0.125 engineering deadband.
+            for raw, scaled, flag, bits in [(0, 10000, False, 0xc12e1234), (12500, 3750, True, 0x409c5678),
+                                            (20000, 0, False, 0xc3800400), (32000, 0, True, 0x41220000),
+                                            (19950, 25, False, 0xc0180000)]:
+                a, b, c, d = bits.to_bytes(4, "big")
+                peer.words.update({10: raw, 20: 0x0fd6 | (flag << 15), 65534: d << 8 | c, 65535: b << 8 | a})
+                # DCBA in, BADC out. FC22 must preserve every bit except bit 5.
+                expected = [scaled, b << 8 | a, d << 8 | c, 0xb59a | (flag << 5)]
+                until(lambda: [peer.words.get(i) for i in (1002, 1010, 1011, 1012)] == expected,
+                      f"edited channels, input {raw}, expected registers {expected}")
+            assert {pdu[0] for _, pdu in peer.frames[start:]} == {3, 6, 16, 22}
+            assert all(u == unit for u, _ in peer.frames)
+
+        peer.words[1012] = 0xb59a
+        call("/api/run", {})
+        exercise()
+        call("/api/stop", {})
+        peer.words.clear()
+        peer.words[1012] = 0xb59a
+        with serving([edge, "--project-dir", path, "--state-dir", home / "state"], env):
+            exercise()
+        assert not peer.errors and device.read_bytes() == saved
+        print(f"Modbus unit {unit} passed on both hosts (browser edits, scaling, byte order, masked writes)")
+
+
 def verify_demo(server):
     with isolated(server, demo=True) as (_, env):
         with socket.create_connection(("127.0.0.1", int(env["IA2_DEMO_PORT"])), timeout=5) as client, \
@@ -518,6 +580,8 @@ if __name__ == "__main__":
     server, edge, *web = [Path(arg).resolve(strict=True) for arg in sys.argv[1:]]
     verify_demo(server)
     verify_probe(server, web[0] if web else None)
+    if web:
+        verify_channel_edits(server, edge, web[0])
     verify_schedule(server)
     if sys.platform == "linux":
         for rate in (9600, 115200):
