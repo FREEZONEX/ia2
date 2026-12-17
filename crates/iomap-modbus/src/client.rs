@@ -552,7 +552,11 @@ async fn establish(
                     "transport.rs485 requires Linux RTS direction control. Windows did not open the port. For an auto-direction adapter, set RS485 direction to Off.".into(),
                 ));
             }
-            let builder = tokio_serial::new(p.serial_device.trim(), p.baud_rate)
+            #[cfg(windows)]
+            let port = p.port_name();
+            #[cfg(not(windows))]
+            let port = p.serial_device.trim();
+            let builder = tokio_serial::new(port, p.baud_rate)
                 .data_bits(match p.data_bits {
                     ModbusDataBits::Five => SerialDataBits::Five,
                     ModbusDataBits::Six => SerialDataBits::Six,

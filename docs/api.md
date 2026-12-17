@@ -518,6 +518,10 @@ requests, set `inter_frame_delay_ms`. Use `slave_id` 1–247 for RTU
 and gateways. Direct TCP also accepts 0 and 255.
 The RTU driver waits at least 3.5 character times through 19,200 baud and
 1.75 ms above that, or a longer `inter_frame_delay_ms` when configured.
+Each RTU device needs its own serial port. Project validation treats
+`COM21`, `com21`, `\\.\COM21` and `\\?\COM21` as the same port even when
+editing on another OS. On Windows the driver gets the bare `COM21` name.
+Unix paths retain their case.
 The IDE can save a Linux target's `transport.rs485` setting on Windows.
 A Windows host refuses to open a local port with this setting. A probe
 returns `ok: false` with the reason. Omit the setting for an adapter

@@ -139,11 +139,11 @@ pub fn validate_devices(devices: &[Device]) -> Vec<DeviceIssue> {
     }
     // Check for two Modbus RTU devices opening the same serial port —
     // independent adapters cannot share a half-duplex UART without collisions.
-    let mut rtu_ports: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut rtu_ports: HashMap<String, Vec<&str>> = HashMap::new();
     for device in devices {
         if let ProtocolConfig::Modbus(cfg) = &device.config {
             if let crate::types::ModbusTransport::Rtu(rtu) = &cfg.transport {
-                let port = rtu.serial_device.trim();
+                let port = rtu.port_name();
                 if !port.is_empty() {
                     rtu_ports
                         .entry(port)

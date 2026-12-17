@@ -473,6 +473,28 @@ END_PROGRAM
         call("/api/stop", {})
 
 
+def verify_rtu_port_ownership(server):
+    """Validate offline, even on a host without COM ports. Do not start the project."""
+    with isolated(server) as (addr, env), closing(HTTPConnection(addr, timeout=10)) as conn:
+        def rtu(port):
+            return f"kind='rtu'\nserial_device='{port}'\nbaud_rate=19200"
+
+        path = project(Path(env["HOME"]), rtu("COM21"), channel("sample", 0), "PROGRAM Main END_PROGRAM\n")
+        template = (path / "devices/loop.toml").read_text()
+        for name, port in [("alias", r"\\.\com21"), ("other", "COM22"),
+                           ("upper", "/dev/ttyUSB0"), ("lower", "/dev/ttyusb0")]:
+            device = template.replace('name="loop"', f'name="{name}"').replace(rtu("COM21"), rtu(port))
+            (path / f"devices/{name}.toml").write_text(device)
+        call = requests(conn)
+        call("/api/projects/open", {"path": str(path)})
+        errors = call("/api/project/validate", {})
+        assert len(errors) == 2, errors
+        for owner in ("loop", "alias"):
+            assert any(e["code"] == "device-validate"
+                       and f"device '{owner}': serial port 'COM21'" in e["message"] for e in errors), errors
+        assert not call("/api/runtime/status")["running"]
+
+
 def verify_probe(server, web):
     with Station() as peer, isolated(server, web) as (addr, env), closing(HTTPConnection(addr, timeout=10)) as c:
         source = "PROGRAM Main\nVAR total : DINT; END_VAR\ntotal := total + 1;\nEND_PROGRAM\n"
@@ -667,6 +689,7 @@ if __name__ == "__main__":
         raise RuntimeError("run without Python -O")
     server, edge, *web = [Path(arg).resolve(strict=True) for arg in sys.argv[1:]]
     verify_demo(server)
+    verify_rtu_port_ownership(server)
     verify_probe(server, web[0] if web else None)
     if web:
         verify_channel_edits(server, edge, web[0])

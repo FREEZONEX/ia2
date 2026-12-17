@@ -506,6 +506,28 @@ pub struct ModbusRtuParams {
     pub rs485: Option<ModbusRs485>,
 }
 
+impl ModbusRtuParams {
+    /// Key for exclusive port ownership, including projects authored on another OS.
+    /// The Windows async serial driver adds its own device prefix when reopening
+    /// the port. Pass it the bare COM name. Preserve case for all other paths.
+    pub fn port_name(&self) -> String {
+        let path = self.serial_device.trim();
+        let name = path
+            .strip_prefix(r"\\.\")
+            .or_else(|| path.strip_prefix(r"\\?\"))
+            .unwrap_or(path);
+        if let Some((prefix, number)) = name.split_at_checked(3) {
+            if prefix.eq_ignore_ascii_case("COM")
+                && !number.is_empty()
+                && number.bytes().all(|b| b.is_ascii_digit())
+            {
+                return name.to_ascii_uppercase();
+            }
+        }
+        path.to_owned()
+    }
+}
+
 /// Linux RS485 (`TIOCSRS485`) direction-control settings for an RTU port.
 /// Applied on Linux. Windows refuses a local connection requesting
 /// this mode before opening the port. Other hosts warn and ignore it.

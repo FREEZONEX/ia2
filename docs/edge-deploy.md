@@ -687,7 +687,10 @@ and `output_error` until a valid replacement succeeds for that channel.
 Check `connected` and `last_good_age_ms` separately. A healthy read does
 not confirm an output, and the last recorded error can outlive recovery.
 
-Use RTU station IDs 1–247. Direct Modbus TCP additionally accepts 0 and
+Use one RTU device per serial port and station IDs 1–247. Use `COM21` on
+Windows. Preflight treats `com21` and `\\.\COM21` as the same port, even
+with different station IDs. Unix paths remain case-sensitive.
+Direct Modbus TCP additionally accepts 0 and
 255. Configure a positive TCP port, timeout and poll period. Use explicit
 read access for readbacks that share an address with an output. Overlapping
 writers, even on an unused channel or the second word of a 32-bit value,
