@@ -123,7 +123,7 @@ def serial_configuration(ide):
 def debug_examples(bundle, browser, evidence):
     """Open only device-free copies of the examples shipped in this ZIP."""
     for check, name in (("monitor", "native_writes"), ("faults", "native_faults"),
-                        ("instances", "native_instances")):
+                        ("instances", "native_instances"), ("source", "native_writes")):
         with private_home() as (home, env):
             project = shutil.copytree(bundle / "examples" / name, home / name)
             assert not (project / "devices").exists()
@@ -131,6 +131,10 @@ def debug_examples(bundle, browser, evidence):
                        PATH=os.pathsep.join((str(bundle / "bin"), env["PATH"])))
             if evidence:
                 env["IA2_BROWSER_EVIDENCE_DIR"] = evidence
+            if check == "source":
+                station = project / "pous/station.st"
+                source = station.read_text(encoding="utf-8-sig")
+                station.write_bytes(("(* 液位 🧪 *)\r\n" + source.replace("\n", "\r\n")).encode("utf-8-sig"))
             if check == "instances":
                 (project / "hmi").mkdir(exist_ok=True)
                 (project / "hmi/ownership.hmi.json").write_text(

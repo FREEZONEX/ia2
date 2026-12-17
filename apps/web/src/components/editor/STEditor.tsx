@@ -12,6 +12,7 @@ import { ACID_DARK, ACID_LIGHT, defineAcidThemes } from "./acid-theme"
 import {
   LANGUAGE_ID,
   builtins,
+  editorColumn,
   editorOptions,
   keywords,
   languageConfiguration,
@@ -98,6 +99,10 @@ export function STEditor({
   const handleMount: OnMount = useCallback((ed, monaco) => setView([ed, monaco]), [])
   const dark = useDarkMode()
   const theme = dark === "dark" ? ACID_DARK : ACID_LIGHT
+
+  // Monaco keeps a leading BOM outside the editable text. Keep it in the
+  // file buffer for saves and undo. File positions include the prefix.
+  const prefix = value.startsWith("\uFEFF") ? "\uFEFF" : ""
 
   const options = useMemo(
     () => ({
@@ -236,11 +241,11 @@ export function STEditor({
     if (!reveal || !view) return
     const [ed] = view
     const lineNumber = Math.max(1, reveal.line)
-    const column = Math.max(1, reveal.column)
+    const column = editorColumn(prefix, lineNumber, reveal.column)
     ed.revealPositionInCenter({ lineNumber, column })
     ed.setPosition({ lineNumber, column })
     ed.focus()
-  }, [reveal, view])
+  }, [reveal, view, prefix])
 
   useEffect(() => {
     if (!view) return
@@ -264,29 +269,33 @@ export function STEditor({
     const [editor, monaco] = view
     const model = editor.getModel()
     if (!model) return
+    function markerRange(at: Pick<CheckDiagnostic, "start_line" | "start_column" | "end_line" | "end_column">) {
+      const startColumn = editorColumn(prefix, at.start_line, at.start_column)
+      const end = editorColumn(prefix, at.end_line, at.end_column)
+      return {
+        startLineNumber: at.start_line,
+        startColumn,
+        endLineNumber: at.end_line,
+        endColumn: at.end_line === at.start_line ? Math.max(end, startColumn + 1) : end,
+      }
+    }
     const markers = diagnostics.map((d) => {
       const ctx = d.context.length > 0 ? ` — ${d.context.join(", ")}` : ""
       return {
         severity: monaco.MarkerSeverity.Error,
         message: `${d.code}: ${d.message}${ctx}`,
-        startLineNumber: d.start_line,
-        startColumn: d.start_column,
-        endLineNumber: d.end_line,
-        endColumn: Math.max(d.end_column, d.start_column + 1),
+        ...markerRange(d),
         code: d.code,
         source: "ia2-st",
         relatedInformation: d.related.map((r) => ({
           resource: model.uri,
           message: r.message,
-          startLineNumber: r.start_line,
-          startColumn: r.start_column,
-          endLineNumber: r.end_line,
-          endColumn: Math.max(r.end_column, r.start_column + 1),
+          ...markerRange(r),
         })),
       }
     })
     monaco.editor.setModelMarkers(model, "iec61131", markers)
-  }, [diagnostics, view])
+  }, [diagnostics, view, prefix])
 
   return (
     <Suspense fallback={loading}>
@@ -296,10 +305,10 @@ export function STEditor({
         language={LANGUAGE_ID}
         path={pouPath ? pouDocumentUri(pouPath) : undefined}
         saveViewState={false}
-        value={value}
+        value={value.slice(prefix.length)}
         theme={theme}
         beforeMount={prepareEditor}
-        onChange={(v) => onChange(v ?? "")}
+        onChange={(v) => onChange(prefix + (v ?? ""))}
         onMount={handleMount}
         loading={loading}
         options={options}

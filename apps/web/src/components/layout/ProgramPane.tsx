@@ -8,6 +8,7 @@ import { LDEditor } from "@/components/editor/LDEditor"
 import { SFCEditor } from "@/components/editor/SFCEditor"
 import type { SourceLink } from "@/components/editor/project-links"
 import { useProgramCheck } from "@/components/editor/shared/useProgramCheck"
+import { editorColumn } from "@/components/editor/iec61131-language"
 import { STEditor } from "@/components/editor/STEditor"
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
@@ -255,7 +256,7 @@ export function ProgramPane({ active = true }: { active?: boolean }) {
             {!diagram && problemsOpen && diagnostics.length > 0 && (
               <DiagnosticsBanner
                 diagnostics={diagnostics}
-                formatLocation={(d) => `line ${d.start_line}:${d.start_column}`}
+                formatLocation={(d) => `line ${d.start_line}:${editorColumn(source, d.start_line, d.start_column)}`}
                 onJump={(d) =>
                   setReveal({
                     path: currentPou.path,
