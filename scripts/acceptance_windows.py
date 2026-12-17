@@ -10,10 +10,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from urllib.parse import quote
 
 from acceptance_documents import assets, screens, verify as verify_documents
-from acceptance_modbus import PROBE, channel, project
+from acceptance_modbus import PROBE, Station, channel, mapping, project, running, until
 from acceptance_shutdown import verify, verify_device_stop, verify_stop_during_connect
 from acceptance_watchdog import verify as verify_watchdog
 from ia2_local import private_home, requests, serving
@@ -106,6 +107,25 @@ def portable(bundle):
     print("Portable startup, second launch, restart, workspace copy and virtual simulation passed")
 
 
+def read_cadence(host):
+    """Count requests at an idle station. Output traffic can hide a coarse timer."""
+    body = "PROGRAM Main\nVAR sensor, sample : UINT; END_VAR\nsample := sensor;\nEND_PROGRAM\n"
+    with Station() as peer, running(host, peer.transport, channel("sensor", 65535),
+                                    body, mapping("sensor"), poll=5) as (call, status):
+        until(lambda: peer.generation >= 12, "read-only warmup")
+        start = time.monotonic()
+        first = peer.generation
+        time.sleep(1.5)
+        elapsed = time.monotonic() - start
+        hz = (peer.generation - first) / elapsed
+        device = call(status)["device_health"][0]
+        assert device["healthy"] and not peer.words and peer.connections == 1
+        # A 15.6 ms wait gives about 64 Hz. Allow substantial headroom
+        # below 200 Hz on a busy developer machine.
+        assert 100 <= hz <= 220, (host, hz, device)
+        print(f"Modbus {host.name} read-only at 5 ms: {hz:.1f} requests/s")
+
+
 def serial_configuration(ide):
     # A Linux-targeted project can be edited, but the Windows probe must
     # reject unsupported direction control before trying to open any port.
@@ -177,6 +197,7 @@ def main():
     screens(ide, edge)
     assets(ide, edge)
     for host in (ide, edge):
+        read_cadence(host)
         verify_watchdog(host, edge=host == edge)
         for reply in ("ack", "reject", "silent"):
             verify_device_stop(host, edge=host == edge, reply=reply)

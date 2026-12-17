@@ -83,6 +83,19 @@ fn effective_poll_interval(config: &ModbusConfig) -> Duration {
     Duration::from_millis(config.poll_interval_ms.max(min_ms) as u64)
 }
 
+/// Keep the poll phase after a slow request without replaying skipped
+/// reads. The period is a positive u32 count of milliseconds, so its
+/// remainder in nanoseconds always fits in u64.
+fn advance_poll(due: tokio::time::Instant, period: Duration) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    let late = now.duration_since(due);
+    if late < period {
+        return due + period;
+    }
+    let offset = late.as_nanos() % period.as_nanos();
+    now + (period - Duration::from_nanos(offset as u64))
+}
+
 fn unhealthy_threshold(config: &ModbusConfig) -> u32 {
     config
         .unhealthy_after_failures
@@ -1371,7 +1384,8 @@ async fn poll_task(
         .output_refresh_ms
         .filter(|&ms| ms > 0)
         .map(|ms| Duration::from_millis(ms as u64));
-    let mut next_refresh = tokio::time::Instant::now() + output_refresh.unwrap_or_default();
+    let refresh_deadline = || output_refresh.map(|period| tokio::time::Instant::now() + period);
+    let mut next_refresh = refresh_deadline();
     let mut health = HealthTracker::new(unhealthy_threshold(&config));
     let mut backoff = Backoff::new(initial_backoff(&config), RECONNECT_BACKOFF_CAP);
     let mut link = Some(client);
@@ -1380,12 +1394,8 @@ async fn poll_task(
     let mut just_polled = false;
     let mut write_until = tokio::time::Instant::now();
 
-    let mut tick = tokio::time::interval(interval);
-    // Keep the original cadence across delays. A missed period is not
-    // a reason to issue a burst of reads or move every later deadline.
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // Consume the immediate tick — connect() already ran the seed poll.
-    tick.tick().await;
+    // connect() already ran the seed poll.
+    let mut next_poll = tokio::time::Instant::now() + interval;
 
     loop {
         // Control stays first. If a poll overruns, a permanently ready
@@ -1402,9 +1412,22 @@ async fn poll_task(
             biased;
             cmd = ctrl_rx.recv() => Work::Control(cmd),
             _ = writes.ready(&write_notify), if link.is_some() && prefer_write => Work::Write,
-            _ = tokio::time::sleep_until(next_refresh), if link.is_some() && output_refresh.is_some() => Work::Refresh,
-            due = tick.tick(), if link.is_some() => Work::Poll(due),
-            _ = tokio::time::sleep_until(retry_at), if link.is_none() => Work::Poll(tokio::time::Instant::now()),
+            timed = async {
+                let Some(active) = &mut link else {
+                    tokio::time::sleep_until(retry_at).await;
+                    return Work::Poll(tokio::time::Instant::now());
+                };
+                // Choose the earlier deadline before waiting. A delayed
+                // refresh must not keep overtaking an overdue input poll.
+                if let Some(at) = next_refresh.filter(|at| *at <= next_poll) {
+                    active.wait_until(at).await;
+                    return Work::Refresh;
+                }
+                let due = next_poll;
+                active.wait_until(due).await;
+                next_poll = advance_poll(due, interval);
+                Work::Poll(due)
+            } => timed,
             _ = writes.ready(&write_notify), if link.is_some() && !prefer_write => Work::Write,
         };
         if !matches!(work, Work::Refresh) {
@@ -1436,7 +1459,7 @@ async fn poll_task(
             Work::Refresh => {
                 // Invalidate the deduplication cache. Only a later scan can
                 // supply a new command, even after a long pause or an outage.
-                next_refresh = tokio::time::Instant::now() + output_refresh.unwrap_or_default();
+                next_refresh = refresh_deadline();
                 if let Ok(mut p) = pending.lock() {
                     p.refresh();
                 }
@@ -1448,9 +1471,8 @@ async fn poll_task(
                         Ok(ctx) => {
                             tracing::info!(device = %device, "modbus transport re-established");
                             link = Some(ctx);
-                            tick.reset();
-                            next_refresh =
-                                tokio::time::Instant::now() + output_refresh.unwrap_or_default();
+                            next_poll = tokio::time::Instant::now() + interval;
+                            next_refresh = refresh_deadline();
                             spans = plan_spans_with_gap(
                                 &config.channels,
                                 config.max_span_gap.unwrap_or(DEFAULT_MAX_SPAN_GAP),

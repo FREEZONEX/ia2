@@ -2,6 +2,8 @@
 //! The same link serves the seed, periodic reads, output batches and stop.
 
 use super::{establish, request_timeout, ModbusConfig, ModbusTransport, XferError};
+#[cfg(windows)]
+use iocore::realtime::AsyncDeadlineTimer;
 use iocore::IoError;
 use project::{ModbusParity, ModbusStopBits};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +19,8 @@ pub(super) struct Link {
     timeout: Duration,
     settle: Duration,
     next_request: Instant,
+    #[cfg(windows)]
+    timer: Option<AsyncDeadlineTimer>,
     pub(super) batch_coils: bool,
     pub(super) batch_registers: bool,
     mask_write: bool,
@@ -49,10 +53,31 @@ impl Link {
                 config.inter_frame_delay_ms.unwrap_or(0).into(),
             )),
             next_request: Instant::now() + silence,
+            #[cfg(windows)]
+            timer: AsyncDeadlineTimer::open()
+                .inspect_err(|error| tracing::warn!(%error, "using Tokio for Modbus timing"))
+                .ok(),
             batch_coils: true,
             batch_registers: true,
             mask_write: true,
         })
+    }
+
+    /// The single link owner waits for polls, output refresh and wire
+    /// turnaround in sequence. On Windows a coarse async sleep can turn a
+    /// 5 ms deadline into a 15.6 ms wait on a quiet connection.
+    pub(super) async fn wait_until(&mut self, deadline: Instant) {
+        #[cfg(windows)]
+        if let Some(timer) = &mut self.timer {
+            match timer.wait(deadline.into_std()).await {
+                Ok(()) => return,
+                Err(error) => {
+                    tracing::warn!(%error, "using Tokio for Modbus timing");
+                    self.timer = None;
+                }
+            }
+        }
+        tokio::time::sleep_until(deadline).await;
     }
 
     /// `inhibit` is supplied only for ordinary output operations, including
@@ -64,7 +89,7 @@ impl Link {
         inhibit: Option<&AtomicBool>,
     ) -> Result<Response, XferError> {
         if !self.settle.is_zero() && Instant::now() < self.next_request {
-            tokio::time::sleep_until(self.next_request).await;
+            self.wait_until(self.next_request).await;
         }
         if inhibit.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return Err(XferError::Inhibited);

@@ -510,8 +510,12 @@ Use a tagged `transport` object. Legacy top-level TCP `host` and `port`
 are accepted together only when `transport` is absent. TCP port, poll
 interval, explicit timeout, RTU baud rate and `unhealthy_after_failures`
 must be positive. The effective poll interval has a floor of 5 ms for
-TCP and 10 ms for RTU. Zero disables `output_refresh_ms`. Use
-`slave_id` 1–247 for RTU and gateways. Direct TCP also accepts 0 and 255.
+TCP and 10 ms for RTU. A positive `output_refresh_ms` periodically
+clears output deduplication. The next scan must still submit a valid
+command. A delayed scan or a busy connection can shift the actual write.
+Zero disables periodic refresh. To require a minimum pause between
+requests, set `inter_frame_delay_ms`. Use `slave_id` 1–247 for RTU
+and gateways. Direct TCP also accepts 0 and 255.
 The RTU driver waits at least 3.5 character times through 19,200 baud and
 1.75 ms above that, or a longer `inter_frame_delay_ms` when configured.
 The IDE can save a Linux target's `transport.rs485` setting on Windows.
@@ -1415,8 +1419,12 @@ atomic at the slave.
 historical `last_error`. Poll durations can have fractional milliseconds.
 `poll_count` counts complete successful reads. Until the first one,
 `last_good_age_ms` is 0 and no successful read time is available.
-`poll_overruns` counts completed polls that missed the next deadline,
-including time queued behind a wire operation. RTT covers the read itself.
+`poll_overruns` counts successful polls that finished late, including
+time spent waiting to run or queued behind a wire operation. It does not
+count each skipped period. RTT covers the read itself. To check actual
+throughput, measure the change in `poll_count` over elapsed time. One
+poll can contain several requests. The actual rate depends on scheduling
+and device response time. Workers skip elapsed periods.
 The dispatcher checks for a due read between output runs and resumes
 the remaining addresses in order. An overlong read cycle allows up to
 one poll period for pending writes before the next read. An admitted

@@ -1024,6 +1024,14 @@ deadline passes, it skips the remaining ordinary writes. The VM can keep
 running. A write already handed to an adapter may complete. A later
 safe-value acknowledgement cannot establish what the device did in between.
 
+Each Windows Modbus connection uses one high-resolution timer for
+polling, output refresh and inter-frame waits. A thread-pool wait
+wakes the I/O task. The worker skips elapsed poll periods. IA2 logs a warning and falls back to the async runtime
+clock if it cannot create or arm the timer. Polls can then be much
+slower than requested, especially on a quiet read-only connection.
+Compare `device_health[].modbus.poll_count` over time with the configured
+period. A low `scan_overruns` count alone says nothing about input age.
+
 On Windows the dedicated timer-driven scan thread normally requests
 [relative priority +2](https://learn.microsoft.com/en-us/windows/win32/procthread/scheduling-priorities)
 (base 10 in a normal process). This reduces interference from competing

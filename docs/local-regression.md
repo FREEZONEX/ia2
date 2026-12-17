@@ -295,6 +295,11 @@ project in both hosts, the peer must receive the configured stop value
 (12.5 engineering units encoded as 2500), including on edge shutdown.
 The test uses unit 0
 in Edge and 255 in Chrome on a direct loopback TCP connection.
+For each Windows host, a read-only peer counts FC03 requests for 1.5 s
+at a 5 ms setting. A range of 100–220 requests per second distinguishes
+a coarse 15.6 ms wait from a working 200 Hz target under light load.
+Run this check on an otherwise idle machine. Record the measured rate
+separately from PLC scan timing.
 The loopback peer applies a two-register FC16 write and holds its reply
 past the timeout. It then allows reads on the new connection while
 rejecting replacement writes. Both hosts must report fresh input and

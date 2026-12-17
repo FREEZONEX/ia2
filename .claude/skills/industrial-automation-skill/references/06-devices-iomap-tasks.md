@@ -106,6 +106,11 @@ Register channels accept optional fields (defaults: `u16`, `hi_lo`, `access: "wr
 - **Closed-loop device timing/resilience** (all optional): `poll_interval_ms` (positive, effective minimum 5 ms TCP / 10 ms RTU), `timeout_ms` (positive), `reconnect_backoff_ms` (effective minimum 10 ms), `inter_frame_delay_ms` (RS-485 settle), `max_span_gap` (default 8; 0 = no gap bridging), `unhealthy_after_failures` (positive, default 3, set 1 for the first failed poll), `output_refresh_ms` (periodic re-push of unchanged outputs for slave power-cycle recovery).
 - **Virtual health channels**: every Modbus device automatically exposes read-only input channels `_healthy` (`BOOL`) and `_poll_age_ms` (`DINT`) so PLC logic can directly interlock on link loss or stale measurements.
 
+To check the actual refresh rate, sample `device_health[].modbus.poll_count`
+twice and divide the difference by elapsed seconds. Check `last_good_age_ms`
+and `poll_overruns` as well. A normal scan rate can coexist with slow inputs.
+On Windows look for a Modbus timer fallback warning in the host log.
+
 When columns extend beyond the viewport, use the left and right arrows
 beside Add channel to reach tuning and variable links. Previous and Next
 change the page of channels. The Web editor keeps temporarily inactive
