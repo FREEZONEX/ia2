@@ -89,6 +89,25 @@ try {
   await field('Write deadband').fill('-1')
   await blocked(/Enter a non-negative deadband/)
   await field('Write deadband').fill('0.125')
+  await select('Stop / Trip failsafe', 'Custom safe value')
+  await field('Custom safe value').fill('12.5')
+  await select('Stop / Trip failsafe', 'Hold last output')
+  await select('Stop / Trip failsafe', 'Custom safe value')
+  assert.equal(await field('Custom safe value').inputValue(), '12.5')
+
+  // Cancelling an unusable link and reversing the permission change
+  // must leave the original write policy intact, including on the wire.
+  await select('Access for flowOut', 'read-only')
+  const dialog = page.waitForEvent('dialog')
+  const attempt = save.click()
+  const warning = await dialog
+  await warning.dismiss()
+  await attempt
+  assert.match(warning.message(), /main\.flowOut.*flowOut/)
+  assert.deepEqual(saves, [])
+  await select('Access for flowOut', 'write')
+  assert.equal(await field('Custom safe value').inputValue(), '12.5')
+  assert.equal(await field('Write deadband').inputValue(), '0.125')
   await button('Tune flagIn').click()
   await bit.check()
   assert(await scale.isDisabled())
@@ -98,6 +117,9 @@ try {
   await button('Tune maskOut').click()
   await bit.check()
   await field('Packed register bit').fill('5')
+  await select('Type for maskOut', 'u32 (2reg)')
+  await select('Type for maskOut', 'u16')
+  assert.equal(await field('Packed register bit').inputValue(), '5')
   await select('Type for tempIn', 'f32 (2reg)')
   await blocked(/whole-number offset from 0 to 65534/)
   await field('Offset for tempIn').fill('65534')
@@ -129,6 +151,7 @@ try {
   assert.equal(await field('Offset for tempIn').inputValue(), '65534')
   await button('Tune flowOut').click()
   assert.equal(await field('Engineering minimum').inputValue(), '-12.5')
+  assert.equal(await field('Custom safe value').inputValue(), '12.5')
   assert.equal(await field('Write deadband').inputValue(), '0.125')
   await button('Tune maskOut').click()
   assert.equal(await field('Packed register bit').inputValue(), '5')

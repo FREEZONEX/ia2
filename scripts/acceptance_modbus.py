@@ -475,15 +475,35 @@ END_PROGRAM
             assert {pdu[0] for _, pdu in peer.frames[start:]} == {3, 6, 16, 22}
             assert all(u == unit for u, _ in peer.frames)
 
+        def check_stop():
+            # 12.5 engineering units over -12.5..87.5 must write 2500 raw.
+            writes = [pdu for _, pdu in peer.frames if pdu[0] != 3]
+            assert writes[-1] == struct.pack(">BHH", 6, 1002, 2500), writes[-1].hex()
+            assert peer.words[1002] == 2500
+
         peer.words[1012] = 0xb59a
-        call("/api/run", {})
+        run = call("/api/run", {})
         exercise()
         call("/api/stop", {})
+
+        def stopped():
+            state = call("/api/runtime/status")
+            report = state.get("teardown")
+            if not report or report["pending"]:
+                return False
+            assert state["run_id"] == run["run_id"] and not report.get("error"), report
+            return report["failsafe_status"]["acknowledged"] == ["loop"]
+
+        until(stopped, "edited device stop acknowledgement")
+        check_stop()
+        peer.frames.clear()
         peer.words.clear()
         peer.words[1012] = 0xb59a
         with serving([edge, "--project-dir", path, "--state-dir", home / "state"], env):
             exercise()
+        check_stop()
         assert not peer.errors and device.read_bytes() == saved
+        print("Verified cancelled access edits and FC06 stop value 2500 on both hosts.")
         print(f"Modbus unit {unit} passed on both hosts (browser edits, scaling, byte order, masked writes)")
 
 

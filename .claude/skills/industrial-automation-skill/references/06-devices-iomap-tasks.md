@@ -106,6 +106,14 @@ Register channels accept optional fields (defaults: `u16`, `hi_lo`, `access: "wr
 - **Closed-loop device timing/resilience** (all optional): `poll_interval_ms` (positive, effective minimum 5 ms TCP / 10 ms RTU), `timeout_ms` (positive), `reconnect_backoff_ms` (effective minimum 10 ms), `inter_frame_delay_ms` (RS-485 settle), `max_span_gap` (default 8; 0 = no gap bridging), `unhealthy_after_failures` (positive, default 3, set 1 for the first failed poll), `output_refresh_ms` (periodic re-push of unchanged outputs for slave power-cycle recovery).
 - **Virtual health channels**: every Modbus device automatically exposes read-only input channels `_healthy` (`BOOL`) and `_poll_age_ms` (`DINT`) so PLC logic can directly interlock on link loss or stale measurements.
 
+The Web editor keeps temporarily inactive tuning on the same unsaved row.
+Changing an input area back to a holding register still requires explicitly
+selecting write access. Saving a read-only channel removes its stop policy.
+For projects edited before v0.4.0 r2, compare stop policies, deadbands,
+scaling and packed bit numbers with a known-good backup before running.
+Changing access or register type and then changing it back could discard
+settings in those builds. Upgrading cannot recover a value already lost.
+
 Reserve the entire address range of each writable channel, including both
 words of a 32-bit register. Distinct bits in a 16-bit register can have
 different writers. Use `access: read` on aliases that only read back.

@@ -202,7 +202,10 @@ python3 scripts/release/package.py target/bundles target/release-assets
 The packager uses Python 3.11 or newer. It checks executable architectures
 and the embedded runtime commit, adds the Web build, library, skill and
 device-free examples, and normalizes archive order, permissions and timestamps.
-Use a new output directory. Verify the external and internal SHA-256 lists,
+To package the corrected v0.4.0 archives from the revision in their
+`BUILD.json`, add `--revision 2`. This keeps the original downloads and
+extracted directories separate. Use a new output directory for each run.
+Verify the external and internal SHA-256 lists,
 check all four `--version` results and repeat acceptance on the extracted binaries.
 Run `./start-local.sh` in a fresh writable copy and check that the two example
 projects open, the demo listener stays off and edits survive a restart.
@@ -282,7 +285,12 @@ The Modbus editor checks include a read-only save, draft recovery and a
 second reader holding the old file open during the retry. On the six-channel
 project, the test tries Ctrl+S with a reserved unit ID, zero-width scale,
 negative deadband, bit 16, a two-register overrun and overlapping outputs.
-Only the corrected configuration may reach disk. The test uses unit 0
+Only the corrected configuration may reach disk. The editor also switches
+a mapped output to read-only, cancels the save and restores write access.
+The saved deadband and stop policy must survive. After running the saved
+project in both hosts, the peer must receive the configured stop value
+(12.5 engineering units encoded as 2500), including on edge shutdown.
+The test uses unit 0
 in Edge and 255 in Chrome on a direct loopback TCP connection.
 The loopback peer applies a two-register FC16 write and holds its reply
 past the timeout. It then allows reads on the new connection while

@@ -23,7 +23,6 @@ import type { ModbusChannel } from "@/types/generated/ModbusChannel"
 import type { ModbusChannelKind } from "@/types/generated/ModbusChannelKind"
 import type { ModbusDataBits } from "@/types/generated/ModbusDataBits"
 import type { ModbusDataType } from "@/types/generated/ModbusDataType"
-import type { ModbusFailsafe } from "@/types/generated/ModbusFailsafe"
 import type { ModbusParity } from "@/types/generated/ModbusParity"
 import type { ModbusStopBits } from "@/types/generated/ModbusStopBits"
 import type { ModbusTransport } from "@/types/generated/ModbusTransport"
@@ -37,6 +36,7 @@ import {
   useDeviceDraft,
   type DeviceEditorProps,
 } from "./deviceEditorShared"
+import { createChannelEdits } from "./modbusChannelEdits"
 import { modbusProblem, type ChannelField } from "./modbusValidation"
 import { ModbusProbe, ModbusTelemetry } from "./ModbusReadout"
 import { isRegister, modbusReadOnly, registerWidth } from "./ioWiring"
@@ -48,6 +48,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
   const fresh = useSnapshotFresh()
   const localRun = isRunning && !!runningProject && runningProject === project?.name
   const { draft, setDraft, dirty, reload, conflict, save } = useDeviceDraft(device)
+  const [edits] = useState(createChannelEdits)
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [expandedRow, setExpandedRow] = useState<number | null>(null)
   const [demoAddr, setDemoAddr] = useState("")
@@ -88,18 +89,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
 
   const setChannel = (idx: number, patch: Partial<ModbusChannel>) => {
     const next = [...draft.channels]
-    const merged: ModbusChannel = { ...next[idx], ...patch }
-    if (modbusReadOnly(merged)) {
-      merged.access = "read"
-      delete merged.failsafe
-      delete merged.deadband
-    }
-    if (!isRegister(merged.kind) || merged.bit != null) {
-      delete merged.scale
-      delete merged.deadband
-    }
-    if (!isRegister(merged.kind) || registerWidth(merged) > 1) delete merged.bit
-    next[idx] = merged
+    next[idx] = edits.change(next[idx], patch)
     if (query) setResults({ channels: next, indices: filtered })
     update({ channels: next })
   }
@@ -196,6 +186,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
       if (!window.confirm(`This change will leave ${application}.${variable} without a usable link to ${channel}. Save anyway?`)) return
     }
     await save(onSave)
+    edits.saved(draft.channels)
     // A newer keystroke while saving owns its own set of matches.
     setResults((current) => current?.channels === draft.channels ? undefined : current)
   }
@@ -621,15 +612,6 @@ function ChannelTuningRow({
   onChange: (patch: Partial<ModbusChannel>) => void
 }) {
   const fsMode = channel.failsafe?.mode ?? "zero"
-  const setFailsafe = (mode: "zero" | "value" | "hold", val = 0) => {
-    const next: ModbusFailsafe | undefined =
-      mode === "zero"
-        ? undefined
-        : mode === "hold"
-          ? { mode: "hold" }
-          : { mode: "value", value: val }
-    onChange({ failsafe: next })
-  }
 
   return (
     <div className="ia2-channel-tuning space-y-3 text-xs">
@@ -738,13 +720,13 @@ function ChannelTuningRow({
             <span className="block text-muted-foreground">Stop / Trip failsafe</span>
             <div className="flex items-center gap-2">
               <EnumSelect<"zero" | "value" | "hold">
+                aria-label="Stop / Trip failsafe"
                 value={fsMode}
-                onValueChange={(m) =>
-                  setFailsafe(
-                    m,
-                    channel.failsafe?.mode === "value" ? channel.failsafe.value : 0,
-                  )
-                }
+                onValueChange={(mode) => {
+                  if (mode === fsMode) return
+                  if (mode === "value") onChange({ failsafe: { mode, value: 0 } })
+                  else onChange({ failsafe: mode === "hold" ? { mode } : undefined })
+                }}
                 options={[
                   { value: "zero", label: "Zero (default)" },
                   { value: "value", label: "Custom safe value" },
@@ -756,7 +738,7 @@ function ChannelTuningRow({
                 <NumberCell strict
                   data-channel-field="failsafe" aria-label="Custom safe value" step="any"
                   value={channel.failsafe.value}
-                  onChange={(n) => setFailsafe("value", n)}
+                  onChange={(value) => onChange({ failsafe: { mode: "value", value } })}
                   className="h-7 w-24 font-mono text-xs"
                 />
               )}

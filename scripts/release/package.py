@@ -59,8 +59,7 @@ def payload(web):
         if src.is_symlink() or has_devices or "\n" in name:
             raise SystemExit(f"Unexpected file in offline bundle: {name}")
         files[name] = src.read_bytes()
-    for name in ("README.md", "start-local.sh"):
-        files[name] = (ROOT / "scripts/release" / name).read_bytes()
+    files["start-local.sh"] = (ROOT / "scripts/release/start-local.sh").read_bytes()
     for path in web.rglob("*"):
         if path.is_symlink():
             raise SystemExit(f"Unexpected link in Web IDE: {path}")
@@ -120,12 +119,15 @@ def main():
         if target == "darwin-arm64":
             files["open-local.command"] = (ROOT / "scripts/release/open-local.command").read_bytes()
         suffix = ".exe" if target == WINDOWS else ""
+        template = "windows.md" if target == WINDOWS else "README.md"
+        guide = (ROOT / "scripts/release" / template).read_text(encoding="utf-8")
+        guide = guide.replace("{commit}", commit).replace("{revision}", revision.replace("-", " "))
         if target == WINDOWS:
-            for name in ("README.md", "start-local.sh", "scripts/install-skill.sh"):
+            for name in ("start-local.sh", "scripts/install-skill.sh"):
                 del files[name]
-            guide = (ROOT / "scripts/release/windows.md").read_text(encoding="utf-8")
-            guide = guide.replace("{commit}", commit).replace("{revision}", revision.replace("-", " "))
             files["README.txt"] = guide.replace("\n", "\r\n").encode("utf-8-sig")
+        else:
+            files["README.md"] = guide.encode("utf-8")
         for name in PROGRAMS:
             path = args.build / target / "bin" / (name + suffix)
             data = path.read_bytes()

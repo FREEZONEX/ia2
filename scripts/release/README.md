@@ -1,8 +1,10 @@
-# IA2 0.4.0
+# IA2 0.4.0{revision}
 
 [中文](#中文) · [English](#english) · [日本語](#日本語)
 
 ## 中文
+
+旧版 Modbus 工程请先在副本上核对。曾把通道改成只读再改回可写，或切换过寄存器类型的用户，请在 Tune 中对照备份检查 Stop / Trip failsafe、写入死区、量程和位号。旧版可能在保存时清除这些设置。已经丢失的值无法通过升级恢复。
 
 解压到可写目录，进入解压后的文件夹，执行 `./start-local.sh`。打开终端显示的本机网址。macOS 也可双击 `open-local.command`。终端按 Ctrl+C 停止服务。macOS 包未经 Apple 公证。
 
@@ -12,6 +14,8 @@
 
 ## English
 
+Before running an older Modbus project, check a copy against your backup. If you switched an output to read-only and back or changed register types, open Tune and verify Stop / Trip failsafe, write deadband, scaling and bit number. Earlier builds could discard these settings on save. An upgrade cannot recover lost values.
+
 Extract to a writable folder, open it in a terminal and run `./start-local.sh`. Open the local URL printed in the terminal. On macOS you can also double-click `open-local.command`. Press Ctrl+C to stop the server. The macOS package is not notarized by Apple.
 
 On first launch, IA2 copies two offline projects into `state/`. Select **native_writes → Tasks → Run project**, then search for `Tick` in **Monitor**. Two instances of the same program run at 10 ms and 200 ms. Select **Stop project** to end the run.
@@ -19,6 +23,8 @@ On first launch, IA2 copies two offline projects into `state/`. Select **native_
 The launcher binds to a random loopback port and disables the demo Modbus slave. Back up `state/` before replacing this directory. It holds settings and projects created at the default location. **Open project** edits external projects in place. Keep a copy of the previous binaries, projects and RETAIN checkpoints when upgrading.
 
 ## 日本語
+
+旧版の Modbus プロジェクトは、実行前にコピーをバックアップと照合してください。出力を読み取り専用にしてから書き込み可能に戻した場合やレジスター型を切り替えた場合は、Tune で Stop / Trip failsafe、書き込みデッドバンド、スケーリング、ビット番号を確認してください。旧版では保存時にこれらの設定が消えることがありました。失われた値は更新しても復元できません。
 
 書き込み可能な場所に展開し、展開したフォルダーで `./start-local.sh` を実行してください。端末に表示された URL をブラウザーで開きます。macOS では `open-local.command` をダブルクリックしても起動できます。Ctrl+C でサーバーを停止します。macOS 版は Apple の公証を受けていません。
 
@@ -43,4 +49,4 @@ sha256sum -c SHA256SUMS
 ```
 
 [Release notes · 发布说明 · リリースノート](https://github.com/FREEZONEX/ia2/releases/tag/v0.4.0)
-· [Source · 源码 · ソースコード](https://github.com/FREEZONEX/ia2/tree/v0.4.0)
+· [Source · 源码 · ソースコード](https://github.com/FREEZONEX/ia2/tree/{commit})
