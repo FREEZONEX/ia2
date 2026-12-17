@@ -692,6 +692,10 @@ fence, including buffered writes. A write admitted before the fence can
 start or finish on the wire afterwards. The same connection owner then
 processes the safe-value sweep. A read-only or hold-only device needs
 no stop write, even when disconnected. Hold leaves the physical state unknown.
+After the final attempt completes or times out, the adapter gives its
+poller up to 250 ms to finish the current frame. It cancels a blocked
+poller and waits for it to exit before releasing the connection. Closing
+the transport does not confirm the output or retry a lost acknowledgement.
 
 For Modbus, `protocol: modbus exception: …` means the slave replied but
 rejected that write; the failsafe sweep continues to the remaining

@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 from acceptance_documents import assets, screens, verify as verify_documents
 from acceptance_modbus import PROBE, channel, project
-from acceptance_shutdown import verify, verify_device_stop
+from acceptance_shutdown import verify, verify_device_stop, verify_stop_during_connect
 from ia2_local import private_home, requests, serving
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -131,6 +131,7 @@ def main():
     portable(root)
     ide, edge, web = root / "IA2.exe", root / "bin/ia2-runtime.exe", root / "web"
     serial_configuration(ide)
+    verify_stop_during_connect(ide, edge)
     verify_documents(ide)
     screens(ide, edge)
     assets(ide, edge)

@@ -1658,25 +1658,20 @@ impl IoDevice for ModbusDevice {
 
     async fn shutdown(&mut self) -> Result<(), IoError> {
         self.inhibit_outputs();
-        let _ = tokio::time::timeout(Duration::from_millis(250), self.ctrl_tx.send(CtrlCmd::Stop))
-            .await;
-        if let Some(mut task) = self.task.take() {
-            match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    return Err(IoError::Transport(format!(
-                        "modbus poll task failed: {error}"
-                    )))
-                }
-                Err(_) => {
-                    iocore::abort_and_join(Some(task), "Modbus poller").await?;
-                    return Err(IoError::Transport(
-                        "modbus poll task did not exit within 2s, aborted".into(),
-                    ));
-                }
+        let Some(mut task) = self.task.take() else {
+            return Ok(());
+        };
+        // The final safe-value result is already recorded. Let a healthy
+        // poller finish its current frame so the peer sees a clean close.
+        // A silent peer cannot service Stop, so never wait through another
+        // request timeout. In both cases join before releasing the link.
+        if self.ctrl_tx.try_send(CtrlCmd::Stop).is_ok() {
+            if let Ok(result) = tokio::time::timeout(Duration::from_millis(250), &mut task).await {
+                return result
+                    .map_err(|e| IoError::Transport(format!("Modbus poller failed: {e}")));
             }
         }
-        Ok(())
+        iocore::abort_and_join(Some(task), "Modbus poller").await
     }
 }
 

@@ -213,7 +213,8 @@ def verify_device_stop(binary, *, edge, reply):
         listener.settimeout(5)
         env["TOKIO_WORKER_THREADS"] = "2"
         project = shutil.copytree(Path(__file__).resolve().parents[1] / "examples/sim_smoke", home / "peer")
-        modbus_device(project, "a", listener.getsockname()[1])
+        # An in-flight poll must be allowed to finish when the peer responds.
+        modbus_device(project, "a", listener.getsockname()[1], poll=5)
         command = [binary]
         if edge:
             command.extend(["--project-dir", project, "--state-dir", home / "state"])
@@ -234,6 +235,7 @@ def verify_device_stop(binary, *, edge, reply):
                         # Seed and poll replies always indicate a high coil.
                         peer.sendall(packet[:4] + b"\x00\x04" + packet[6:7] + b"\x01\x01\x01")
                         if reads == 3:
+                            stop_at = time.monotonic()
                             request("/stop" if edge else "/api/stop", {})
                         elif reads > 100:
                             raise RuntimeError("polling continued after Stop")
@@ -251,6 +253,11 @@ def verify_device_stop(binary, *, edge, reply):
                         raise RuntimeError(("unexpected Modbus message", packet.hex()))
             if writes != 1:
                 raise RuntimeError(("wrong number of safe-value requests", writes))
+            # A second poller timeout after the final safe attempt used up
+            # Windows' entire default console-close grace period.
+            elapsed = time.monotonic() - stop_at
+            if sys.platform == "win32" and reply == "silent" and elapsed >= 5:
+                raise RuntimeError(f"Modbus socket still open at console deadline ({elapsed:.3f}s)")
             if edge:
                 if proc.wait(timeout=3) != expected:
                     raise RuntimeError(("wrong shutdown result", reply, proc.returncode))
@@ -281,7 +288,7 @@ def verify_device_stop(binary, *, edge, reply):
                 if fresh["run_id"] != successor or fresh.get("teardown") or fresh["last_error"]:
                     raise RuntimeError(("stale receipt after replacement", fresh))
                 request("/api/stop", {})
-        print(f"{binary.name} Modbus stop {reply} matched the observed reply and released the connection.")
+        print(f"{binary.name} Modbus stop {reply} matched the observed reply and released the connection in {elapsed:.3f}s.")
 
 
 def verify_blocked_console(server, binary, *, edge):
@@ -397,7 +404,8 @@ def verify_stop_during_connect(server, edge):
                 if not peer.recv(64) or not requests(demo)("/api/_demo/slave")["coils"][0]:
                     raise RuntimeError("expected a stalled seed read with the first device live")
                 if signal_stop:
-                    process.terminate()
+                    # terminate() on Windows kills the process immediately.
+                    process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGTERM)
                 else:
                     with closing(HTTPConnection(addr, timeout=3)) as client:
                         if not requests(client)("/stop", {})["ok"]:
