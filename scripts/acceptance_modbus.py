@@ -66,6 +66,8 @@ class Station(ThreadingTCPServer):
             size = (n + 7) // 8
             return bytes([fc, size]) + bytes(size)
         if fc == 3:
+            if self.fault == "drop_read":
+                return None
             self.generation += 1
             values = [self.words.get(addr + i, self.generation) for i in range(n)]
             return struct.pack(f">BB{n}H", fc, 2 * n, *values)
@@ -222,6 +224,72 @@ def verify_scaling(host):
             until(round_trip, "small signal round trip")
             peer.words[1] = 65535
             until(lambda: peer.words.get(4) == 10000, "reversed scale clamp")
+
+
+def verify_initial_diagnostics(host):
+    """Hold the first read until ST has evaluated the unavailable image."""
+    body = """PROGRAM Main
+VAR
+    sample : UINT := 77;
+    busOk : BOOL := TRUE;
+    ageMs : DINT := 7;
+    narrow : INT := 5;
+    waiting : DINT;
+    incorrect : DINT;
+END_VAR
+IF sample = 77 THEN
+    waiting := waiting + 1;
+    IF busOk OR ageMs <> 2147483647 OR narrow <> 32767 THEN
+        incorrect := incorrect + 1;
+    END_IF;
+    narrow := 5;
+END_IF;
+END_PROGRAM
+"""
+    io = (mapping("sample") + mapping("busOk", "_healthy")
+          + mapping("ageMs", "_poll_age_ms") + mapping("narrow", "_poll_age_ms"))
+    with Station() as peer:
+        peer.fault = "drop_read"
+        peer.words[65535] = 1721
+        with running(host, peer.transport, channel("sample", 65535), body, io) as (call, status):
+            def observed(ready):
+                state = call(status)
+                snap = state.get("last_snapshot") if status == "/status" else call("/api/runtime/snapshot")
+                if not snap or not state.get("device_health"):
+                    return False
+                values = {v["name"]: v["bits"] for v in snap["vars"]}
+                if values["waiting"] < 4 or values["sample"] != (1721 if ready else 77):
+                    return False
+                assert values["incorrect"] == 0 and bool(values["busOk"]) == ready, values
+                dev = state["device_health"][0]
+                if dev["healthy"] != ready:
+                    return False
+                diag = dev["modbus"]
+                if ready:
+                    assert diag["connected"] and diag["poll_count"] > 0, diag
+                    assert values["ageMs"] < 2147483647, values
+                    assert values["narrow"] == min(values["ageMs"], 32767), values
+                else:
+                    assert not diag["connected"] and diag["poll_count"] == 0, diag
+                    assert "FC03 link closed before the reply" in diag["last_error"], diag
+                    assert values["ageMs"] == 2147483647, values
+                stale = [v["input"]["stale"] for v in snap["vars"] if v.get("input")]
+                assert stale == [not ready] * 4, stale
+                return True
+
+            until(lambda: observed(False), "first poll unavailable")
+            assert peer.frames and peer.frames[0] == (1, struct.pack(">BHH", 3, 65535, 1))
+            alarms = "/alarms" if status == "/status" else "/api/runtime/alarms"
+
+            def startup_alarm(active):
+                return any(a["id"] == "__device/loop" and a["active"] == active
+                           and "startup failed" in a["message"] for a in call(alarms))
+
+            until(lambda: startup_alarm(True), "startup alarm")
+            peer.fault = None
+            until(lambda: observed(True), "first complete input image")
+            until(lambda: startup_alarm(False), "startup alarm return")
+            assert peer.connections >= 2
 
 
 def verify_recovery(host):
@@ -610,6 +678,7 @@ if __name__ == "__main__":
         verify_tcp_addresses(binary)
         verify_images(binary)
         verify_scaling(binary)
+        verify_initial_diagnostics(binary)
         verify_recovery(binary)
         verify_late_write(binary)
         verify_fairness(binary)

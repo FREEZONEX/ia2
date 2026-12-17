@@ -265,8 +265,10 @@ See [the boundary scenario](../../../../examples/native_alarms/scenarios/boundar
 
 Device loss also has a zero-config alarm: `__device/<device-name>` raises at
 high severity after 1 s continuously unhealthy, including a device that never
-connected. It uses the same alarm journal and acknowledgement commands;
-recovery alone does not dismiss an unacknowledged occurrence. Do not define
+connected. For Modbus, the alarm distinguishes a failed startup from
+a later disconnect. Check the device's first error in `modbus.last_error`
+while the successful poll count is zero. The alarm uses the usual journal
+and acknowledgement commands. Recovery alone does not dismiss an unacknowledged occurrence. Do not define
 ids beginning `__device/` or `__supervision/` in `alarms.toml` (reserved). These alerts do not change
 the scan program or failsafe policy.
 

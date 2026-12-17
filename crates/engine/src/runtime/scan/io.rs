@@ -4,6 +4,9 @@ mod virtual_bus;
 use super::*;
 use indexmap::IndexMap;
 use iocore::ChannelTransfer;
+use iomap_modbus::ModbusDevice;
+use project::ModbusDiagnostic;
+use std::collections::HashSet;
 pub(super) use virtual_bus::VirtualIo;
 
 /// A bus channel ↔ VM variable pair, resolved to indices and routed to
@@ -15,6 +18,7 @@ struct ResolvedMapping {
     // Input indices never change, including when a parked device attaches.
     quality_index: usize,
     type_tag: Scalar,
+    diagnostic: Option<ModbusDiagnostic>,
     warned: bool,
 }
 
@@ -34,13 +38,38 @@ impl ResolvedMapping {
                 var_index,
                 quality_index: usize::MAX,
                 type_tag,
+                diagnostic: None,
                 warned: false,
             },
         ))
     }
-    fn set_input(&self, vm: &mut Vm<'_>, value: ChannelValue) -> Result<(), ia2_st::Trap> {
-        vm.write_variable_raw(self.var_index, channel_bits(self.type_tag, value))
+    fn input_bits(&self, value: ChannelValue) -> u64 {
+        // A long outage must not wrap a narrow age counter back to "fresh".
+        let value = match (self.diagnostic, value) {
+            (Some(ModbusDiagnostic::PollAgeMs), ChannelValue::I32(ms)) => {
+                let limit = match self.type_tag {
+                    Scalar::Sint => i8::MAX.into(),
+                    Scalar::Usint | Scalar::Byte => u8::MAX.into(),
+                    Scalar::Int => i16::MAX.into(),
+                    Scalar::Uint | Scalar::Word => u16::MAX.into(),
+                    _ => i32::MAX,
+                };
+                ChannelValue::I32(ms.min(limit))
+            }
+            _ => value,
+        };
+        channel_bits(self.type_tag, value)
     }
+
+    fn set_input(&self, vm: &mut Vm<'_>, value: ChannelValue) -> Result<(), ia2_st::Trap> {
+        vm.write_variable_raw(self.var_index, self.input_bits(value))
+    }
+
+    fn offline_bits(&self) -> Option<u64> {
+        self.diagnostic
+            .map(|point| self.input_bits(ModbusDevice::offline_diagnostic(point)))
+    }
+
     fn output(&self, vm: &Vm<'_>) -> Result<ChannelValue, String> {
         let raw = vm
             .read_variable_raw(self.var_index)
@@ -94,6 +123,7 @@ pub(super) struct IoPlan {
     outputs: Vec<Routes>,
     pub(super) quality: Vec<IndexMap<u16, InputQuality>>,
     pub(super) parked_outputs: Vec<HashMap<u16, Vec<String>>>,
+    parked_diagnostics: Vec<IndexMap<u16, u64>>,
     pending: HashMap<String, Vec<(usize, Direction, ResolvedMapping)>>,
     pub(super) health: Arc<Vec<DeviceHealth>>,
     rows: Vec<Option<usize>>,
@@ -109,7 +139,13 @@ impl IoPlan {
         bindings: &Bindings,
         health: Arc<Vec<DeviceHealth>>,
     ) -> Self {
+        let modbus: HashSet<_> = health
+            .iter()
+            .filter(|row| row.modbus.is_some())
+            .map(|row| row.name.as_str())
+            .collect();
         let n_units = units.len();
+        let mut parked_diagnostics = vec![IndexMap::new(); n_units];
         // ---- Resolve mappings into index pairs, routed per unit ----
         let device_index_by_name: HashMap<String, usize> = devices
             .iter()
@@ -143,6 +179,8 @@ impl IoPlan {
                 }
             };
             if m.direction == Direction::Input {
+                rm.diagnostic = ModbusDiagnostic::from_channel(&m.channel)
+                    .filter(|_| modbus.contains(m.device.as_str()));
                 (rm.quality_index, _) = input_quality[unit].insert_full(
                     rm.var_index,
                     InputQuality {
@@ -164,6 +202,8 @@ impl IoPlan {
                         .entry(rm.var_index)
                         .or_default()
                         .push(m.device.clone());
+                } else if let Some(bits) = rm.offline_bits() {
+                    parked_diagnostics[unit].insert(rm.var_index, bits);
                 }
                 pending_mappings
                     .entry(m.device)
@@ -195,6 +235,7 @@ impl IoPlan {
             outputs: unit_outputs,
             quality: input_quality,
             parked_outputs: parked_output_device,
+            parked_diagnostics,
             pending: pending_mappings,
             health,
             rows,
@@ -213,7 +254,12 @@ impl IoPlan {
         for (unit, direction, mut mapping) in parked {
             mapping.device_index = index;
             match direction {
-                Direction::Input => self.inputs[unit].push(mapping, device),
+                Direction::Input => {
+                    if mapping.diagnostic.is_some() {
+                        self.parked_diagnostics[unit].swap_remove(&mapping.var_index);
+                    }
+                    self.inputs[unit].push(mapping, device);
+                }
                 Direction::Output => {
                     if let Some(owners) = self.parked_outputs[unit].get_mut(&mapping.var_index) {
                         owners.retain(|owner| owner != name);
@@ -289,6 +335,13 @@ impl IoPlan {
         devices: &mut [Box<dyn IoDevice>],
         sync: bool,
     ) -> Result<(), String> {
+        // A parked device has no adapter to sample. Apply only its diagnostic
+        // inputs on every invocation, including after RETAIN or a PLC write.
+        // Measurements keep their existing stale values until attach().
+        for (&slot, &bits) in &self.parked_diagnostics[unit] {
+            vm.write_variable_raw(slot, bits)
+                .map_err(|error| format!("offline diagnostic slot {slot}: {error:?}"))?;
+        }
         let routes = &mut self.inputs[unit];
         let mut accept = |rm: &ResolvedMapping,
                           value: Result<&ChannelValue, &iocore::IoError>,
@@ -306,7 +359,14 @@ impl IoPlan {
                     }
                 },
                 Err(e) if sync => return Err(format!("cycle input failed: {e}")),
-                Err(e) => tracing::debug!(channel=%rm.channel, %e, "input read failed"),
+                Err(e) => {
+                    if let Some(bits) = rm.offline_bits() {
+                        vm.write_variable_raw(rm.var_index, bits).map_err(|error| {
+                            format!("unavailable diagnostic {}: {error:?}", rm.channel)
+                        })?;
+                    }
+                    tracing::debug!(channel=%rm.channel, %e, "input read failed");
+                }
             }
             Ok(())
         };

@@ -319,6 +319,24 @@ impl ProtocolConfig {
     }
 }
 
+/// Read-only diagnostic inputs supplied by the Modbus driver. These names
+/// are reserved even when a device is still waiting for its first sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModbusDiagnostic {
+    Healthy,
+    PollAgeMs,
+}
+
+impl ModbusDiagnostic {
+    pub fn from_channel(name: &str) -> Option<Self> {
+        match name {
+            "_healthy" => Some(Self::Healthy),
+            "_poll_age_ms" => Some(Self::PollAgeMs),
+            _ => None,
+        }
+    }
+}
+
 /// Modbus device config. The transport is either TCP (host + port) or
 /// RTU (a serial port + line settings).
 ///

@@ -6,6 +6,8 @@
 
 旧版 Modbus 工程请先在副本上核对。曾把通道改成只读再改回可写，或切换过寄存器类型的用户，请在 Tune 中对照备份检查 Stop / Trip failsafe、写入死区、量程和位号。旧版可能在保存时清除这些设置。已经丢失的值无法通过升级恢复。
 
+首次采集成功前，_healthy 为 FALSE，_poll_age_ms（DINT）为 2147483647。普通测量值可能仍是初值或保留值。使用测量值前请同时检查通信状态和数据年龄。
+
 解压到可写目录，进入解压后的文件夹，执行 `./start-local.sh`。打开终端显示的本机网址。macOS 也可双击 `open-local.command`。终端按 Ctrl+C 停止服务。macOS 包未经 Apple 公证。
 
 首次启动会在 `state/` 下建立两份可编辑的离线示例。点 **native_writes → Tasks → Run project**，在 **Monitor** 搜索 `Tick`。同一个程序的两个实例分别每 10 毫秒和 200 毫秒运行一次。点 **Stop project** 结束。
@@ -16,6 +18,8 @@
 
 Before running an older Modbus project, check a copy against your backup. If you switched an output to read-only and back or changed register types, open Tune and verify Stop / Trip failsafe, write deadband, scaling and bit number. Earlier builds could discard these settings on save. An upgrade cannot recover lost values.
 
+Until the first complete poll, _healthy is FALSE and _poll_age_ms (DINT) is 2147483647. Measurements can still contain initial or retained values. Check both health and age before using them.
+
 Extract to a writable folder, open it in a terminal and run `./start-local.sh`. Open the local URL printed in the terminal. On macOS you can also double-click `open-local.command`. Press Ctrl+C to stop the server. The macOS package is not notarized by Apple.
 
 On first launch, IA2 copies two offline projects into `state/`. Select **native_writes → Tasks → Run project**, then search for `Tick` in **Monitor**. Two instances of the same program run at 10 ms and 200 ms. Select **Stop project** to end the run.
@@ -25,6 +29,8 @@ The launcher binds to a random loopback port and disables the demo Modbus slave.
 ## 日本語
 
 旧版の Modbus プロジェクトは、実行前にコピーをバックアップと照合してください。出力を読み取り専用にしてから書き込み可能に戻した場合やレジスター型を切り替えた場合は、Tune で Stop / Trip failsafe、書き込みデッドバンド、スケーリング、ビット番号を確認してください。旧版では保存時にこれらの設定が消えることがありました。失われた値は更新しても復元できません。
+
+初回のポーリングが成功するまで、_healthy は FALSE、_poll_age_ms（DINT）は 2147483647 です。測定値には初期値や保持値が残っている場合があります。使用前に通信状態と最終取得からの経過時間を確認してください。
 
 書き込み可能な場所に展開し、展開したフォルダーで `./start-local.sh` を実行してください。端末に表示された URL をブラウザーで開きます。macOS では `open-local.command` をダブルクリックしても起動できます。Ctrl+C でサーバーを停止します。macOS 版は Apple の公証を受けていません。
 

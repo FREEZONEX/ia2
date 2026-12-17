@@ -6,13 +6,57 @@ use super::{establish, request_timeout, ModbusConfig, ModbusTransport, XferError
 use iocore::realtime::AsyncDeadlineTimer;
 use iocore::IoError;
 use project::{ModbusParity, ModbusStopBits};
+use std::io;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
 use tokio::time::Instant;
 use tokio_modbus::{
     client::{Client, Context},
     ExceptionCode, Request, Response,
 };
+
+/// Reads on the client are always waiting for a reply. Report EOF here:
+/// tokio-modbus 0.17 otherwise calls last_os_error() on a clean peer close,
+/// which can report a stale socket error or even "operation successful".
+#[derive(Debug)]
+pub(super) struct TcpReplies(pub(super) TcpStream);
+
+impl AsyncRead for TcpReplies {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let space = buf.remaining();
+        std::task::ready!(Pin::new(&mut self.0).poll_read(cx, buf))?;
+        if space != 0 && space == buf.remaining() {
+            return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for TcpReplies {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
 
 pub(super) struct Link {
     context: Context,
@@ -108,9 +152,9 @@ impl Link {
                     self.timeout.as_millis()
                 )))
             }
-            // tokio-modbus 0.17 can translate EOF to last_os_error()
-            // even though a clean peer close sets no errno.
-            Ok(Err(tokio_modbus::Error::Transport(e))) if e.raw_os_error() == Some(0) => {
+            Ok(Err(tokio_modbus::Error::Transport(e)))
+                if e.kind() == io::ErrorKind::UnexpectedEof =>
+            {
                 return Err(XferError::Transport(format!(
                     "FC{:02} link closed before the reply",
                     req.function_code().value()

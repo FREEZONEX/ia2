@@ -5,3 +5,6 @@ expect = { var = "ticks", op = "gt", value = 2, within_ms = 3000 }
 
 [[steps]]
 expect_alarm = { id = "__device/bus0", active = true, within_ms = 5000 }
+
+[[steps]]
+expect = { var = "incorrect_scans", op = "eq", value = 0 }

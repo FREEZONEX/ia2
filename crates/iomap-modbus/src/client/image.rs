@@ -2,6 +2,7 @@
 //! Neither the scan nor the worker holds a guard during transport I/O.
 use super::*;
 use iocore::{ChannelTransfer, ProcessImage};
+use project::ModbusDiagnostic;
 
 #[derive(Debug, Default, Clone)]
 struct Slot {
@@ -107,7 +108,20 @@ struct Sample<'a> {
     age: i32,
 }
 
+fn diagnostic(point: ModbusDiagnostic, healthy: bool, age: i32) -> ChannelValue {
+    match point {
+        ModbusDiagnostic::Healthy => ChannelValue::Bool(healthy),
+        ModbusDiagnostic::PollAgeMs => ChannelValue::I32(age),
+    }
+}
+
 impl ModbusDevice {
+    /// No image is available yet. Never present a PLC initializer or
+    /// a retained value as a successful poll of this device.
+    pub fn offline_diagnostic(point: ModbusDiagnostic) -> ChannelValue {
+        diagnostic(point, false, i32::MAX)
+    }
+
     fn sample_image(&self) -> Result<Sample<'_>, IoError> {
         let values = self
             .mirror
@@ -138,9 +152,9 @@ impl ModbusDevice {
                 .get(i)
                 .copied()
                 .ok_or_else(|| IoError::UnknownChannel(name.into())),
-            None if name == "_healthy" => Ok(ChannelValue::Bool(image.healthy)),
-            None if name == "_poll_age_ms" => Ok(ChannelValue::I32(image.age)),
-            _ => Err(IoError::UnknownChannel(name.into())),
+            None => ModbusDiagnostic::from_channel(name)
+                .map(|point| diagnostic(point, image.healthy, image.age))
+                .ok_or_else(|| IoError::UnknownChannel(name.into())),
         }
     }
 

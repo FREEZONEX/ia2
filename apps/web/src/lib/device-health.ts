@@ -5,6 +5,7 @@ import type { DeviceHealth } from "@/types/generated/DeviceHealth"
 export function deviceProblem(device: DeviceHealth): string | null {
   const bus = device.modbus
   if (!bus) return device.healthy ? null : "Device fault"
+  if (!bus.connected && Number(bus.poll_count) === 0) return "No successful poll"
   const link = !bus.connected ? "Disconnected" : bus.consecutive_failures ? "Inputs stale" : null
   const output = bus.unconfirmed_outputs ? "Output unconfirmed" : null
   if (link && output) return link + " · " + output

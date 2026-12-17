@@ -673,6 +673,14 @@ Check the preceding device errors and final RETAIN result separately.
 Physical state requires independent feedback.
 
 On a running edge, inspect `/status` → `device_health[].modbus`.
+A device that failed to start reports zero successful polls and its first
+error until the adapter joins. On both hosts, the PLC receives false for
+`_healthy` and 2147483647 for `_poll_age_ms` (DINT) while waiting. A
+restored measurement may look plausible. Check both diagnostics before
+using that measurement. The startup retry delay doubles from one second
+to a maximum of 30 seconds between passes. The configured reconnect
+backoff takes effect after the first successful connection.
+
 A failed read keeps the previous complete input image and marks its
 inputs stale. An invalid or rejected write sets `unconfirmed_outputs`
 and `output_error` until a valid replacement succeeds for that channel.

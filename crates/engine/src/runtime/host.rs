@@ -426,7 +426,16 @@ impl RunState {
                 DeviceHealth {
                     name: report.name.clone(),
                     cycle: None,
-                    modbus: device.and_then(|d| d.modbus_diagnostics()),
+                    // A failed connect or seed read has no adapter to query.
+                    // Keep the startup failure visible until a complete image arrives.
+                    modbus: device.and_then(|d| d.modbus_diagnostics()).or_else(|| {
+                        (!report.connected && report.protocol == "modbus").then(|| {
+                            iocore::ModbusDiagnostics {
+                                last_error: report.error.clone(),
+                                ..Default::default()
+                            }
+                        })
+                    }),
                     healthy: report.connected && device.is_some_and(|d| d.is_healthy()),
                 }
             })

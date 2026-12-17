@@ -5,6 +5,8 @@ IA2 v0.4.0    Windows x64{revision}
 
 旧版 Modbus 工程请先在副本上核对。曾把通道改成只读再改回可写，或切换过寄存器类型的用户，请在 Tune 中对照备份检查 Stop / Trip failsafe、写入死区、量程和位号。旧版可能在保存时清除这些设置。已经丢失的值无法通过升级恢复。
 
+首次采集成功前，_healthy 为 FALSE，_poll_age_ms（DINT）为 2147483647。普通测量值可能仍是初值或保留值。使用测量值前请同时检查通信状态和数据年龄。
+
 在资源管理器中选择“全部解压”，解压到可写目录。双击 IA2.exe。浏览器未自动打开时，复制窗口里的本机网址。运行期间请保持窗口打开。再次双击同一目录下的 IA2.exe 会打开已运行的服务。
 
 首次启动会把两个离线示例复制到 state\projects。选择 native_writes → Tasks → Run project，在 Monitor 搜索 Tick，即可看到两个实例的计数。点击 Stop project 停止任务，按 Ctrl+C 退出 IA2。
@@ -17,6 +19,8 @@ English
 
 Before running an older Modbus project, check a copy against your backup. If you switched an output to read-only and back or changed register types, open Tune and verify Stop / Trip failsafe, write deadband, scaling and bit number. Earlier builds could discard these settings on save. An upgrade cannot recover lost values.
 
+Until the first complete poll, _healthy is FALSE and _poll_age_ms (DINT) is 2147483647. Measurements can still contain initial or retained values. Check both health and age before using them.
+
 Choose Extract All in File Explorer and select a writable folder. Double-click IA2.exe. If the browser does not open, copy the local URL from the console. Keep the console open while working. Launching IA2.exe again in the same folder opens the existing server.
 
 First launch copies two offline examples to state\projects. Choose native_writes → Tasks → Run project. Search for Tick in Monitor to see the two instance counters. Use Stop project to stop the tasks and Ctrl+C in the console to quit IA2.
@@ -28,6 +32,8 @@ Exit IA2 before upgrading. Back up state, external projects and RETAIN checkpoin
 日本語
 
 旧版の Modbus プロジェクトは、実行前にコピーをバックアップと照合してください。出力を読み取り専用にしてから書き込み可能に戻した場合やレジスター型を切り替えた場合は、Tune で Stop / Trip failsafe、書き込みデッドバンド、スケーリング、ビット番号を確認してください。旧版では保存時にこれらの設定が消えることがありました。失われた値は更新しても復元できません。
+
+初回のポーリングが成功するまで、_healthy は FALSE、_poll_age_ms（DINT）は 2147483647 です。測定値には初期値や保持値が残っている場合があります。使用前に通信状態と最終取得からの経過時間を確認してください。
 
 エクスプローラーで「すべて展開」を選び、書き込み可能なフォルダーに展開します。IA2.exe をダブルクリックしてください。ブラウザーが開かない場合は、コンソールに表示された URL を開きます。使用中はコンソールを閉じないでください。同じフォルダーで IA2.exe を再度起動すると、実行中のサーバーが開きます。
 

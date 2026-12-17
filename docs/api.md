@@ -1398,11 +1398,21 @@ HTTP 429 when the scan command queue is full. Rejection happens before enqueuein
 Snapshots include `device_health: [{ name, healthy }]` and, on each mapped
 input variable, `input: { device, channel, stale }`. An unavailable device,
 failed input read, or mapping awaiting its first successful read makes that
-input stale. `value`/`bits` remain the VM's last value, **not a fresh field
-measurement**. Recovery clears `stale` only after a successful input read;
+input stale. An ordinary measurement keeps the last VM value, which
+may be its initializer or a restored value before the first read. Recovery clears `stale` only after a successful input read;
 recovering a link while paused is insufficient. Internal and output variables
 have no `input` field; this is not transitive provenance through PLC logic.
 Transport health does not claim a per-channel acquisition timestamp.
+
+Before a Modbus adapter has supplied its first complete image, every
+invocation loads the virtual inputs `_healthy` (BOOL) as false and
+`_poll_age_ms` (DINT) as 2147483647, even after RETAIN. They remain
+stale. A debug force or ST assignment can still override the loaded
+value. A narrower integer mapping saturates at its positive maximum.
+Use DINT and check both health and age against the application's limit.
+After a successful read, age tracks the time since the last complete poll.
+The configured consecutive-failure threshold can delay a change in
+`_healthy` even when an input is already stale.
 
 A Modbus PROGRAM invocation reads one published image per device and
 submits its output changes together. A poll publishes only when all
@@ -1419,6 +1429,11 @@ atomic at the slave.
 historical `last_error`. Poll durations can have fractional milliseconds.
 `poll_count` counts complete successful reads. Until the first one,
 `last_good_age_ms` is 0 and no successful read time is available.
+When startup fails, the row has `connected: false`, `poll_count: 0`
+and the original failure in `last_error`. The live adapter replaces that
+row on handoff. The initial connection worker retries pending devices
+after 1, 2, 4, 8, 16 and then 30 seconds between passes. The device's
+`reconnect_backoff_ms` applies to link loss after startup.
 `poll_overruns` counts successful polls that finished late, including
 time spent waiting to run or queued behind a wire operation. It does not
 count each skipped period. RTT covers the read itself. To check actual

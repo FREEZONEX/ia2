@@ -264,7 +264,7 @@ pub fn modbus_channel_issues(device: &str, channels: &[crate::ModbusChannel]) ->
                 message: format!("channel '{}': {reason}", ch.name),
             })
         };
-        if matches!(ch.name.as_str(), "_healthy" | "_poll_age_ms") {
+        if crate::ModbusDiagnostic::from_channel(&ch.name).is_some() {
             issue("name reserved for virtual Modbus diagnostics");
         }
         let register = matches!(ch.kind, HoldingRegister | InputRegister);

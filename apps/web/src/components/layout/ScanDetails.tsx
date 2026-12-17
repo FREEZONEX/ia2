@@ -107,7 +107,8 @@ export function ScanDetails({ timing, observation, devices }: {
                   </span>
                 </div>
                 <dl className="grid grid-cols-[auto_1fr] gap-y-1.5 text-xs [&_dd]:text-right [&_dd]:font-mono [&_dt]:text-muted-foreground">
-                  <dt>Poll · avg / peak</dt><dd>{bus.avg_rtt_ms.toFixed(2)} / {bus.max_rtt_ms.toFixed(2)} ms</dd>
+                  <dt>Poll · avg / peak</dt>
+                  <dd>{Number(bus.poll_count) > 0 ? `${bus.avg_rtt_ms.toFixed(2)} / ${bus.max_rtt_ms.toFixed(2)} ms` : "—"}</dd>
                   <dt>Polls / overruns</dt><dd>{String(bus.poll_count)} / {String(bus.poll_overruns)}</dd>
                   <dt>Write acks / coalesced</dt><dd>{String(bus.write_count)} / {String(bus.coalesced_writes)}</dd>
                   <dt>Transport / protocol errors</dt><dd>{String(bus.transport_errors)} / {String(bus.protocol_errors)}</dd>
@@ -116,7 +117,9 @@ export function ScanDetails({ timing, observation, devices }: {
                   {bus.unconfirmed_outputs} unconfirmed · {bus.output_error}
                 </p>}
                 {bus.last_error && bus.output_error !== bus.last_error &&
-                  <p className="mt-2 break-words text-xs text-muted-foreground">Last error · {bus.last_error}</p>}
+                  <p className="mt-2 break-words text-xs text-muted-foreground">
+                    {Number(bus.poll_count) > 0 ? "Last error" : "Startup error"} · {bus.last_error}
+                  </p>}
               </div>
             ))}
           </>}

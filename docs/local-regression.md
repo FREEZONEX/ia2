@@ -61,7 +61,12 @@ the pulse as zero even though the force has yet to reach the VM.
 [Modbus acceptance](../scripts/acceptance_modbus.py) uses an independent
 loopback peer. It checks both hosts for mixed-generation inputs, split
 output batches, saturation, read quality on rejected writes, invalid
-floating-point input, reconnection and refresh. Other checks use the real
+floating-point input, reconnection and refresh. It also drops the first
+read at offset 65535 and waits for several PLC scans before allowing a
+reply. ST checks the virtual health flag and both DINT and INT poll ages
+on every waiting scan, including after deliberately assigning the INT.
+The test checks the original connect failure and stale input flags, then
+verifies the transition to the first complete image. Other checks use the real
 IDE for multi-instance mapping, range limits and the built-in slave for a
 write across the bank boundary. On Linux it also drives the serial adapter
 over a private PTY at 9600 and 115200 baud. A PTY cannot verify electrical
@@ -284,6 +289,9 @@ or test a specific Windows input method.
 At 1024 × 640 the editor check uses the column arrows above the table
 to reach tuning and return. It checks that the pinned name leaves the
 register area visible when the operator edits an offset.
+The separate WebKit monitor layout check includes a 390 px viewport.
+It clicks the stale input filter while Pause and Step are visible, verifies
+the names in the table and restores the full list.
 The Modbus editor checks include a read-only save, draft recovery and a
 second reader holding the old file open during the retry. On the six-channel
 project, the test tries Ctrl+S with a reserved unit ID, zero-width scale,

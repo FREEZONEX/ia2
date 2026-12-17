@@ -36,7 +36,7 @@ export function ModbusTelemetry({ name }: { name: string }) {
   const hasPoll = diag && Number(diag.poll_count) > 0
   return (
     <div className="flex flex-wrap items-center gap-x-5 gap-y-2 rounded border border-border bg-card px-3 py-2 text-xs tabular-nums">
-      <strong className={cn("inline-flex items-center gap-1.5", healthy ? "text-highlight" : "text-destructive")}>
+      <strong role="status" className={cn("inline-flex items-center gap-1.5", healthy ? "text-highlight" : "text-destructive")}>
         <Activity className="size-4" />
         {problem ?? "Link healthy"}
       </strong>
@@ -44,7 +44,7 @@ export function ModbusTelemetry({ name }: { name: string }) {
         <Metric label="Last good poll" value={hasPoll ? `${Number(diag.last_good_age_ms)} ms ago` : "—"} />
         <Metric label="Poll avg / max" value={hasPoll ? `${diag.avg_rtt_ms.toFixed(2)} / ${diag.max_rtt_ms.toFixed(2)} ms` : "—"} />
         <Metric label="Polls" value={Number(diag.poll_count).toLocaleString()} />
-        <Metric label="Spans" value={diag.span_count} />
+        {hasPoll && <Metric label="Spans" value={diag.span_count} />}
         <Metric label="Write acks" value={Number(diag.write_count).toLocaleString()} />
         {Number(diag.coalesced_writes) > 0 && <Metric label="Coalesced" value={Number(diag.coalesced_writes).toLocaleString()} />}
         {Number(diag.poll_overruns) > 0 && <span className="text-warn">{Number(diag.poll_overruns)} poll overruns</span>}
@@ -57,7 +57,7 @@ export function ModbusTelemetry({ name }: { name: string }) {
         </span>}
         {diag.last_error && diag.last_error !== diag.output_error &&
           <span className={cn("basis-full break-words", healthy ? "text-muted-foreground" : "text-destructive")}>
-            {healthy ? "Previous error" : "Last error"} · {diag.last_error}
+            {!hasPoll ? "Startup error" : healthy ? "Previous error" : "Last error"} · {diag.last_error}
           </span>}
       </>}
     </div>

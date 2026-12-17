@@ -541,7 +541,7 @@ async fn establish(
                     ))
                 })?
                 .map_err(|e| IoError::Connect(format!("connect to {host}:{}: {e}", p.port)))?;
-            Ok(tcp::attach_slave(stream, Slave(slave_id)))
+            Ok(tcp::attach_slave(link::TcpReplies(stream), Slave(slave_id)))
         }
         ModbusTransport::Rtu(p) => {
             // A Windows engineering station can edit a Linux deployment
