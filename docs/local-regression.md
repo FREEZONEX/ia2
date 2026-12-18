@@ -61,7 +61,9 @@ the pulse as zero even though the force has yet to reach the VM.
 [Modbus acceptance](../scripts/acceptance_modbus.py) uses an independent
 loopback peer. It checks both hosts for mixed-generation inputs, split
 output batches, saturation, read quality on rejected writes, invalid
-floating-point input, reconnection and refresh. It also drops the first
+floating-point input, reconnection and refresh. A delayed write and a
+slow multi-span read must both register in the longest interval between
+successful polls. The peer also drops the first
 read at offset 65535 and waits for several PLC scans before allowing a
 reply. ST checks the virtual health flag and both DINT and INT poll ages
 on every waiting scan, including after deliberately assigning the INT.

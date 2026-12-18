@@ -230,6 +230,7 @@ struct DiagState {
     last_poll_ms: f32,
     avg_rtt_ms: f32,
     max_rtt_ms: f32,
+    max_poll_gap_ms: Option<f32>,
     last_good_poll: Option<Instant>,
     write_count: u64,
     transport_errors: u64,
@@ -288,6 +289,7 @@ impl DiagState {
             last_poll_ms: self.last_poll_ms,
             avg_rtt_ms: self.avg_rtt_ms,
             max_rtt_ms: self.max_rtt_ms,
+            max_poll_gap_ms: self.max_poll_gap_ms,
             last_good_age_ms,
             write_count: self.write_count,
             unconfirmed_outputs: self.unconfirmed.len() as u32,
@@ -318,7 +320,11 @@ impl DiagState {
         if elapsed > budget {
             self.poll_overruns = self.poll_overruns.saturating_add(1);
         }
-        self.last_good_poll = Some(Instant::now());
+        let now = Instant::now();
+        if let Some(previous) = self.last_good_poll.replace(now) {
+            let gap = now.duration_since(previous).as_secs_f32() * 1000.0;
+            self.max_poll_gap_ms = Some(gap.max(self.max_poll_gap_ms.unwrap_or_default()));
+        }
         self.consecutive_failures = 0;
         self.polls_healthy = true;
         self.update_health();

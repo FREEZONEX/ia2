@@ -1,6 +1,6 @@
 import { Popover } from "radix-ui"
 import { Activity } from "@/components/ui/icons"
-import { deviceProblem } from "@/lib/device-health"
+import { deviceProblem, formatPollGap } from "@/lib/device-health"
 import type { DeviceHealth } from "@/types/generated/DeviceHealth"
 import type { TimerStatus } from "@/types/generated/TimerStatus"
 import type { WatchdogWindow } from "@/types/generated/WatchdogWindow"
@@ -107,8 +107,10 @@ export function ScanDetails({ timing, observation, devices }: {
                   </span>
                 </div>
                 <dl className="grid grid-cols-[auto_1fr] gap-y-1.5 text-xs [&_dd]:text-right [&_dd]:font-mono [&_dt]:text-muted-foreground">
-                  <dt>Poll · avg / peak</dt>
+                  <dt>Poll RTT avg / max</dt>
                   <dd>{Number(bus.poll_count) > 0 ? `${bus.avg_rtt_ms.toFixed(2)} / ${bus.max_rtt_ms.toFixed(2)} ms` : "—"}</dd>
+                  <dt>Longest poll gap</dt>
+                  <dd>{formatPollGap(bus.max_poll_gap_ms)}</dd>
                   <dt>Polls / overruns</dt><dd>{String(bus.poll_count)} / {String(bus.poll_overruns)}</dd>
                   <dt>Write acks / coalesced</dt><dd>{String(bus.write_count)} / {String(bus.coalesced_writes)}</dd>
                   <dt>Transport / protocol errors</dt><dd>{String(bus.transport_errors)} / {String(bus.protocol_errors)}</dd>

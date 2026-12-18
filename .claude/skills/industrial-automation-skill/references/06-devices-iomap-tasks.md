@@ -117,7 +117,9 @@ after startup.
 
 To check the actual refresh rate, sample `device_health[].modbus.poll_count`
 twice and divide the difference by elapsed seconds. Check `last_good_age_ms`
-and `poll_overruns` as well. A normal scan rate can coexist with slow inputs.
+and `poll_overruns` as well. After the second successful poll,
+`max_poll_gap_ms` records the longest interval between good reads, including
+reconnection time. A normal scan rate can coexist with slow inputs.
 On Windows look for a Modbus timer fallback warning in the host log.
 
 When columns extend beyond the viewport, use the left and right arrows

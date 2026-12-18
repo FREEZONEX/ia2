@@ -271,6 +271,7 @@ END_PROGRAM
                     assert values["narrow"] == min(values["ageMs"], 32767), values
                 else:
                     assert not diag["connected"] and diag["poll_count"] == 0, diag
+                    assert "max_poll_gap_ms" not in diag, diag
                     assert "FC03 link closed before the reply" in diag["last_error"], diag
                     assert values["ageMs"] == 2147483647, values
                 stale = [v["input"]["stale"] for v in snap["vars"] if v.get("input")]
@@ -446,7 +447,10 @@ def verify_fairness(host):
                     assert 3 in wire[wire.index(6):len(wire) - wire[::-1].index(6)]
                 else:
                     until(lambda: peer.generation >= 3 * len(targets), "overloaded read cycles")
-                assert call(status)["device_health"][0]["modbus"]["poll_overruns"] > 0
+                # The gap includes time spent behind the slow write or
+                # reading twelve spans, even if individual reads are fast.
+                diag = call(status)["device_health"][0]["modbus"]
+                assert diag["poll_overruns"] > 0 and diag["max_poll_gap_ms"] >= 30, diag
 
 
 def verify_schedule(server):

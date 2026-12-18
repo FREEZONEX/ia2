@@ -214,9 +214,11 @@ Get the `program` from `cs get project/variables` and match it to an
 instance in `cs get tasks`. A POU file may contain multiple PROGRAMs.
 Use the full schedule when configuring I/O for multiple instances.
 Isolated runs with ambiguous I/O are rejected before a device opens.
-`cs runtime status` shows fractional poll durations, time since the last
-good read, nonzero poll overruns and current
-`unconfirmed_outputs` and `output_error` separately from the last error.
+`cs runtime status` shows RTT after the first successful poll and
+`max_poll_gap` after the second. The gap includes any outage between
+successful reads. Compare it with `last_good_age` and nonzero poll
+overruns. Read current `unconfirmed_outputs` and `output_error`
+separately from the last error.
 Only a successful replacement on the affected channel clears a write
 failure. Check the input's `stale` flag independently.
 

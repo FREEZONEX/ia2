@@ -32,6 +32,10 @@ pub struct ModbusDiagnostics {
     pub last_poll_ms: f32,
     pub avg_rtt_ms: f32,
     pub max_rtt_ms: f32,
+    /// Longest interval between successful poll completions, including outages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub max_poll_gap_ms: Option<f32>,
     pub last_good_age_ms: u64,
     pub write_count: u64,
     /// Outputs still waiting for a matching success after a rejection or

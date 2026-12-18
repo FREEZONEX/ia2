@@ -215,8 +215,11 @@ impl AsyncDeadlineTimer {
                 unsafe { SetThreadpoolWait(self.wait, self.timer.as_raw_handle(), null()) };
                 self.armed = Some(deadline);
             }
-            // The sender is held by this object. recv is cancel-safe.
-            let _ = self.ready.recv().await;
+            // A signalled timer can still be waiting for a Windows pool
+            // thread. Let Tokio wake us at the same deadline independently.
+            // recv is cancel-safe. Recheck Instant before allowing a frame,
+            // even on a late notification from an earlier wait.
+            let _ = tokio::time::timeout_at(deadline.into(), self.ready.recv()).await;
             self.armed = None;
         }
     }

@@ -120,10 +120,12 @@ def read_cadence(host):
         hz = (peer.generation - first) / elapsed
         device = call(status)["device_health"][0]
         assert device["healthy"] and not peer.words and peer.connections == 1
+        gap = device["modbus"]["max_poll_gap_ms"]
+        assert gap > 0, device
         # A 15.6 ms wait gives about 64 Hz. Allow substantial headroom
         # below 200 Hz on a busy developer machine.
         assert 100 <= hz <= 220, (host, hz, device)
-        print(f"Modbus {host.name} read-only at 5 ms: {hz:.1f} requests/s")
+        print(f"Modbus {host.name} read-only at 5 ms: {hz:.1f} requests/s, longest poll gap {gap:.2f} ms")
 
 
 def serial_configuration(ide):

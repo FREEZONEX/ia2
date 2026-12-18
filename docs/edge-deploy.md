@@ -1036,12 +1036,17 @@ running. A write already handed to an adapter may complete. A later
 safe-value acknowledgement cannot establish what the device did in between.
 
 Each Windows Modbus connection uses one high-resolution timer for
-polling, output refresh and inter-frame waits. A thread-pool wait
-wakes the I/O task. The worker skips elapsed poll periods. IA2 logs a warning and falls back to the async runtime
+polling, output refresh and inter-frame waits. Both the Windows thread
+pool and Tokio can wake the I/O task at the same deadline. The worker
+rechecks monotonic time before sending a frame and skips elapsed poll periods.
+IA2 logs a warning and falls back to the async runtime
 clock if it cannot create or arm the timer. Polls can then be much
 slower than requested, especially on a quiet read-only connection.
 Compare `device_health[].modbus.poll_count` over time with the configured
-period. A low `scan_overruns` count alone says nothing about input age.
+period. Check `last_good_age_ms` for current input age and `max_poll_gap_ms`
+for the longest interval between successful polls, including recovery.
+The latter appears after two successful reads. A low `scan_overruns`
+count alone says nothing about input age.
 
 On Windows the dedicated timer-driven scan thread normally requests
 [relative priority +2](https://learn.microsoft.com/en-us/windows/win32/procthread/scheduling-priorities)

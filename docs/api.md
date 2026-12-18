@@ -1433,6 +1433,10 @@ atomic at the slave.
 historical `last_error`. Poll durations can have fractional milliseconds.
 `poll_count` counts complete successful reads. Until the first one,
 `last_good_age_ms` is 0 and no successful read time is available.
+After the second successful read, `max_poll_gap_ms` reports the longest
+interval between complete successful reads in this adapter's lifetime.
+It includes scheduling delays, writes and reconnections. During an
+outage use `last_good_age_ms` for the ongoing gap. A new run resets both.
 When startup fails, the row has `connected: false`, `poll_count: 0`
 and the original failure in `last_error`. The live adapter replaces that
 row on handoff. The initial connection worker retries pending devices

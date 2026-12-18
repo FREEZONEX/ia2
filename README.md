@@ -234,7 +234,9 @@ For multiple instances use **Tasks → Run project**. In `cs runtime status`,
 check `unconfirmed_outputs` and `output_error` separately from poll age.
 A successful read cannot confirm a rejected write.
 Use **Monitor → Timing** to compare actual scan rate, missed deadlines and
-bus round trips. The last frame after Stop is historical. Verify device
+bus round trips. Check **Longest poll gap** (`max_poll_gap` in
+`cs runtime status`) for pauses between successful Modbus reads. A fast
+reply can follow a long pause. The last frame after Stop is historical. Verify device
 outputs separately. `cs stop` returns on request. Match `run_id` in
 `cs runtime status --json` and inspect `teardown.pending`,
 `teardown.error` and `teardown.failsafe_status` for the final result.

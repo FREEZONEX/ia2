@@ -1,4 +1,4 @@
-import { deviceProblem } from "@/lib/device-health"
+import { deviceProblem, formatPollGap } from "@/lib/device-health"
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 
 import { Button } from "@/components/ui/button"
@@ -42,7 +42,8 @@ export function ModbusTelemetry({ name }: { name: string }) {
       </strong>
       {diag && <>
         <Metric label="Last good poll" value={hasPoll ? `${Number(diag.last_good_age_ms)} ms ago` : "—"} />
-        <Metric label="Poll avg / max" value={hasPoll ? `${diag.avg_rtt_ms.toFixed(2)} / ${diag.max_rtt_ms.toFixed(2)} ms` : "—"} />
+        <Metric label="Longest poll gap" value={formatPollGap(diag.max_poll_gap_ms)} />
+        <Metric label="Poll RTT avg / max" value={hasPoll ? `${diag.avg_rtt_ms.toFixed(2)} / ${diag.max_rtt_ms.toFixed(2)} ms` : "—"} />
         <Metric label="Polls" value={Number(diag.poll_count).toLocaleString()} />
         {hasPoll && <Metric label="Spans" value={diag.span_count} />}
         <Metric label="Write acks" value={Number(diag.write_count).toLocaleString()} />

@@ -416,15 +416,19 @@ fn print_runtime_status(status: &serde_json::Value) {
                         + mb.get("protocol_errors")
                             .and_then(|v| v.as_u64())
                             .unwrap_or(0);
-                    line.push_str(&format!(
-                        "  rtt={avg:.2}ms(max {max:.2}ms)  polls={polls}  writes={writes}"
-                    ));
+                    if polls > 0 {
+                        line.push_str(&format!("  rtt={avg:.2}ms(max {max:.2}ms)"));
+                    }
+                    line.push_str(&format!("  polls={polls}  writes={writes}"));
                     if let Some(age) = mb
                         .get("last_good_age_ms")
                         .and_then(|v| v.as_u64())
                         .filter(|_| polls > 0)
                     {
                         line.push_str(&format!("  last_good_age={age}ms"));
+                    }
+                    if let Some(gap) = mb.get("max_poll_gap_ms").and_then(|v| v.as_f64()) {
+                        line.push_str(&format!("  max_poll_gap={gap:.2}ms"));
                     }
                     if let Some(n) = mb
                         .get("poll_overruns")
