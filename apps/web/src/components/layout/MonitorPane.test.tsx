@@ -217,7 +217,7 @@ describe("confirmed Monitor controls", () => {
     mountMonitor()
     fireEvent.change(screen.getByRole("textbox", { name: "Search variables" }), { target: { value: "missing" } })
     expect(screen.getByText("No matching variables")).toBeTruthy()
-    expect(screen.getByText("scan #10")).toBeTruthy()
+    expect(screen.getByText(/#10$/).textContent).toBe("scan #10")
   })
 })
 
