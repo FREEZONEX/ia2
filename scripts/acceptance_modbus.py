@@ -1,6 +1,7 @@
 """Exercise IA2 hosts against an independent, loopback-only Modbus peer."""
 from contextlib import closing, contextmanager
 from http.client import HTTPConnection
+import json
 from pathlib import Path
 import socket
 from socketserver import StreamRequestHandler, ThreadingTCPServer
@@ -10,7 +11,7 @@ import sys
 import threading
 import time
 
-from ia2_local import isolated, private_home, requests, serving
+from ia2_local import isolated, prepare_browser, private_home, requests, serving
 
 PROBE = "/api/devices/loop/modbus-probe"
 ROOT = Path(__file__).resolve().parent.parent
@@ -601,6 +602,41 @@ END_PROGRAM
         print(f"Modbus unit {unit} passed on both hosts (browser edits, scaling, byte order, masked writes)")
 
 
+def verify_alarm_ui(edge, web):
+    """Drive the edge HMI from an FC03 reading, including return before ACK."""
+    with private_home() as (home, env):
+        class Levels(Station):
+            def reply(self, pdu):
+                assert pdu == bytes.fromhex("03ffff0001")
+                self.words[65535] = 5 if (home / "returned").exists() else 90
+                return super().reply(pdu)
+
+        with Levels() as peer:
+            path = project(home, peer.transport, channel("sensor", 65535),
+                           "PROGRAM Main\nVAR sensor : UINT; measured : DINT; END_VAR\n"
+                           "measured := sensor;\nEND_PROGRAM\n", mapping("sensor"), poll=25)
+            (path / "alarms.toml").write_text("".join(
+                f'[[alarms]]\nid="level{i}"\nvariable="measured"\ncondition="gt"\n'
+                f'limit={10*i}.0\nseverity="high"\nmessage="Level above {10*i} percent"\n'
+                for i in range(1, 6)))
+            table = dict(type="alarmlist", id="current", x=16, y=16, w=340, h=214, max_rows=2)
+            doc = dict(version=1, level=2, title="Levels", grid=dict(w=390, h=270, snap=8),
+                       root=dict(type="group", id="plate", layout="absolute", children=[table]))
+            (path / "hmi").mkdir()
+            (path / "hmi/level.hmi.json").write_text(json.dumps(doc))
+            cmd = [edge, "--project-dir", path, "--state-dir", home / "state", "--static-dir", web]
+            with serving(cmd, env) as (addr, _), closing(HTTPConnection(addr, timeout=10)) as client:
+                call = requests(client)
+                until(lambda: sum(a["active"] for a in call("/alarms")) == 5, "five active alarms")
+                prepare_browser(env)
+                env["SRV"] = "http://" + addr
+                subprocess.run(["node", "apps/web/scripts/check-modbus-alarms.mjs"],
+                               env=env, cwd=ROOT, check=True, timeout=80)
+                states = call("/alarms")
+                assert all(a["acked"] and not a["active"] for a in states), states
+                assert sorted(a["count"] for a in states) == [0, 1, 1, 1, 1, 1], states
+
+
 def verify_demo(server):
     with isolated(server, demo=True) as (_, env):
         with socket.create_connection(("127.0.0.1", int(env["IA2_DEMO_PORT"])), timeout=5) as client, \
@@ -697,6 +733,7 @@ if __name__ == "__main__":
     verify_probe(server, web[0] if web else None)
     if web:
         verify_channel_edits(server, edge, web[0])
+        verify_alarm_ui(edge, web[0])
     verify_schedule(server)
     if sys.platform == "linux":
         for rate in (9600, 115200):

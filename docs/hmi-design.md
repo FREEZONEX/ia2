@@ -580,6 +580,18 @@ still works. The canvas never sends variable writes, operation requests or
 alarm acknowledgements to the local runtime while attached. A local run
 belonging to a different project also disables these controls.
 
+The Monitor and the HMI alarm list show condition and acknowledgement
+separately. A returned alarm stays in the standing list until acknowledged.
+An acknowledged alarm stays there while active. The list waits for the first
+status response before reporting an empty list. If polling fails, the last
+known rows remain visible and acknowledgement is disabled until a fresh
+response arrives. A read times out after four seconds. If an acknowledgement
+has no reply after eight seconds or the reply is lost, the UI reads the
+alarm list again before enabling further acknowledgements. It never retries
+the command automatically. `alarmlist.max_rows` controls entries per page (default
+eight). Use **Next** and **Previous** to reach later rows, including in
+**Show all**.
+
 An attached IDE plots incoming edge snapshots only. Alarm bars and lists
 share a project-scoped `GET /api/edges/{name}/status?view=panel` read every 10 seconds
 while displayed. The list shows the last reported standing count when

@@ -4,7 +4,7 @@ import { liveFeedStore } from "@/state/live-feed"
 import type { HmiHost, HmiRuntimeState } from "./host"
 import { derivePanelHealth } from "./panel-health"
 
-type Reading = { state: HmiRuntimeState | null; failedPolls: number }
+type Reading = { state: HmiRuntimeState | null; failedPolls: number; lastRunId?: string }
 const waiting: Reading = { state: null, failedPolls: 0 }
 
 // The header and all alarm bars on one host share a single read. Only
@@ -20,7 +20,9 @@ function watch(host: HmiHost) {
   const interval = host.alarmSummaryOnly ? 10_000 : 2000
 
   function publish(next: Reading) {
-    reading = next
+    // Opening the live stream invalidates the health badge while we recheck
+    // status. Keep the last identity for run-scoped reads during that gap.
+    reading = { ...next, lastRunId: next.state ? next.state.runId ?? undefined : reading.lastRunId }
     listeners.forEach(notify => notify())
   }
 

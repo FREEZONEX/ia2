@@ -528,7 +528,9 @@ export async function fetchRuntimeHistory(
 /** Current alarm states, sorted standing-first by the runtime. */
 export async function fetchRuntimeAlarms(runId?: string): Promise<AlarmState[]> {
   return jsonOrThrow(
-    await apiFetch(`/api/runtime/alarms`, { headers: runHeaders(runId) }),
+    await apiFetch(`/api/runtime/alarms`, {
+      headers: runHeaders(runId), cache: "no-store", signal: AbortSignal.timeout(4000),
+    }),
     "GET /api/runtime/alarms",
   )
 }
@@ -538,6 +540,7 @@ export async function ackRuntimeAlarm(id: string, runId?: string): Promise<Alarm
   return jsonOrThrow(
     await apiFetch(`/api/runtime/alarms/${encodeURIComponent(id)}/ack`, {
       method: "POST",
+      signal: AbortSignal.timeout(8000),
       headers: runHeaders(runId),
     }),
     `POST /api/runtime/alarms/${id}/ack`,

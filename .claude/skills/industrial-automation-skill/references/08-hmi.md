@@ -111,7 +111,11 @@ Nodes are a closed set: `group` (absolute positioning only — flow
 layouts are retired; lay children out with coordinates), `text`,
 `value`, `symbol`, `trend`, `alarmbar`, `alarmlist`
 (`{"type":"alarmlist","max_rows":N}` — an alarm-summary table with
-per-row ack, the multi-row companion to the single-line `alarmbar`),
+per-row ack and pages of N rows, default eight. **Next** and **Previous**
+page through all results. A returned alarm still needs acknowledgement
+if it was unacknowledged. The list waits for the first poll and blocks
+acknowledgement after a poll failure until the next successful poll.
+After a missing ACK reply, it rechecks the list without repeating the command),
 `button`, `input`, `nav`, `shape` (`rect` / `ellipse` / `line` / `polyline`;
 `line`/`polyline` also support `radius` for rounded orthogonal pipe corners,
 `casing: true` for double-wall process pipes, `arrow: true` for flow direction

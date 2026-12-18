@@ -1,6 +1,6 @@
-import { useState } from "react"
+import { useId, useState } from "react"
 import { Button } from "@/components/ui/button"
-import { alarmStanding, fmtAlarmClock, severityTone, standingCount, type AlarmTone } from "@/lib/alarms"
+import { alarmPhase, alarmStanding, fmtAlarmClock, severityTone, standingCount, type AlarmTone } from "@/lib/alarms"
 import { cn } from "@/lib/utils"
 import { useRunId } from "@/state/live-feed"
 import { useLiveAlarms } from "@/lib/use-live-alarms"
@@ -102,66 +102,91 @@ export function AlarmList({
   maxRows: number
   operate: boolean
 }) {
-  const runId = useRunId()
-  const { alarms, pollError: failed, ackError, acking, ack } = useLiveAlarms(host, runId ?? undefined)
+  // Pin the first read to the same run as status or the live feed. Otherwise
+  // the first frame can replace an already paged list underneath the pointer.
+  const frame = useRunId()
+  const { state, failedPolls, lastRunId } = usePanelStatus(host)
+  const waiting = frame === null && !lastRunId && !state && !failedPolls
+  const changedRun = !!frame && !!state?.runId && frame !== state.runId
+  const runId = frame === null ? lastRunId : frame
+  const { alarms, loaded, pollError: failed, ackError, acking, ack } = useLiveAlarms(waiting ? null : host, runId)
+  const stale = !!failed || changedRun
+  const listId = useId()
   const [showAll, setShowAll] = useState(false)
+  const [page, setPage] = useState(0)
 
   const cap = maxRows > 0 ? maxRows : 8
   const standing = standingCount(alarms)
   const displayed = showAll ? alarms : alarms.filter(alarmStanding)
-  const rows = displayed.slice(0, cap)
-  const hidden = displayed.length - rows.length
+  const pages = Math.ceil(displayed.length / cap)
+  // A return or ACK can remove the last page during a live update.
+  const current = Math.min(page, Math.max(0, pages - 1))
+  if (loaded && current !== page) setPage(current)
+  const start = current * cap
+  const rows = displayed.slice(start, start + cap)
 
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden rounded-[10px] border border-hmi-faint bg-hmi-surface">
-      <div className="flex min-h-8 shrink-0 items-center justify-between gap-2 border-b border-hmi-faint pl-3 pr-1 text-[11px] font-medium uppercase tracking-[0.08em] text-hmi-text-muted">
-        <span className="flex items-center gap-2">Alarms{standing > 0 && <span className="rounded-[3px] bg-hmi-alarm px-1.5 font-mono text-[10px] leading-4 tracking-normal text-hmi-alarm-foreground">{standing} standing</span>}</span>
-        {alarms.length > standing && <Button variant="ghost" size="sm" className="h-6 px-2 text-[11px] normal-case tracking-normal" aria-expanded={showAll} onClick={() => setShowAll(value => !value)}>{showAll ? "Standing only" : `Show all ${alarms.length}`}</Button>}
+    <div className="@container/alarms flex h-full w-full flex-col overflow-auto rounded-[10px] border border-hmi-faint bg-hmi-surface">
+      <div className="flex min-h-8 shrink-0 flex-wrap items-center justify-between gap-x-2 border-b border-hmi-faint pl-3 pr-1 text-[11px] font-medium uppercase tracking-[0.08em] text-hmi-text-muted">
+        <span className="flex items-center gap-2">Alarms{!stale && standing > 0 && <span className="rounded-[3px] bg-hmi-alarm px-1.5 font-mono text-[10px] leading-4 tracking-normal text-hmi-alarm-foreground">{standing} standing</span>}</span>
+        {alarms.length > standing && (
+          <Button variant="ghost" size="sm" className="h-6 px-2 text-[11px] normal-case tracking-normal"
+            aria-expanded={showAll} onClick={() => { setShowAll(!showAll); setPage(0) }}>
+            {showAll ? "Standing only" : `Show all ${alarms.length}`}
+          </Button>
+        )}
       </div>
-      {(ackError || failed) && <div role="alert" className="shrink-0 border-b border-hmi-faint bg-hmi-alarm-soft px-3 py-1 text-xs text-hmi-alarm">{ackError || "Alarm status unavailable · showing last known values"}</div>}
+      {(ackError || stale) && (
+        <div role="alert" className="shrink-0 border-b border-hmi-faint bg-hmi-alarm-soft px-3 py-1 text-xs text-hmi-alarm">
+          {changedRun ? "Run changed · waiting for matching status and values"
+            : failed ? loaded ? "Alarm status unavailable · showing last known values" : "Alarm status unavailable"
+            : ackError}
+        </div>
+      )}
       {rows.length === 0 ? (
         <div className="flex flex-1 items-center gap-2 px-3 py-1.5 text-xs text-hmi-text-muted">
           <PriorityMark shape="ring" />
-          {failed ? "Alarms unavailable" : "No standing alarms"}
+          {stale ? "Alarms unavailable" : loaded ? "No standing alarms" : "Loading alarms…"}
         </div>
       ) : (
-        <ul className="min-h-0 flex-1 divide-y divide-hmi-faint overflow-auto">
-          {rows.map((a) => {
+        <ul key={`${showAll}-${current}`} className="min-h-12 flex-1 divide-y divide-hmi-faint overflow-auto">
+          {rows.map((a, index) => {
             const standing = alarmStanding(a)
             const tone = CANVAS_ALARM_TONE[severityTone(a.severity, standing)]
+            const description = `${listId}-alarm-${index}`
             return (
               <li
                 key={a.id}
                 className={cn(
-                  "flex min-h-7 items-center gap-2 px-3 py-1 text-xs",
+                  "flex min-h-7 items-center gap-x-2 gap-y-1 px-3 py-1 text-xs @max-[28rem]/alarms:flex-wrap",
                   !standing && "opacity-60",
                 )}
               >
                 <PriorityMark shape={tone.mark} />
                 <span
                   className={cn(
-                    "w-[4.5rem] shrink-0 font-mono text-[10px] font-medium uppercase tracking-[0.06em]",
+                    "shrink-0 font-mono text-[10px] font-medium uppercase tracking-[0.06em] @min-[28rem]/alarms:w-[4.5rem]",
                     tone.sev,
                   )}
                 >
                   {a.severity}
                 </span>
-                <span
-                  className={cn("min-w-0 flex-1 truncate", tone.text, standing && !a.acked && "font-medium")}
-                  title={`${a.variable} — ${a.message}`}
-                >
-                  {a.message}
+                <span className="min-w-0 flex-1 wrap-anywhere @max-[28rem]/alarms:contents">
+                  <span id={`${description}-phase`} className="block font-medium">{alarmPhase(a)}</span>
+                  <span id={description} className={cn("block @max-[28rem]/alarms:order-last @max-[28rem]/alarms:basis-full", tone.text)}
+                    title={`${a.variable} — ${a.message}`}>{a.message}</span>
                 </span>
-                <span className="shrink-0 font-mono text-[11px] tabular-nums text-hmi-text-muted">
+                <span className="shrink-0 font-mono text-[11px] tabular-nums text-hmi-text-muted @max-[28rem]/alarms:ml-auto">
                   {a.count === 0 ? "Never raised" : fmtAlarmClock(a.raised_at_us)}
                 </span>
-                {operate && runId !== null && !host.writesBlocked && !a.acked && (
+                {operate && !host.writesBlocked && !a.acked && (
                   <button
                     type="button"
                     onClick={() => void ack(a.id)}
-                    disabled={acking !== null}
-                    className="shrink-0 rounded-[4px] border border-hmi-line/60 bg-hmi-surface px-2 py-px text-[10px] font-medium uppercase tracking-[0.06em] text-foreground transition-colors hover:border-hmi-line-strong disabled:opacity-40"
-                    title="Acknowledge"
+                    aria-describedby={`${description}-phase ${description}`}
+                    disabled={frame === null || stale || acking !== null}
+                    className="min-h-6 shrink-0 rounded-[4px] border border-hmi-line/60 bg-hmi-surface px-2 py-px text-[10px] font-medium uppercase tracking-[0.06em] text-foreground transition-colors hover:border-hmi-line-strong disabled:opacity-40"
+                    title={frame === null ? "Waiting for the first scan" : "Acknowledge"}
                   >
                     ack
                   </button>
@@ -171,9 +196,13 @@ export function AlarmList({
           })}
         </ul>
       )}
-      {hidden > 0 && (
-        <div className="shrink-0 border-t border-hmi-faint px-3 py-1 font-mono text-[11px] text-hmi-text-muted">
-          +{hidden} more
+      {pages > 1 && (
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-1 border-t border-hmi-faint px-2 text-xs text-hmi-text-muted">
+          <Button variant="ghost" size="sm" aria-label="Previous alarms" disabled={current === 0}
+            onClick={() => setPage(current - 1)}>Previous</Button>
+          <span className="font-mono tabular-nums">{start + 1}–{start + rows.length} / {displayed.length}</span>
+          <Button variant="ghost" size="sm" aria-label="Next alarms" disabled={current + 1 === pages}
+            onClick={() => setPage(current + 1)}>Next</Button>
         </div>
       )}
     </div>

@@ -20,6 +20,7 @@ import type { HmiDoc } from "@/types/generated/HmiDoc"
 import type { RuntimeMode } from "@/types/generated/RuntimeMode"
 
 export type HmiRuntimeState = {
+  runId?: string | null
   project?: string
   retainProblem?: string | null
   running: boolean

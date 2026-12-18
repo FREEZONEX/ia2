@@ -26,6 +26,7 @@ import { canWriteMonitorType, currentForceValue, monitorWriteValue } from "./mon
 import { Sparkline } from "@/components/charts/Sparkline"
 import { TrendChart, type TrendSeries } from "@/components/charts/TrendChart"
 import {
+  alarmPhase,
   alarmStanding,
   fmtAlarmClock,
   fmtAlarmValue,
@@ -411,9 +412,10 @@ export function MonitorPane({
     [command, runId],
   )
 
-  const alarmCount = standingCount(alarms)
+  const staleAlarms = !!alarmPollError || differentRun
+  const alarmCount = staleAlarms ? 0 : standingCount(alarms)
   const alarmLabel = alarmCount === 1 ? "standing alarm" : "standing alarms"
-  const alarmError = alarmAckError || alarmPollError
+  const alarmError = alarmPollError || alarmAckError
   const error =
     [
       commandError,
@@ -622,6 +624,7 @@ export function MonitorPane({
               <AlarmsSection
                 alarms={alarms}
                 alarmError={alarmError}
+                stale={staleAlarms}
                 ackingId={ackingAlarmId}
                 showAll={showAllAlarms}
                 onToggleShowAll={() => setShowAllAlarms((v) => !v)}
@@ -1231,6 +1234,7 @@ const ALARM_TONE_CLS: Record<AlarmTone, { chip: string; text: string }> = {
 function AlarmsSection({
   alarms,
   alarmError,
+  stale,
   ackingId,
   showAll,
   onToggleShowAll,
@@ -1238,6 +1242,7 @@ function AlarmsSection({
 }: {
   alarms: AlarmState[]
   alarmError: string | null
+  stale: boolean
   ackingId: string | null
   showAll: boolean
   onToggleShowAll: () => void
@@ -1253,7 +1258,9 @@ function AlarmsSection({
       <div className="flex min-h-9 items-center justify-between gap-3 px-4 text-xs text-muted-foreground">
         <span className="flex items-center gap-3">
           <span className="font-medium">Alarms</span>
-          {standing === 0 ? (
+          {stale ? (
+            <span>{alarms.length ? "Last known states" : "Status unavailable"}</span>
+          ) : standing === 0 ? (
             <span>No standing alarms</span>
           ) : (
             <span
@@ -1280,7 +1287,7 @@ function AlarmsSection({
       {(showAll || standing > 0) && (
         <ul className="max-h-40 divide-y divide-border/50 overflow-auto pb-1">
           {(showAll ? alarms : alarms.filter(alarmStanding)).map((a) => (
-            <AlarmRow key={a.id} a={a} onAck={onAck} disabled={ackingId !== null} />
+            <AlarmRow key={a.id} a={a} onAck={onAck} disabled={stale || ackingId !== null} />
           ))}
         </ul>
       )}
@@ -1298,6 +1305,7 @@ function AlarmRow({
   disabled: boolean
 }) {
   const messageId = useId()
+  const phaseId = useId()
   const standing = alarmStanding(a)
   const tone = ALARM_TONE_CLS[severityTone(a.severity, standing)]
   return (
@@ -1311,12 +1319,13 @@ function AlarmRow({
       <span className={cn("shrink-0 rounded px-1 py-px font-mono text-xs", tone.chip)}>
         {a.severity}
       </span>
-      <span
-        id={messageId}
-        className={cn("min-w-0 flex-1 wrap-anywhere @max-[38rem]/monitor:order-last @max-[38rem]/monitor:basis-full", tone.text)}
-        title={`${a.variable} — ${a.message}`}
-      >
-        {a.message}
+      <span className="min-w-0 flex-1 wrap-anywhere @max-[38rem]/monitor:order-last @max-[38rem]/monitor:basis-full">
+        <span id={phaseId} className="block font-medium" title={a.acked && a.count ? "acknowledged" : undefined}>
+          {alarmPhase(a)}
+        </span>
+        <span id={messageId} className={cn("block", tone.text)} title={`${a.variable} — ${a.message}`}>
+          {a.message}
+        </span>
       </span>
       <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground @max-[38rem]/monitor:ml-auto" title="raised at">
         {a.count === 0 ? "Never raised" : fmtAlarmClock(a.raised_at_us)}
@@ -1332,21 +1341,17 @@ function AlarmRow({
           ×{a.count}
         </span>
       )}
-      {!a.acked ? (
+      {!a.acked && (
         <button
           type="button"
           onClick={() => onAck(a.id)}
-          aria-describedby={messageId}
+          aria-describedby={`${phaseId} ${messageId}`}
           disabled={disabled}
-          className="shrink-0 rounded border border-border bg-card px-1.5 py-px font-mono text-xs text-muted-foreground hover:text-foreground"
+          className="min-h-6 shrink-0 rounded border border-border bg-card px-2 py-px font-mono text-xs text-muted-foreground hover:text-foreground"
           title="Acknowledge"
         >
           ack
         </button>
-      ) : (
-        <span className="shrink-0 font-mono text-xs text-muted-foreground/40" title="acknowledged">
-          ackd
-        </span>
       )}
     </li>
   )

@@ -144,6 +144,7 @@ export function derivePanelHealth(
 /** The slice of the edge runtime's /status the panel reads. The full
  *  shape is documented in docs/api.md (edge runtime table). */
 export type EdgeStatus = {
+  run_id?: string
   retain?: Pick<RetainStatus, "attention"> | null
   project?: string | null
   fault?: string | null
@@ -196,6 +197,7 @@ export function alarmsBlindReason(
 export function edgeRuntimeState(s: EdgeStatus): HmiRuntimeState {
   const latch = outputLatchMessage(s)
   return {
+    runId: s.run_id,
     running: !latch && s.fault == null && (s.mode == null || s.mode.kind === "running"),
     alarm: [s.fault, latch].filter(Boolean).join(". ") || null,
     retainProblem: s.retain?.attention ?? null,

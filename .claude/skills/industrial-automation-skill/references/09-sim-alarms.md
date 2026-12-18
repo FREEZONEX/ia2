@@ -353,7 +353,10 @@ so equal timestamps can appear in reverse registration order.
 
 On the edge the same surface is `/alarms`, `/alarms/{id}/ack`,
 `/alarms-journal`, and `/status` carries `alarms_standing`. The HMI has
-an `alarmlist` node (summary table + per-row ACK) — see 08-hmi.md.
+an `alarmlist` node with per-row ACK and pagination. Both Monitor and
+the alarm list distinguish active and returned alarms from their
+acknowledgement status. After a failed poll, treat the visible rows as
+historical and wait for fresh states before acknowledging. See 08-hmi.md.
 
 ## Query a recorded time window
 

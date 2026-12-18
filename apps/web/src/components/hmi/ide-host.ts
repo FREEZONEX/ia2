@@ -84,6 +84,7 @@ export function ideHmiHost(
       }
       const latch = outputLatchMessage(s)
       return {
+        runId: s.run_id,
         running: s.running && !latch,
         retainProblem: s.retain?.attention ?? null,
         alarm: [projectRuntimeError(s), latch].filter(Boolean).join(". ") || null,

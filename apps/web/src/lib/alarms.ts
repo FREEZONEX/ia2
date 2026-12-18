@@ -24,6 +24,12 @@ export function alarmStanding(a: AlarmState): boolean {
   return a.active || !a.acked
 }
 
+/** Acknowledging an active condition and returning to normal are independent. */
+export function alarmPhase(a: AlarmState): string {
+  if (!a.active && !a.count) return "Inactive"
+  return `${a.active ? "Active" : "Returned"} · ${a.acked ? "acknowledged" : "awaiting ack"}`
+}
+
 /** Number of standing alarms in a list (drives the header/edge chip). */
 export function standingCount(alarms: AlarmState[]): number {
   let n = 0

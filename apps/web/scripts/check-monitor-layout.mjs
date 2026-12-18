@@ -241,14 +241,21 @@ try {
     }
     const ack = monitor.getByRole('button', { name: 'ack', exact: true })
     const causeId = await alarm.getAttribute('id')
-    if (!causeId || await ack.getAttribute('aria-describedby') !== causeId) {
-      throw new Error('The acknowledgement button must identify the alarm')
+    const phase = monitor.getByText('Active · awaiting ack', { exact: true })
+    const phaseId = await phase.getAttribute('id')
+    if (!phaseId || !causeId || await ack.getAttribute('aria-describedby') !== `${phaseId} ${causeId}`) {
+      throw new Error('The acknowledgement button must identify the alarm and its state')
     }
     const counter = monitor.getByTitle('1 standing alarm', { exact: true })
     if (!await counter.evaluate(node => {
       const box = node.getBoundingClientRect()
       return [box.left + 2, box.right - 2].every(x => node.contains(document.elementFromPoint(x, box.y + box.height / 2)))
     })) throw new Error('The monitor toolbar clips the alarm count')
+    alarms[0].active = false
+    await monitor.getByText('Returned · awaiting ack', { exact: true }).waitFor()
+    if (!await ack.isEnabled() || !await alarm.isVisible()) {
+      throw new Error('Returned alarms must stay available for acknowledgement')
+    }
 
     measurements.push({ viewport: width, frames: frames.length, deltas, scrolling, inputChecks,
       stable: deltas.every(column => column.xDelta < 0.1 && column.widthDelta < 0.1) })

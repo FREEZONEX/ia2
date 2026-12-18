@@ -210,7 +210,8 @@ describe("confirmed Monitor controls", () => {
     fireEvent.click(await screen.findByRole("button", { name: "ack" }))
     expect(await screen.findByRole("alert")).toHaveProperty("textContent", expect.stringContaining("acknowledgment denied"))
     expect(screen.getByRole("button", { name: "ack" })).toBeTruthy()
-    expect(screen.queryByText("ackd")).toBeNull()
+    expect(screen.getByText("Active · awaiting ack")).toBeTruthy()
+    expect(screen.queryByText("Active · acknowledged")).toBeNull()
   })
 
   it("filters variables without removing the current scan status", async () => {

@@ -181,13 +181,14 @@ export function HmiStandalone() {
       // shapes as the IDE's /api/runtime/* endpoints.
       history: (vars, opts) =>
         jget<HistoryResponse>(`/history?${historyQuery(vars, opts)}`, opts.runId, opts.signal),
-      alarms: runId => jget<AlarmState[]>("/alarms", runId),
+      alarms: runId => jget<AlarmState[]>("/alarms", runId, AbortSignal.timeout(4000)),
       ackAlarm: async (id, runId) => {
         // Same attribution header as /write, for parity. Acks are not
         // in the edge audit ring today (it covers writes/forces); the
         // header keeps the panel honest wherever origins ARE recorded.
         const res = await panelFetch(`/alarms/${encodeURIComponent(id)}/ack`, {
           method: "POST",
+          signal: AbortSignal.timeout(8000),
           headers: runHeaders(runId),
         })
         if (!res.ok) {
