@@ -48,7 +48,7 @@ impl Scan<'_> {
         }
         #[cfg(windows)]
         if clock.is_system() && !sync {
-            const KEY: &str = "IA2_WINDOWS_SCAN_PRIORITY";
+            use iocore::realtime::WINDOWS_SCAN_PRIORITY as KEY;
             let requested = std::env::var_os(KEY);
             match iocore::realtime::configure_scan_priority(requested.as_deref()) {
                 Ok(Some(priority)) => task

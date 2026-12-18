@@ -21,8 +21,10 @@ use windows_sys::Win32::{
     },
 };
 
+pub const WINDOWS_SCAN_PRIORITY: &str = "IA2_WINDOWS_SCAN_PRIORITY";
+
 /// Configure only the dedicated scan worker. In a normal process +2 is
-/// base priority 10. Leave other launch policies and all I/O threads alone.
+/// base priority 10. Never change process priority or CPU affinity.
 pub fn configure_scan_priority(requested: Option<&OsStr>) -> io::Result<Option<u32>> {
     let priority = match requested {
         Some(v) if v == "0" => return Ok(None),
@@ -36,6 +38,19 @@ pub fn configure_scan_priority(requested: Option<&OsStr>) -> io::Result<Option<u
             ))
         }
     };
+    set_relative_priority(priority, requested.is_some())
+}
+
+/// Device I/O stays below the normal +2 scan policy.
+/// Honour lower scan settings and custom launcher priorities.
+pub fn configure_modbus_priority() -> io::Result<Option<u32>> {
+    if std::env::var_os(WINDOWS_SCAN_PRIORITY).is_some_and(|v| v != "2") {
+        return Ok(None);
+    }
+    set_relative_priority(THREAD_PRIORITY_ABOVE_NORMAL, false)
+}
+
+fn set_relative_priority(priority: i32, required: bool) -> io::Result<Option<u32>> {
     // SAFETY: both pseudo-handles are valid on this thread throughout
     // these calls. They are never transferred and require no CloseHandle.
     unsafe {
@@ -50,7 +65,7 @@ pub fn configure_scan_priority(requested: Option<&OsStr>) -> io::Result<Option<u
             return Err(io::Error::last_os_error());
         }
         if class != NORMAL_PRIORITY_CLASS || current != THREAD_PRIORITY_NORMAL {
-            if requested.is_none() {
+            if !required {
                 return Ok(None);
             }
             return Err(io::Error::other(
@@ -61,7 +76,7 @@ pub fn configure_scan_priority(requested: Option<&OsStr>) -> io::Result<Option<u
             return Err(io::Error::last_os_error());
         }
         if GetThreadPriority(thread) != priority {
-            return Err(io::Error::other("could not verify scan thread priority"));
+            return Err(io::Error::other("could not verify thread priority"));
         }
     }
     Ok(Some(priority as u32))

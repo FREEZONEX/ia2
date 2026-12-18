@@ -1050,7 +1050,9 @@ budget verified at startup. With ordinary macOS time sharing an optional
 On Windows, `timer.windows_priority` reports the relative scan thread
 priority (1 or 2) verified at startup. It is absent when IA2 leaves
 scheduling unchanged or cannot verify the default. The value describes
-the thread setting, independent of dynamic OS priority boosts.
+the scan thread setting, independent of dynamic OS priority boosts.
+For the device I/O and reconnect threads, inspect the host log and compare
+`device_health[].modbus.max_poll_gap_ms` with the configured poll period.
 The system can still miss a deadline.
 
 Only an output latch triggered by consecutive missed deadlines has

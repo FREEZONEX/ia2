@@ -13,7 +13,10 @@ pub use linux::{DeadlineTimer, TimerWake};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{configure_scan_priority, AsyncDeadlineTimer, DeadlineTimer, TimerWake};
+pub use windows::{
+    configure_modbus_priority, configure_scan_priority, AsyncDeadlineTimer, DeadlineTimer,
+    TimerWake, WINDOWS_SCAN_PRIORITY,
+};
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod unsupported {

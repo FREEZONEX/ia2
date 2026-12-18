@@ -1035,6 +1035,15 @@ deadline passes, it skips the remaining ordinary writes. The VM can keep
 running. A write already handed to an adapter may complete. A later
 safe-value acknowledgement cannot establish what the device did in between.
 
+Windows runs device I/O separately from the scan. For a project with
+Modbus devices the I/O thread requests relative priority +1 (base 9
+in a normal process). The background reconnect thread does the same
+when its pending devices include Modbus. Other adapters on those threads
+share that priority. The host logs verified changes and priority errors.
+The synchronous COM port open runs on a blocking worker. A slow driver
+can still delay that connection. Both I/O threads keep inherited priority
+with a custom launcher policy or with `IA2_WINDOWS_SCAN_PRIORITY=0` or `1`.
+
 Each Windows Modbus connection uses one high-resolution timer for
 polling, output refresh and inter-frame waits. Both the Windows thread
 pool and Tokio can wake the I/O task at the same deadline. The worker
@@ -1051,7 +1060,7 @@ count alone says nothing about input age.
 On Windows the dedicated timer-driven scan thread normally requests
 [relative priority +2](https://learn.microsoft.com/en-us/windows/win32/procthread/scheduling-priorities)
 (base 10 in a normal process). This reduces interference from competing
-workers without changing the process, browser or I/O thread priorities.
+workers without changing the process or browser priority.
 IA2 leaves a custom process class or thread priority alone by default.
 IA2 checks the setting before dispatch and reports a verified request in
 `timer.windows_priority`. If the default cannot be verified, the host
@@ -1059,7 +1068,7 @@ logs a warning. Set `IA2_WINDOWS_SCAN_PRIORITY` before starting the host
 to choose a policy. Use `0` to preserve the inherited setting. An explicit
 `1` or `2` requires a normal process and thread and a successful readback.
 Invalid values and unfulfilled explicit requests fail before the first
-dispatch. Logical simulations and bus-clocked runs ignore this option.
+dispatch. The scan priority setting only applies to timer-driven scans.
 
 Priority does not reserve CPU time. Measure on the target PC under the
 expected load, including competing builds, storage activity and browser

@@ -27,7 +27,9 @@ impl Runtimes {
             .enable_time()
             .build()
             .map_err(|e| format!("failed to create scan runtime: {e}"))?;
-        let io = has_devices.then(DeviceWorker::start).transpose()?;
+        let io = has_devices
+            .then(|| DeviceWorker::start(source))
+            .transpose()?;
         Ok(Self {
             scan: Some(scan),
             io,
@@ -67,6 +69,26 @@ impl Drop for Runtimes {
     }
 }
 
+// Initial adapters and adapters acquired during background recovery
+// can have different driver threads. Configure only the owners of Modbus links.
+#[cfg(windows)]
+pub(super) fn has_modbus(specs: &[super::DeviceSpec]) -> bool {
+    specs
+        .iter()
+        .any(|d| matches!(d.config, project::ProtocolConfig::Modbus(_)))
+}
+
+#[cfg(windows)]
+pub(super) fn configure_io_thread() {
+    match iocore::realtime::configure_modbus_priority() {
+        Ok(Some(priority)) => {
+            tracing::info!(priority, "verified Windows device I/O thread priority")
+        }
+        Ok(None) => {}
+        Err(error) => tracing::warn!(%error, "could not verify Windows device I/O thread priority"),
+    }
+}
+
 /// Admit the OS thread explicitly. A multi-thread Tokio runtime launches
 /// its first worker through the blocking pool, which can panic if the OS
 /// refuses that thread. A failed admission must never open a device.
@@ -77,7 +99,9 @@ struct DeviceWorker {
 }
 
 impl DeviceWorker {
-    fn start() -> Result<Self, String> {
+    fn start(_source: &DeviceSource) -> Result<Self, String> {
+        #[cfg(windows)]
+        let modbus = matches!(_source, DeviceSource::Specs(specs) if has_modbus(specs));
         let runtime = Builder::new_current_thread()
             .enable_all()
             .build()
@@ -87,6 +111,10 @@ impl DeviceWorker {
         let thread = std::thread::Builder::new()
             .name("ia2-io".into())
             .spawn(move || {
+                #[cfg(windows)]
+                if modbus {
+                    configure_io_thread();
+                }
                 let _ = runtime.block_on(done);
                 runtime.shutdown_timeout(Duration::from_millis(200));
             })

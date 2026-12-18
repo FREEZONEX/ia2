@@ -248,7 +248,9 @@ each start delay and execution duration. Linux inherits scheduling by default.
 When explicitly requested, `cs runtime status` shows the timer thread's
 verified `SCHED_RR` priority. Windows uses a high-resolution timer and
 requests relative priority +2 on the scan thread in a normal process.
-`cs runtime status` shows the verified setting. Set `IA2_WINDOWS_SCAN_PRIORITY=0`
+The [Modbus I/O thread](docs/edge-deploy.md#experimental-scan-diagnostics-offline-preparation)
+runs separately and normally requests +1. `cs runtime status` shows the
+verified **scan** setting. Set `IA2_WINDOWS_SCAN_PRIORITY=0`
 before launch to keep the inherited policy. A desktop OS can still miss
 deadlines. On macOS the [scan thread](docs/edge-deploy.md#experimental-scan-diagnostics-offline-preparation)
 requests higher relative importance under ordinary time sharing. Set

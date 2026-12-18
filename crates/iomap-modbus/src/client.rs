@@ -579,7 +579,14 @@ async fn establish(
                     ModbusStopBits::Two => SerialStopBits::Two,
                 })
                 .timeout(timeout);
-            let stream = SerialStream::open(&builder).map_err(|e| {
+            // A slow COM driver must not block other links on the I/O thread.
+            #[cfg(windows)]
+            let opened = tokio::task::spawn_blocking(move || SerialStream::open(&builder))
+                .await
+                .map_err(|e| IoError::Connect(format!("opening serial port: {e}")))?;
+            #[cfg(not(windows))]
+            let opened = SerialStream::open(&builder);
+            let stream = opened.map_err(|e| {
                 IoError::Connect(format!(
                     "opening serial port {device}: {e}",
                     device = p.serial_device

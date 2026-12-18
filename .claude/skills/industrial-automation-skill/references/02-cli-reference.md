@@ -411,7 +411,9 @@ inherited. On Windows `windows_priority` reports a verified relative
 priority on the timer-driven scan thread. In a normal process IA2
 requests +2. Set `IA2_WINDOWS_SCAN_PRIORITY=0` before launching the host
 to leave scheduling unchanged. An explicit `1` or `2` must verify at
-startup. Check start delays and missed deadlines on the target machine.
+startup. Device I/O and background reconnect threads handling Modbus
+request +1 by default and inherit priority with scan setting 0 or 1. Check start delays and missed
+deadlines on the target machine.
 On macOS an optional `macos_budget_us` reports the Mach computation budget verified at
 startup. On the ordinary macOS path `macos_precedence` reports verified
 relative thread importance. Neither guarantees deadlines. Check

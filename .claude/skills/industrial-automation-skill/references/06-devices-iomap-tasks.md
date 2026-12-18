@@ -120,7 +120,10 @@ twice and divide the difference by elapsed seconds. Check `last_good_age_ms`
 and `poll_overruns` as well. After the second successful poll,
 `max_poll_gap_ms` records the longest interval between good reads, including
 reconnection time. A normal scan rate can coexist with slow inputs.
-On Windows look for a Modbus timer fallback warning in the host log.
+Windows normally runs connected Modbus devices on a dedicated I/O thread
+at relative priority +1. A scan priority override of 0 or 1 leaves the I/O
+priority unchanged. This also applies to the reconnect worker when it handles
+Modbus. Look for priority or timer warnings in the host log.
 
 When columns extend beyond the viewport, use the left and right arrows
 beside Add channel to reach tuning and variable links. Previous and Next
