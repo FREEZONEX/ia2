@@ -78,12 +78,13 @@ export function ideHmiHost(
     },
     runtimeState: async () => {
       checkProject()
-      const s = await fetchRuntimeStatus()
+      const s = await fetchRuntimeStatus(AbortSignal.timeout(4000))
       if (s.running_project && s.running_project !== screen.project) {
         return { running: false, alarm: `Running in ${s.running_project}` }
       }
       const latch = outputLatchMessage(s)
       return {
+        runId: s.run_id,
         running: s.running && !latch,
         retainProblem: s.retain?.attention ?? null,
         alarm: [projectRuntimeError(s), latch].filter(Boolean).join(". ") || null,

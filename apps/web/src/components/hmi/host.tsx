@@ -20,6 +20,8 @@ import type { HmiDoc } from "@/types/generated/HmiDoc"
 import type { RuntimeMode } from "@/types/generated/RuntimeMode"
 
 export type HmiRuntimeState = {
+  runId?: string | null
+  project?: string
   retainProblem?: string | null
   running: boolean
   /** Some read-only connections report a count without alarm details. */
@@ -86,7 +88,7 @@ export type HmiHost = {
   ): Promise<string | null>
   /** Navigate to another screen (a `nav` action). */
   nav(target: string): void
-  /** Polled by the alarm bar (~2 s cadence). */
+  /** Read for the shared status display and independently before writes. */
   runtimeState(): Promise<HmiRuntimeState>
   /** Stored history for `vars` at `stepMs` buckets — seeds trend/
    *  sparkline ring buffers on mount so a reload keeps the trace. */

@@ -542,6 +542,10 @@ pub(super) fn reconnect_worker(
     stop: Arc<AtomicBool>,
     state: Arc<ReconnectState>,
 ) -> ReconnectOutcome {
+    #[cfg(windows)]
+    if executors::has_modbus(&pending) {
+        executors::configure_io_thread();
+    }
     const BACKOFF_START: Duration = Duration::from_secs(1);
     const BACKOFF_CAP: Duration = Duration::from_secs(30);
     let rt = match tokio::runtime::Builder::new_current_thread()

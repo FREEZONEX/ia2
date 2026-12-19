@@ -673,13 +673,24 @@ Check the preceding device errors and final RETAIN result separately.
 Physical state requires independent feedback.
 
 On a running edge, inspect `/status` → `device_health[].modbus`.
+A device that failed to start reports zero successful polls and its first
+error until the adapter joins. On both hosts, the PLC receives false for
+`_healthy` and 2147483647 for `_poll_age_ms` (DINT) while waiting. A
+restored measurement may look plausible. Check both diagnostics before
+using that measurement. The startup retry delay doubles from one second
+to a maximum of 30 seconds between passes. The configured reconnect
+backoff takes effect after the first successful connection.
+
 A failed read keeps the previous complete input image and marks its
 inputs stale. An invalid or rejected write sets `unconfirmed_outputs`
 and `output_error` until a valid replacement succeeds for that channel.
 Check `connected` and `last_good_age_ms` separately. A healthy read does
 not confirm an output, and the last recorded error can outlive recovery.
 
-Use RTU station IDs 1–247. Direct Modbus TCP additionally accepts 0 and
+Use one RTU device per serial port and station IDs 1–247. Use `COM21` on
+Windows. Preflight treats `com21` and `\\.\COM21` as the same port, even
+with different station IDs. Unix paths remain case-sensitive.
+Direct Modbus TCP additionally accepts 0 and
 255. Configure a positive TCP port, timeout and poll period. Use explicit
 read access for readbacks that share an address with an output. Overlapping
 writers, even on an unused channel or the second word of a 32-bit value,
@@ -1023,6 +1034,47 @@ checks its deadline before handing each output to an adapter. Once the
 deadline passes, it skips the remaining ordinary writes. The VM can keep
 running. A write already handed to an adapter may complete. A later
 safe-value acknowledgement cannot establish what the device did in between.
+
+Windows runs device I/O separately from the scan. For a project with
+Modbus devices the I/O thread requests relative priority +1 (base 9
+in a normal process). The background reconnect thread does the same
+when its pending devices include Modbus. Other adapters on those threads
+share that priority. The host logs verified changes and priority errors.
+The synchronous COM port open runs on a blocking worker. A slow driver
+can still delay that connection. Both I/O threads keep inherited priority
+with a custom launcher policy or with `IA2_WINDOWS_SCAN_PRIORITY=0` or `1`.
+
+Each Windows Modbus connection uses one high-resolution timer for
+polling, output refresh and inter-frame waits. Both the Windows thread
+pool and Tokio can wake the I/O task at the same deadline. The worker
+rechecks monotonic time before sending a frame and skips elapsed poll periods.
+IA2 logs a warning and falls back to the async runtime
+clock if it cannot create or arm the timer. Polls can then be much
+slower than requested, especially on a quiet read-only connection.
+Compare `device_health[].modbus.poll_count` over time with the configured
+period. Check `last_good_age_ms` for current input age and `max_poll_gap_ms`
+for the longest interval between successful polls, including recovery.
+The latter appears after two successful reads. A low `scan_overruns`
+count alone says nothing about input age.
+
+On Windows the dedicated timer-driven scan thread normally requests
+[relative priority +2](https://learn.microsoft.com/en-us/windows/win32/procthread/scheduling-priorities)
+(base 10 in a normal process). This reduces interference from competing
+workers without changing the process or browser priority.
+IA2 leaves a custom process class or thread priority alone by default.
+IA2 checks the setting before dispatch and reports a verified request in
+`timer.windows_priority`. If the default cannot be verified, the host
+logs a warning. Set `IA2_WINDOWS_SCAN_PRIORITY` before starting the host
+to choose a policy. Use `0` to preserve the inherited setting. An explicit
+`1` or `2` requires a normal process and thread and a successful readback.
+Invalid values and unfulfilled explicit requests fail before the first
+dispatch. The scan priority setting only applies to timer-driven scans.
+
+Priority does not reserve CPU time. Measure on the target PC under the
+expected load, including competing builds, storage activity and browser
+use. Isolate timing-sensitive runs from dependency installation and
+other heavy work. Check the required task periods against the recorded
+start delays and execution times before connecting equipment.
 
 On Linux, `IA2_SCAN_TIMER_RT_PRIORITY=1..20` requests
 [`SCHED_RR`](https://man7.org/linux/man-pages/man7/sched.7.html)

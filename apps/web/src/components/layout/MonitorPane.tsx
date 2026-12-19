@@ -1,5 +1,6 @@
 import { deviceProblems } from "@/lib/device-health"
 import {
+  AlertCircle,
   ChevronDown,
   ChevronUp,
   Maximize2,
@@ -14,7 +15,7 @@ import {
   X,
 } from "@/components/ui/icons"
 import { outputLatchMessage, projectRuntimeError } from "@/lib/output-latch"
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
@@ -25,6 +26,7 @@ import { canWriteMonitorType, currentForceValue, monitorWriteValue } from "./mon
 import { Sparkline } from "@/components/charts/Sparkline"
 import { TrendChart, type TrendSeries } from "@/components/charts/TrendChart"
 import {
+  alarmPhase,
   alarmStanding,
   fmtAlarmClock,
   fmtAlarmValue,
@@ -121,7 +123,8 @@ export function MonitorPane({
   const [mode, setMode] = useState<"running" | "paused" | "step" | null>(null)
   const [forces, setForces] = useState<Set<string>>(new Set())
   const [pendingCommand, setPendingCommand] = useState<string | null>(null)
-  const [commandError, setCommandError] = useState<string | null>(null)
+  const [feedback, setFeedback] = useState<{ project?: string; text: string } | null>(null)
+  const commandError = !attached && !otherProject && feedback?.project === project?.name ? feedback?.text : null
   const [retainNotice, setRetainNotice] = useState<string | null>(null)
   const [retainAttention, setRetainAttention] = useState(false)
   const [statusError, setStatusError] = useState<string | null>(null)
@@ -179,11 +182,17 @@ export function MonitorPane({
         [projectRuntimeError(data), latch].filter(Boolean).join(". ") ||
           (failedDevices.length ? `Check I/O · ${failedDevices.join(", ")}` : null),
       )
-      const lastUs = data.last_scan_us != null ? Number(data.last_scan_us) : null
-      const maxUs = data.max_scan_us != null ? Number(data.max_scan_us) : null
-      setScanTiming(
-        data.running && lastUs != null && maxUs != null ? { lastUs, maxUs, periodMs: data.scan_period_ms } : null,
-      )
+      const stopped = data.teardown
+      if (data.running && data.last_scan_us != null && data.max_scan_us != null) {
+        setScanTiming({
+          running: true, timer: data.timer, periodMs: data.scan_period_ms,
+          lastUs: Number(data.last_scan_us), maxUs: Number(data.max_scan_us),
+        })
+      } else if (!data.running && stopped?.timer?.watchdog && !stopped.pending && stopped.project === data.project) {
+        setScanTiming({ running: false, timer: stopped.timer, project: stopped.project })
+      } else {
+        setScanTiming(null)
+      }
       setStatusError(null)
       return data.teardown?.pending === true
     } catch (error) {
@@ -203,13 +212,13 @@ export function MonitorPane({
     observe(null)
     setFailure(null)
     setRuntimeFault(null)
+    setScanTiming(null)
     if (attached || otherProject) {
       setStatusError(null)
       setRetainNotice(null)
       setMode(null)
       setStatusRun(undefined)
       setForces(new Set())
-      setScanTiming(null)
       return
     }
     let cancelled = false
@@ -244,27 +253,25 @@ export function MonitorPane({
       commandRef.current = true
       revisionRef.current++
       setPendingCommand(label)
-      setCommandError(null)
+      setFeedback(null)
+      const report = (text: string) => setFeedback({ project: project?.name, text })
       let accepted = false
       try {
         const notice = await action()
         accepted = true
         await refreshStatus()
-        if (notice) setCommandError(`${label} accepted; ${notice}`)
+        if (notice) report(`${label} accepted; ${notice}`)
         return true
       } catch (error) {
-        setCommandError(
-          accepted
-            ? `${label} accepted; status unconfirmed: ${String(error)}`
-            : `${label} failed: ${String(error)}`,
-        )
+        const detail = error instanceof Error && error.cause ? error.message : String(error)
+        report(accepted ? `${label} accepted; status unconfirmed: ${detail}` : `${label} failed: ${detail}`)
         return false
       } finally {
         commandRef.current = false
         setPendingCommand(null)
       }
     },
-    [refreshStatus],
+    [refreshStatus, project?.name],
   )
 
   // History buffers ingested in an effect (StrictMode & concurrent-render safe).
@@ -283,9 +290,10 @@ export function MonitorPane({
     if (prevScopeRef.current === scopeKey) return
     // Keep pins when transitioning stopped -> running on the same project so
     // restarting a run keeps the user's trend workspace intact.
-    const [prevProj] = prevScopeRef.current.split("::")
+    const [prevProj, prevRun] = prevScopeRef.current.split("::")
     const [curProj, curRun] = scopeKey.split("::")
     prevScopeRef.current = scopeKey
+    if (prevProj !== curProj || curRun === "stopped" || prevRun === "stopped") setFeedback(null)
     if (prevProj !== curProj) {
       historyRef.current.clear()
       timedRef.current.clear()
@@ -404,8 +412,10 @@ export function MonitorPane({
     [command, runId],
   )
 
-  const alarmCount = standingCount(alarms)
-  const alarmError = alarmAckError || alarmPollError
+  const staleAlarms = !!alarmPollError || differentRun
+  const alarmCount = staleAlarms ? 0 : standingCount(alarms)
+  const alarmLabel = alarmCount === 1 ? "standing alarm" : "standing alarms"
+  const alarmError = alarmPollError || alarmAckError
   const error =
     [
       commandError,
@@ -420,24 +430,26 @@ export function MonitorPane({
       .join(". ") || null
 
   return (
-    <section aria-label="Monitor" className="flex h-full min-h-0 min-w-0 flex-col bg-background">
+    <section aria-label="Monitor" className="@container/monitor flex h-full min-h-0 min-w-0 flex-col bg-background">
       <div className="shrink-0">
         <PaneHeader
           compact={!focused}
           title={focused ? "Runtime monitor" : "Monitor"}
           meta={
             <>
+              {alarmCount > 0 && (
+                <span className="inline-flex shrink-0 items-center text-destructive" title={alarmCount + " " + alarmLabel}>
+                  <AlertCircle aria-hidden="true" className="mr-1 hidden size-3.5 @max-[40rem]/monitor:block" />
+                  {alarmCount}
+                  <span className="ml-1 @max-[40rem]/monitor:sr-only"> {alarmLabel}</span>
+                </span>
+              )}
               {otherProject
                 ? <span className="truncate text-warn">Running in {otherProject}</span>
                 : <RunningPill running={running} isRunning={isRunning} instances={differentRun ? undefined : live?.instances} />}
               {mode && mode !== "running" && (
                 <span className="text-xs text-warn">
                   {mode === "step" ? "Stepping" : "Paused"}
-                </span>
-              )}
-              {alarmCount > 0 && (
-                <span className="text-destructive">
-                  {alarmCount} standing {alarmCount === 1 ? "alarm" : "alarms"}
                 </span>
               )}
               {collapsed && error && (
@@ -454,12 +466,16 @@ export function MonitorPane({
           }
           actions={
             <>
-              {isRunning && !attached && !otherProject && !statusError && !feedStale && scanTiming && (
-                <ScanDetails timing={scanTiming} observation={observation} devices={lastSnapshot?.device_health ?? []} />
-              )}
+              {scanTiming && scanTiming.running === isRunning && !attached && !otherProject &&
+                !differentRun && !statusError && !feedStale && (scanTiming.running || scanTiming.project === localProject) && (
+                  <ScanDetails timing={scanTiming} observation={observation} devices={lastSnapshot?.device_health ?? []} />
+                )}
               {lastSnapshot && (
                 <span className="whitespace-nowrap font-mono text-xs tabular-nums text-muted-foreground">
-                  {faultTrace ? "Last published scan" : stale ? "Last scan" : "scan"} #{Number(lastSnapshot.scan_count)}
+                  <span className={alarmCount ? "@max-[26rem]/monitor:sr-only" : undefined}>
+                    {faultTrace ? "Last published scan" : stale ? "Last scan" : "scan"}{" "}
+                  </span>
+                  #{Number(lastSnapshot.scan_count)}
                 </span>
               )}
               {onFocus && (
@@ -506,12 +522,12 @@ export function MonitorPane({
         </div>
       )}
       {!collapsed && (
-        <div id="monitor-content" className="flex min-h-0 flex-1 flex-col">
+        <div id="monitor-content" className="flex min-h-0 flex-1 flex-col overflow-y-auto">
           {(vars.length > 0 || (isRunning && !attached && !otherProject)) && (
-            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-2">
+            <div className="@container flex shrink-0 flex-wrap items-center gap-2 px-4 py-2">
               {vars.length > 0 && (
-                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-                  <label className="flex h-8 min-w-40 max-w-72 flex-1 items-center gap-2 rounded border border-input bg-background px-2">
+                <>
+                  <label className="flex h-8 min-w-28 max-w-72 flex-1 items-center gap-2 rounded border border-input bg-background px-2">
                     <Search className="size-4 shrink-0 text-muted-foreground" />
                     <input
                       aria-label="Search variables"
@@ -536,7 +552,7 @@ export function MonitorPane({
                   </label>
                   {(pinned.size > 0 || forces.size > 0 || staleCount > 0 || quickFilter !== "all") && (
                     <div
-                      className="inline-flex items-center rounded border border-border bg-secondary/40 p-0.5 text-xs"
+                      className="inline-flex max-w-full flex-wrap items-center rounded border border-border bg-secondary/40 p-0.5 text-xs @max-[38rem]:order-last @max-[38rem]:basis-full"
                       role="group"
                       aria-label="Filter variables"
                     >
@@ -554,7 +570,7 @@ export function MonitorPane({
                           type="button"
                           onClick={() => setQuickFilter(key)}
                           className={cn(
-                            "rounded px-2 py-0.5 transition-colors",
+                            "whitespace-nowrap rounded px-2 py-0.5 transition-colors @max-[38rem]:flex-1",
                             quickFilter === key
                               ? "bg-card font-medium text-foreground shadow-2xs"
                               : "text-muted-foreground hover:text-foreground",
@@ -565,7 +581,7 @@ export function MonitorPane({
                       ))}
                     </div>
                   )}
-                </div>
+                </>
               )}
               {isRunning && !attached && <ScanOverruns observation={observation} />}
               {isRunning && !attached && (
@@ -578,15 +594,21 @@ export function MonitorPane({
                   onStep={() => void command("Step", () => stepRuntime(1, runId))}
                 />
               )}
-              {attached && <span className="text-xs text-muted-foreground">Remote values · read only</span>}
+              {attached && <span className="ml-auto text-xs text-muted-foreground">Remote values · read only</span>}
             </div>
           )}
           {error && (
             <div
               role="alert"
-              className="shrink-0 border-y border-destructive/20 bg-destructive/5 px-4 py-2 text-xs text-destructive"
+              className="max-h-20 shrink-0 overflow-auto break-words border-y border-destructive/20 bg-destructive/5 px-4 py-2 text-xs text-destructive"
             >
               {error}
+              {commandError && (
+                <button type="button" className="ml-2 inline-flex items-center gap-1 rounded px-1 underline underline-offset-2 hover:bg-destructive/10"
+                  onClick={() => setFeedback(null)}>
+                  Dismiss command message
+                </button>
+              )}
               {faultTrace && project && !attached && !otherProject && !statusError && (
                 <FaultStack project={project.name} trace={faultTrace} onNavigate={focused ? onFocus : undefined} />
               )}
@@ -597,11 +619,12 @@ export function MonitorPane({
               {pendingCommand}… waiting for confirmation
             </div>
           )}
-          <div className="min-h-0 flex-1 overflow-auto [scrollbar-gutter:stable]">
+          <div className="min-h-24 flex-1 overflow-auto [scrollbar-gutter:stable]">
             {isRunning && !attached && !otherProject && (alarms.length > 0 || !!alarmError) && (
               <AlarmsSection
                 alarms={alarms}
                 alarmError={alarmError}
+                stale={staleAlarms}
                 ackingId={ackingAlarmId}
                 showAll={showAllAlarms}
                 onToggleShowAll={() => setShowAllAlarms((v) => !v)}
@@ -733,7 +756,7 @@ function RunningPill({
   if (running.kind === "isolated") {
     return (
       <Tag color="highlight" title={`Running ${running.program} from ${running.filePath}`}>
-        <span className="font-mono">{running.program}</span>
+        <span className="truncate font-mono">{running.program}</span>
       </Tag>
     )
   }
@@ -754,13 +777,13 @@ function RunningPill({
             : "tasks.toml has no PROGRAM bindings"
         }
       >
-        <span className="font-mono">{label}</span>
+        <span className="truncate font-mono">{label}</span>
       </Tag>
     )
   }
   return (
     <Tag color="muted" title={`Attached to edge ${running.edge}`}>
-      <span className="font-mono">{running.edge}</span>
+      <span className="truncate font-mono">{running.edge}</span>
       <span className="opacity-60">remote</span>
     </Tag>
   )
@@ -782,7 +805,7 @@ function DebugToolbar({
   onStep: () => void
 }) {
   return (
-    <div className="flex items-center gap-2" aria-label="Scan controls" aria-busy={!!pending}>
+    <div className="ml-auto flex shrink-0 items-center gap-2" aria-label="Scan controls" aria-busy={!!pending}>
       {mode === "paused" || mode === "step" ? (
         <Button size="sm" disabled={disabled} onClick={onResume} title="Resume continuous scanning">
           <Play />
@@ -827,7 +850,7 @@ function Tag({
     <span
       title={title}
       className={cn(
-        "inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 font-medium normal-case tracking-normal",
+        "inline-flex min-w-0 items-center gap-1.5 rounded px-1.5 py-0.5 font-medium normal-case tracking-normal",
         color === "highlight"
           ? "bg-highlight/15 text-highlight"
           : "border border-border bg-muted/50 text-muted-foreground",
@@ -1211,6 +1234,7 @@ const ALARM_TONE_CLS: Record<AlarmTone, { chip: string; text: string }> = {
 function AlarmsSection({
   alarms,
   alarmError,
+  stale,
   ackingId,
   showAll,
   onToggleShowAll,
@@ -1218,6 +1242,7 @@ function AlarmsSection({
 }: {
   alarms: AlarmState[]
   alarmError: string | null
+  stale: boolean
   ackingId: string | null
   showAll: boolean
   onToggleShowAll: () => void
@@ -1233,7 +1258,9 @@ function AlarmsSection({
       <div className="flex min-h-9 items-center justify-between gap-3 px-4 text-xs text-muted-foreground">
         <span className="flex items-center gap-3">
           <span className="font-medium">Alarms</span>
-          {standing === 0 ? (
+          {stale ? (
+            <span>{alarms.length ? "Last known states" : "Status unavailable"}</span>
+          ) : standing === 0 ? (
             <span>No standing alarms</span>
           ) : (
             <span
@@ -1260,7 +1287,7 @@ function AlarmsSection({
       {(showAll || standing > 0) && (
         <ul className="max-h-40 divide-y divide-border/50 overflow-auto pb-1">
           {(showAll ? alarms : alarms.filter(alarmStanding)).map((a) => (
-            <AlarmRow key={a.id} a={a} onAck={onAck} disabled={ackingId !== null} />
+            <AlarmRow key={a.id} a={a} onAck={onAck} disabled={stale || ackingId !== null} />
           ))}
         </ul>
       )}
@@ -1277,17 +1304,30 @@ function AlarmRow({
   onAck: (id: string) => void
   disabled: boolean
 }) {
+  const messageId = useId()
+  const phaseId = useId()
   const standing = alarmStanding(a)
   const tone = ALARM_TONE_CLS[severityTone(a.severity, standing)]
   return (
-    <li className={cn("flex min-h-9 items-center gap-3 px-4 py-1 text-xs", !standing && "opacity-60")}>
+    <li
+      className={cn(
+        "flex min-h-9 items-center gap-x-3 gap-y-1 px-4 py-1 text-xs",
+        "@max-[38rem]/monitor:flex-wrap @max-[38rem]/monitor:py-2",
+        !standing && "opacity-60",
+      )}
+    >
       <span className={cn("shrink-0 rounded px-1 py-px font-mono text-xs", tone.chip)}>
         {a.severity}
       </span>
-      <span className={cn("min-w-0 flex-1 truncate", tone.text)} title={`${a.variable} — ${a.message}`}>
-        {a.message}
+      <span className="min-w-0 flex-1 wrap-anywhere @max-[38rem]/monitor:order-last @max-[38rem]/monitor:basis-full">
+        <span id={phaseId} className="block font-medium" title={a.acked && a.count ? "acknowledged" : undefined}>
+          {alarmPhase(a)}
+        </span>
+        <span id={messageId} className={cn("block", tone.text)} title={`${a.variable} — ${a.message}`}>
+          {a.message}
+        </span>
       </span>
-      <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground" title="raised at">
+      <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground @max-[38rem]/monitor:ml-auto" title="raised at">
         {a.count === 0 ? "Never raised" : fmtAlarmClock(a.raised_at_us)}
       </span>
       <span
@@ -1301,20 +1341,17 @@ function AlarmRow({
           ×{a.count}
         </span>
       )}
-      {!a.acked ? (
+      {!a.acked && (
         <button
           type="button"
           onClick={() => onAck(a.id)}
+          aria-describedby={`${phaseId} ${messageId}`}
           disabled={disabled}
-          className="shrink-0 rounded border border-border bg-card px-1.5 py-px font-mono text-xs text-muted-foreground hover:text-foreground"
+          className="min-h-6 shrink-0 rounded border border-border bg-card px-2 py-px font-mono text-xs text-muted-foreground hover:text-foreground"
           title="Acknowledge"
         >
           ack
         </button>
-      ) : (
-        <span className="shrink-0 font-mono text-xs text-muted-foreground/40" title="acknowledged">
-          ackd
-        </span>
       )}
     </li>
   )

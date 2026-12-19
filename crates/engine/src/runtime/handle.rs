@@ -376,24 +376,20 @@ impl ProgramHandle {
     }
 
     pub fn timer_status(&self) -> Option<TimerStatus> {
+        let verified = |setting: &AtomicU32| match setting.load(Ordering::Relaxed) {
+            0 => None,
+            value => Some(value),
+        };
         let last = self.state.last_start_delay_us.load(Ordering::Acquire);
         (last != u64::MAX).then(|| TimerStatus {
             watchdog: self.state.watchdog_window.get().cloned(),
             last_start_delay_us: last,
             max_start_delay_us: self.state.max_start_delay_us.load(Ordering::Relaxed),
             late_starts: self.state.late_starts.load(Ordering::Relaxed),
-            linux_rt_priority: match self.state.linux_rt_priority.load(Ordering::Relaxed) {
-                0 => None,
-                priority => Some(priority),
-            },
-            macos_precedence: match self.state.macos_precedence.load(Ordering::Relaxed) {
-                0 => None,
-                importance => Some(importance),
-            },
-            macos_budget_us: match self.state.macos_budget_us.load(Ordering::Relaxed) {
-                0 => None,
-                budget => Some(budget),
-            },
+            linux_rt_priority: verified(&self.state.linux_rt_priority),
+            windows_priority: verified(&self.state.windows_priority),
+            macos_precedence: verified(&self.state.macos_precedence),
+            macos_budget_us: verified(&self.state.macos_budget_us),
         })
     }
 

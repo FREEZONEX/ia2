@@ -78,13 +78,28 @@ the pulse as zero even though the force has yet to reach the VM.
 [Modbus acceptance](../scripts/acceptance_modbus.py) uses an independent
 loopback peer. It checks both hosts for mixed-generation inputs, split
 output batches, saturation, read quality on rejected writes, invalid
-floating-point input, reconnection and refresh. Other checks use the real
+floating-point input, reconnection and refresh. A delayed write and a
+slow multi-span read must both register in the longest interval between
+successful polls. The peer also drops the first
+read at offset 65535 and waits for several PLC scans before allowing a
+reply. ST checks the virtual health flag and both DINT and INT poll ages
+on every waiting scan, including after deliberately assigning the INT.
+The test checks the original connect failure and stale input flags, then
+verifies the transition to the first complete image. Other checks use the real
 IDE for multi-instance mapping, range limits and the built-in slave for a
 write across the bank boundary. On Linux it also drives the serial adapter
 over a private PTY at 9600 and 115200 baud. A PTY cannot verify electrical
 timing or transceiver direction. The `release` suite also uses WebKit to
 change a range while its response is delayed, navigate with unsaved
-changes, and keep typing while a device reload or save is pending.
+changes, and keep a filtered row visible while editing during a save.
+The filter refreshes after the last edit is saved.
+A [browser check](../apps/web/scripts/check-modbus-tuning.mjs) also edits six mapped channels in the IDE.
+It renames a filtered row, uses Tab and Tune, jumps from duplicate-name
+and overlapping-output errors to the affected fields, and checks that
+only the corrected configuration is saved. The IDE and edge then run that
+saved project in turn. The peer checks
+reversed and clamped scaling, a float spanning offsets 65534–65535 in
+DCBA order echoed as BADC, and a masked write that preserves adjacent bits.
 Run just the wire checks after building the binaries with
 `python3 -B scripts/acceptance_modbus.py target/release/server target/release/ia2-runtime`.
 Append `apps/web/dist` to include WebKit against a built IDE.
@@ -219,17 +234,22 @@ python3 scripts/release/package.py target/bundles target/release-assets
 The packager uses Python 3.11 or newer. It checks executable architectures
 and the embedded runtime commit, adds the Web build, library, skill and
 device-free examples, and normalizes archive order, permissions and timestamps.
-Use a new output directory. Verify the external and internal SHA-256 lists,
+To package the corrected v0.4.0 archives from the revision in their
+`BUILD.json`, add `--revision 2`. This keeps the original downloads and
+extracted directories separate. Use a new output directory for each run.
+Verify the external and internal SHA-256 lists,
 check all four `--version` results and repeat acceptance on the extracted binaries.
 Run `./start-local.sh` in a fresh writable copy and check that the two example
 projects open, the demo listener stays off and edits survive a restart.
 
 ### Windows x64
 
-Use a clean checkout of the Windows commit recorded in `BUILD.json`.
+To rebuild, use a clean checkout of the Windows commit recorded in `BUILD.json`.
 The Windows supplement was built after the original v0.4.0 tag. The ZIP
 records the exact source revision, as does `bin\ia2-runtime.exe --version`.
-The original Unix downloads and checksums are unchanged.
+The original Unix downloads and checksums are unchanged. Revision 2
+uses a distinct folder and filename ending in `-r2`. The `archive_revision`
+in `BUILD.json` identifies the revised package.
 
 Use a native x64 MSVC Rust toolchain, Visual Studio C++ Build Tools, Python
 3.11 or newer and the locked Web dependencies. The following PowerShell
@@ -253,13 +273,20 @@ $bin = New-Item -ItemType Directory -Force target\bundles\windows-x86_64\bin
 "server", "cs", "ia2-runtime", "lsp-launcher" | ForEach-Object {
     Copy-Item "target\x86_64-pc-windows-msvc\release\$_.exe" $bin -ErrorAction Stop
 }
-python -X utf8 scripts/release/package.py target/bundles target/windows-assets --target windows-x86_64
+python -X utf8 scripts/release/package.py target/bundles target/windows-assets --target windows-x86_64 --revision 2
 if ($LASTEXITCODE) { throw "Packaging failed" }
-$zip = Get-Item target\windows-assets\*.zip
+$zip = Get-Item -Path 'target\windows-assets\ia2-*-windows-x86_64-web-r2.zip' -ErrorAction Stop
+if (@($zip).Count -ne 1) { throw "Expected one Windows r2 ZIP" }
 Expand-Archive -LiteralPath $zip.FullName -DestinationPath target\unpacked -ErrorAction Stop
 python -B -X utf8 scripts/acceptance_windows.py "target\unpacked\$($zip.BaseName)" --browser msedge --browser chrome
 if ($LASTEXITCODE) { throw "Windows acceptance failed" }
 ```
+
+To check an existing download, use the [Windows verification
+instructions](releases/v0.4.0-windows.md) and a freshly extracted ZIP.
+The first Windows archive predates the ST input fixes. Use its original
+[verification checkout](https://github.com/FREEZONEX/ia2/tree/f7d3f9b96b6f82b983521b3c59c4ed65036ce17f)
+when reproducing those earlier checks.
 
 The verification script requires installed browser channels and the
 workspace's Playwright Core. It defaults to Edge. It checks the extracted
@@ -269,12 +296,78 @@ folder with the original still present, then runs the IDE and
 edge against a loopback Modbus TCP station. It checks rejected and silent
 stop writes, RETAIN conflicts, the language server, browser editing,
 concurrent saves, stalled downloads, the HMI and the operator panel.
+In each browser it runs the packaged examples on private copies. It
+checks exact 64-bit writes, a missed monitor update, a write arriving
+after program replacement, and cross-file navigation. It follows a
+fault through ST, LD, FBD and SFC and checks that editing the source
+invalidates the old location. The standalone HMI checks distinct
+instances with similar names while values change.
+The watchdog check captures the real writes to 256 loopback registers.
+The fifth late scan must withhold ordinary outputs, followed by a reset
+at the latch and another at shutdown. A separate monitor check compares
+the five delays and execution times with the live API, checks the same
+rows after Stop and verifies that restarting clears the table.
+A separate private ST copy starts with a UTF-8 BOM, non-ASCII characters
+and CRLF line endings. The browser follows a first-line diagnostic,
+cancels a composition, commits Chinese and Japanese text, saves and
+reopens the file. The check compares every byte with the expected source.
+This uses browser input events and does not operate a physical keyboard
+or test a specific Windows input method.
+At 1024 × 640 the editor check uses the column arrows above the table
+to reach tuning and return. It checks that the pinned name leaves the
+register area visible when the operator edits an offset.
+The separate WebKit monitor layout check includes a 390 px viewport.
+It clicks the stale input filter while Pause and Step are visible, verifies
+the names in the table and restores the full list. It also checks that
+a startup alarm fits, the count is visible and the acknowledgement button
+references the correct message.
+Offline validation rejects two devices using `COM21` and `\\.\com21`
+while keeping `COM22` and distinct Unix paths separate. This check
+leaves the project stopped and opens no serial port.
 The Modbus editor checks include a read-only save, draft recovery and a
-second reader holding the old file open during the retry.
+second reader holding the old file open during the retry. On the six-channel
+project, the test tries Ctrl+S with a reserved unit ID, zero-width scale,
+negative deadband, bit 16, a two-register overrun and overlapping outputs.
+Only the corrected configuration may reach disk. The editor also switches
+a mapped output to read-only, cancels the save and restores write access.
+The saved deadband and stop policy must survive. After running the saved
+project in both hosts, the peer must receive the configured stop value
+(12.5 engineering units encoded as 2500), including on edge shutdown.
+The test uses unit 0 in Edge and 255 in Chrome on a direct loopback TCP connection.
+
+The standalone HMI shows two rows per page while a read of holding
+register 65535 raises five alarms. The browser visits the last page,
+interrupts alarm refresh, checks that confirmation is disabled and then
+restores the connection. It discards the reply to a successful acknowledgement
+and checks that the HMI reads it back without repeating it. It lowers the
+input and acknowledges the other four after they return to normal. The
+runtime must report one occurrence per alarm with no pending acknowledgements.
+
+For each Windows host, a read-only peer counts FC03 requests for 1.5 s
+at a 5 ms setting. A range of 100–220 requests per second distinguishes
+a coarse 15.6 ms wait from a working 200 Hz target under light load.
+Run this check on an otherwise idle machine. Record the measured rate
+separately from PLC scan timing.
 The loopback peer applies a two-register FC16 write and holds its reply
 past the timeout. It then allows reads on the new connection while
 rejecting replacement writes. Both hosts must report fresh input and
 an unconfirmed output until the next accepted write.
+To compare scheduling on the same Windows PC, use a fresh, device-free
+run for each policy. From the verification checkout, point `$bundle` at
+the extracted directory. The check compares the requested policy with
+the timer status, verifies live values and checks the final RETAIN file.
+
+```powershell
+foreach ($level in 0, 1, 2) {
+    python -B scripts/soak-edge.py --binary "$bundle\bin\ia2-runtime.exe" --windows-priority $level --period-ms 5 --scans 10000
+    if ($LASTEXITCODE) { throw "Windows scan check failed at priority $level" }
+}
+```
+
+Level 0 keeps inherited scheduling. Level 2 requests the default relative
+priority explicitly. Observe the missed deadlines as well as the exit
+code. Repeat with representative workloads in isolation from physical I/O.
+
 The Windows script sets `IA2_NO_BROWSER=1` for the portable launch so
 the default profile is untouched. Browser sessions use temporary profiles.
 These checks do not exercise an actual COM port, driver, physical PLC or

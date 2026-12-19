@@ -8,12 +8,13 @@ type Source = {
 
 type View = {
   alarms: AlarmState[]
+  loaded: boolean
   pollError: string | null
   ackError: string | null
   acking: string | null
   ack(id: string): void
 }
-const empty: View = { alarms: [], pollError: null, ackError: null, acking: null, ack() {} }
+const empty: View = { alarms: [], loaded: false, pollError: null, ackError: null, acking: null, ack() {} }
 
 /** A new host, project or run invalidates the list and its ACK handler
  *  together, before the next render can offer a stale ACK. */
@@ -25,6 +26,7 @@ export function useLiveAlarms(source: Source | null, runId?: string, project?: s
     if (!source) return
     let disposed = false
     let revision = 0
+    let unconfirmed: string | null = null
     let timer: ReturnType<typeof setTimeout> | undefined
     let current: View = { ...empty, ack }
     function update(patch: Partial<View>) {
@@ -32,31 +34,39 @@ export function useLiveAlarms(source: Source | null, runId?: string, project?: s
       current = { ...current, ...patch }
       setView({ ...current, target })
     }
+    async function refresh() {
+      if (disposed || !source) return
+      // A response that predates an ACK cannot restore a pending alarm.
+      const started = revision
+      try {
+        const alarms = await source.alarms(runId)
+        if (started !== revision) return
+        if (unconfirmed && alarms.some(a => a.id === unconfirmed && a.acked)) unconfirmed = null
+        update({ alarms, loaded: true, pollError: null, ackError: unconfirmed ? current.ackError : null })
+      } catch (error) {
+        if (started === revision) update({ pollError: `Alarm status unavailable: ${String(error)}` })
+      }
+    }
     async function ack(id: string) {
-      if (disposed || !source || current.acking !== null) return
+      if (disposed || !source || !current.loaded || current.pollError || current.acking !== null) return
       revision++
+      unconfirmed = null
       update({ acking: id, ackError: null })
       try {
         const result = await source.ackAlarm(id, runId)
         update({ alarms: current.alarms.map(a => a.id === id ? result : a) })
       } catch (error) {
-        update({ ackError: `Acknowledge failed: ${String(error)}` })
+        // The ACK might have been applied before the reply was lost. Read
+        // back before allowing another click. Never replay the command.
+        unconfirmed = id
+        update({ ackError: `Acknowledgement unconfirmed: ${String(error)}` })
+        await refresh()
       } finally {
         update({ acking: null })
       }
     }
     const poll = async () => {
-      // A response that predates an ACK could otherwise bring the
-      // previous unacknowledged state back on screen.
-      const started = revision
-      if (current.acking === null) {
-        try {
-          const alarms = await source.alarms(runId)
-          if (started === revision) update({ alarms, pollError: null })
-        } catch (error) {
-          if (started === revision) update({ pollError: `Alarm status unavailable: ${String(error)}` })
-        }
-      }
+      if (current.acking === null) await refresh()
       if (!disposed) timer = setTimeout(poll, 2000)
     }
     void poll()

@@ -79,7 +79,7 @@ def check_state(state):
     return scan
 
 
-def observe(conn, period, target, budget, precedence, rt_priority=None):
+def observe(conn, period, target, budget, precedence, rt_priority=None, windows_priority=None):
     def request(path, payload=None):
         conn.request("GET" if payload is None else "POST", path,
                      None if payload is None else json.dumps(payload),
@@ -99,6 +99,9 @@ def observe(conn, period, target, budget, precedence, rt_priority=None):
             require(timer.get("linux_rt_priority") == rt_priority, timer)
         if budget is not None and status["scan_count"]:
             require(status["timer"]["macos_budget_us"] == budget, status["timer"])
+        if windows_priority is not None and status["scan_count"]:
+            timer = status["timer"]
+            require(timer.get("windows_priority", 0) == windows_priority, timer)
         if precedence is not None and status["scan_count"]:
             timer = status["timer"]
             require(timer.get("macos_precedence", 0) == precedence and "macos_budget_us" not in timer, timer)
@@ -189,7 +192,7 @@ def check_trace(path, observed_misses):
                           max_miss_start_ns=peak_delay, max_miss_body_ns=peak_body)))
 
 
-def run(binary, period, target, trace, budget, precedence=None, rt_priority=None):
+def run(binary, period, target, trace, budget, precedence=None, rt_priority=None, windows_priority=None):
     with private_home() as (root, env):
         project = root / "soak"
         state = root / "state"
@@ -199,6 +202,8 @@ def run(binary, period, target, trace, budget, precedence=None, rt_priority=None
             env["IA2_SCAN_TRACE_JSONL"] = str(trace.resolve())
         if rt_priority is not None:
             env["IA2_SCAN_TIMER_RT_PRIORITY"] = str(rt_priority)
+        if windows_priority is not None:
+            env["IA2_WINDOWS_SCAN_PRIORITY"] = str(windows_priority)
         if budget is not None:
             env["IA2_MACOS_SCAN_BUDGET_US"] = str(budget)
         if precedence is not None:
@@ -206,10 +211,11 @@ def run(binary, period, target, trace, budget, precedence=None, rt_priority=None
         command = [binary, "--project-dir", project, "--state-dir", state]
         print(json.dumps(dict(binary=binary.name, sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
                               target=target, period_ms=period, macos_budget_us=budget,
-                              macos_precedence=precedence, linux_rt_priority=rt_priority)), flush=True)
+                              macos_precedence=precedence, linux_rt_priority=rt_priority,
+                              windows_priority=windows_priority)), flush=True)
         with loopback(command, env) as address:
             with closing(HTTPConnection(address, timeout=8)) as conn:
-                observed, misses = observe(conn, period, target, budget, precedence, rt_priority)
+                observed, misses = observe(conn, period, target, budget, precedence, rt_priority, windows_priority)
         final = check_state(json.loads((state / "retain.json").read_bytes()))
         require(final >= observed, (observed, final))
         if trace:
@@ -226,16 +232,20 @@ if __name__ == "__main__":
     scheduling = cli.add_mutually_exclusive_group()
     scheduling.add_argument("--linux-rt-priority", type=int, choices=range(1, 21),
                             help="request verified SCHED_RR for the Linux scan thread")
+    scheduling.add_argument("--windows-priority", type=int, choices=(0, 1, 2),
+                            help="relative priority on the Windows scan thread (0 inherits the launcher)")
     scheduling.add_argument("--macos-precedence", type=int, choices=range(17),
                             help="ordinary scan thread importance on macOS (0 inherits the launcher)")
     scheduling.add_argument("--macos-budget-us", type=int, help="request a Mach computation budget on this worker")
     params = cli.parse_args()
     if params.linux_rt_priority is not None and sys.platform != "linux":
         cli.error("--linux-rt-priority requires Linux")
+    if params.windows_priority is not None and sys.platform != "win32":
+        cli.error("--windows-priority requires Windows")
     if params.macos_precedence is not None or params.macos_budget_us is not None:
         if sys.platform != "darwin":
             cli.error("Mach scheduling options require macOS")
     if not (1 <= params.period_ms <= 100 and 1 <= params.scans <= 2_000_000_000):
         cli.error("choose a 1–100 ms period and 1–2 billion scans")
     run(params.binary.resolve(strict=True), params.period_ms, params.scans, params.trace,
-        params.macos_budget_us, params.macos_precedence, params.linux_rt_priority)
+        params.macos_budget_us, params.macos_precedence, params.linux_rt_priority, params.windows_priority)

@@ -67,7 +67,7 @@ literal IP address to target a specific endpoint.
 }
 ```
 
-- `serial_device`: macOS `/dev/cu.usbserial-*`, Linux `/dev/ttyUSB0`, Windows `COM3`.
+- `serial_device`: macOS `/dev/cu.usbserial-*`, Linux `/dev/ttyUSB0`, Windows `COM3`. Use one RTU device per port. The validator treats `COM21`, `com21` and `\\.\COM21` as one port, including projects edited on another OS. Unix device paths keep their case.
 - `data_bits` `five|six|seven|eight` (def `eight`) · `stop_bits` `one|two` (def `one`) · `parity` `none|even|odd` (def `none`). Defaults are 8-N-1, so `{ "kind":"rtu", "serial_device":"…", "baud_rate":9600 }` suffices.
 - `rs485` (optional, **Linux only**): half-duplex direction control (`TIOCSRS485`) for RTS-gated USB-485 adapters — add it when the port opens but every request times out with baud/parity/slave/wiring correct. Shape `{ "rts_on_send": true, "rx_during_tx": false, "delay_rts_before_send_ms": 0, "delay_rts_after_send_ms": 0 }`; omit for auto-direction adapters. Windows can edit this option for a Linux target. A Windows local run or probe refuses to open a port with this option enabled. Still silent after enabling → suspect the adapter itself.
 
@@ -105,6 +105,36 @@ Register channels accept optional fields (defaults: `u16`, `hi_lo`, `access: "wr
 - `access`: `write` (default) | `read`. The register KIND alone does not grant write permission — couplers routinely map read-only measurements into HOLDING registers (the NX6 maps its DI word and AIs there; see `examples/nx6_modbus`). Mark those `"read"`: writes to them are rejected up front, and the shutdown/trip **failsafe sweep** skips them instead of drawing an Illegal-data-address exception. `validate_iomap` errors on an Output binding to an `access="read"` channel and warns when an input-only writable register is still marked writable.
 - **Closed-loop device timing/resilience** (all optional): `poll_interval_ms` (positive, effective minimum 5 ms TCP / 10 ms RTU), `timeout_ms` (positive), `reconnect_backoff_ms` (effective minimum 10 ms), `inter_frame_delay_ms` (RS-485 settle), `max_span_gap` (default 8; 0 = no gap bridging), `unhealthy_after_failures` (positive, default 3, set 1 for the first failed poll), `output_refresh_ms` (periodic re-push of unchanged outputs for slave power-cycle recovery).
 - **Virtual health channels**: every Modbus device automatically exposes read-only input channels `_healthy` (`BOOL`) and `_poll_age_ms` (`DINT`) so PLC logic can directly interlock on link loss or stale measurements.
+
+Before the first successful poll, expect `_healthy = FALSE` and
+`_poll_age_ms = 2147483647` on every invocation. Map the age to DINT.
+Narrow integers saturate at their positive maximum. Check both health
+and age before using an input, which may still hold an initial or restored
+value. On a startup failure, look for zero polls and the first error in
+`device_health[].modbus.last_error`. Initial retries wait 1, 2, 4, 8, 16,
+then 30 seconds between passes. The configured reconnect backoff applies
+after startup.
+
+To check the actual refresh rate, sample `device_health[].modbus.poll_count`
+twice and divide the difference by elapsed seconds. Check `last_good_age_ms`
+and `poll_overruns` as well. After the second successful poll,
+`max_poll_gap_ms` records the longest interval between good reads, including
+reconnection time. A normal scan rate can coexist with slow inputs.
+Windows normally runs connected Modbus devices on a dedicated I/O thread
+at relative priority +1. A scan priority override of 0 or 1 leaves the I/O
+priority unchanged. This also applies to the reconnect worker when it handles
+Modbus. Look for priority or timer warnings in the host log.
+
+When columns extend beyond the viewport, use the left and right arrows
+beside Add channel to reach tuning and variable links. Previous and Next
+change the page of channels. The Web editor keeps temporarily inactive
+tuning on the same unsaved row.
+Changing an input area back to a holding register still requires explicitly
+selecting write access. Saving a read-only channel removes its stop policy.
+For projects edited before v0.4.0 r2, compare stop policies, deadbands,
+scaling and packed bit numbers with a known-good backup before running.
+Changing access or register type and then changing it back could discard
+settings in those builds. Upgrading cannot recover a value already lost.
 
 Reserve the entire address range of each writable channel, including both
 words of a 32-bit register. Distinct bits in a 16-bit register can have

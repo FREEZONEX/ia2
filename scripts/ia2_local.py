@@ -105,6 +105,19 @@ def private_home():
         yield Path(tmp), env
 
 
+def prepare_browser(env):
+    """Use a private profile with the browser installed by the caller."""
+    env["IA2_ACCEPTANCE_WEB"] = "1"
+    if os.name == "nt":
+        env["IA2_WINDOWS_BROWSER"] = os.environ.get("IA2_WINDOWS_BROWSER", "msedge")
+    if "PLAYWRIGHT_BROWSERS_PATH" not in env:
+        cache = (Path.home() / "Library/Caches" if sys.platform == "darwin"
+                 else Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")))
+        env["PLAYWRIGHT_BROWSERS_PATH"] = str(cache / "ms-playwright")
+    if output := os.environ.get("IA2_BROWSER_EVIDENCE_DIR"):
+        env["IA2_BROWSER_EVIDENCE_DIR"] = output
+
+
 @contextmanager
 def isolated(server, static_dir=None, *, demo=False):
     server = server.resolve(strict=True)
@@ -120,15 +133,7 @@ def isolated(server, static_dir=None, *, demo=False):
             command.extend(["--demo-modbus-addr", "127.0.0.1:0"])
         if static_dir:
             command.extend(["--static-dir", static_dir])
-            env["IA2_ACCEPTANCE_WEB"] = "1"
-            if os.name == "nt":
-                env["IA2_WINDOWS_BROWSER"] = os.environ.get("IA2_WINDOWS_BROWSER", "msedge")
-            if "PLAYWRIGHT_BROWSERS_PATH" not in env:
-                cache = (Path.home() / "Library/Caches" if sys.platform == "darwin"
-                         else Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")))
-                env["PLAYWRIGHT_BROWSERS_PATH"] = str(cache / "ms-playwright")
-            if output := os.environ.get("IA2_BROWSER_EVIDENCE_DIR"):
-                env["IA2_BROWSER_EVIDENCE_DIR"] = output
+            prepare_browser(env)
         with loopback(command, env) as addr:
             conn = HTTPConnection(addr, timeout=10)
             conn.request("GET", "/api/projects/open-list")

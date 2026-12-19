@@ -4,3 +4,17 @@ variable = "input_value"
 direction = "input"
 device = "bus0"
 channel = "input"
+
+[[mappings]]
+application = "main"
+variable = "bus_ok"
+direction = "input"
+device = "bus0"
+channel = "_healthy"
+
+[[mappings]]
+application = "main"
+variable = "poll_age_ms"
+direction = "input"
+device = "bus0"
+channel = "_poll_age_ms"

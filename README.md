@@ -234,7 +234,9 @@ For multiple instances use **Tasks → Run project**. In `cs runtime status`,
 check `unconfirmed_outputs` and `output_error` separately from poll age.
 A successful read cannot confirm a rejected write.
 Use **Monitor → Timing** to compare actual scan rate, missed deadlines and
-bus round trips. The last frame after Stop is historical. Verify device
+bus round trips. Check **Longest poll gap** (`max_poll_gap` in
+`cs runtime status`) for pauses between successful Modbus reads. A fast
+reply can follow a long pause. The last frame after Stop is historical. Verify device
 outputs separately. `cs stop` returns on request. Match `run_id` in
 `cs runtime status --json` and inspect `teardown.pending`,
 `teardown.error` and `teardown.failsafe_status` for the final result.
@@ -244,8 +246,13 @@ scanning. After Stop check `teardown.watchdog_tripped` and `teardown.latch_reaso
 If five consecutive deadlines triggered it, `teardown.timer.watchdog` preserves
 each start delay and execution duration. Linux inherits scheduling by default.
 When explicitly requested, `cs runtime status` shows the timer thread's
-verified `SCHED_RR` priority. Windows uses an interruptible high-resolution
-timer with the normal system scheduler. On macOS the [scan thread](docs/edge-deploy.md#experimental-scan-diagnostics-offline-preparation)
+verified `SCHED_RR` priority. Windows uses a high-resolution timer and
+requests relative priority +2 on the scan thread in a normal process.
+The [Modbus I/O thread](docs/edge-deploy.md#experimental-scan-diagnostics-offline-preparation)
+runs separately and normally requests +1. `cs runtime status` shows the
+verified **scan** setting. Set `IA2_WINDOWS_SCAN_PRIORITY=0`
+before launch to keep the inherited policy. A desktop OS can still miss
+deadlines. On macOS the [scan thread](docs/edge-deploy.md#experimental-scan-diagnostics-offline-preparation)
 requests higher relative importance under ordinary time sharing. Set
 `IA2_MACOS_SCAN_PRECEDENCE=0` before launching IA2 to inherit the launcher policy.
 `expect_never` checks consecutive published samples and fails on a gap.

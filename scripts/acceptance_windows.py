@@ -10,12 +10,15 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from urllib.parse import quote
 
 from acceptance_documents import assets, screens, verify as verify_documents
-from acceptance_modbus import PROBE, channel, project
+from acceptance_modbus import PROBE, Station, channel, mapping, project, running, until
 from acceptance_shutdown import verify, verify_device_stop, verify_stop_during_connect
+from acceptance_watchdog import verify as verify_watchdog
 from ia2_local import private_home, requests, serving
+from native_receipts import ownership_screen
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -104,6 +107,27 @@ def portable(bundle):
     print("Portable startup, second launch, restart, workspace copy and virtual simulation passed")
 
 
+def read_cadence(host):
+    """Count requests at an idle station. Output traffic can hide a coarse timer."""
+    body = "PROGRAM Main\nVAR sensor, sample : UINT; END_VAR\nsample := sensor;\nEND_PROGRAM\n"
+    with Station() as peer, running(host, peer.transport, channel("sensor", 65535),
+                                    body, mapping("sensor"), poll=5) as (call, status):
+        until(lambda: peer.generation >= 12, "read-only warmup")
+        start = time.monotonic()
+        first = peer.generation
+        time.sleep(1.5)
+        elapsed = time.monotonic() - start
+        hz = (peer.generation - first) / elapsed
+        device = call(status)["device_health"][0]
+        assert device["healthy"] and not peer.words and peer.connections == 1
+        gap = device["modbus"]["max_poll_gap_ms"]
+        assert gap > 0, device
+        # A 15.6 ms wait gives about 64 Hz. Allow substantial headroom
+        # below 200 Hz on a busy developer machine.
+        assert 100 <= hz <= 220, (host, hz, device)
+        print(f"Modbus {host.name} read-only at 5 ms: {hz:.1f} requests/s, longest poll gap {gap:.2f} ms")
+
+
 def serial_configuration(ide):
     # A Linux-targeted project can be edited, but the Windows probe must
     # reject unsupported direction control before trying to open any port.
@@ -117,6 +141,45 @@ def serial_configuration(ide):
             assert not result["ok"] and not result["channels"]
             assert "transport.rs485 requires Linux" in result["error"], result
     print("Linux direction control refused on Windows before opening a port")
+
+
+def debug_examples(bundle, browser, evidence):
+    """Open only device-free copies of the examples shipped in this ZIP."""
+    for check, name in (("monitor", "native_writes"), ("faults", "native_faults"),
+                        ("instances", "native_instances"), ("source", "native_writes")):
+        with private_home() as (home, env):
+            project = shutil.copytree(bundle / "examples" / name, home / name)
+            assert not (project / "devices").exists()
+            env.update(IA2_WINDOWS_BROWSER=browser, IA2_ACCEPTANCE_WEB="1",
+                       PATH=os.pathsep.join((str(bundle / "bin"), env["PATH"])))
+            if evidence:
+                env["IA2_BROWSER_EVIDENCE_DIR"] = evidence
+            if check == "source":
+                station = project / "pous/station.st"
+                source = station.read_text(encoding="utf-8-sig")
+                station.write_bytes(("(* 液位 🧪 *)\r\n" + source.replace("\n", "\r\n")).encode("utf-8-sig"))
+            if check == "instances":
+                (project / "hmi").mkdir(exist_ok=True)
+                (project / "hmi/ownership.hmi.json").write_text(
+                    json.dumps(ownership_screen()), encoding="utf-8")
+                command = [bundle / "bin/ia2-runtime.exe", "--project-dir", project,
+                           "--state-dir", home / "state"]
+            else:
+                command = [bundle / "IA2.exe"]
+            command.extend(["--static-dir", bundle / "web"])
+            with (serving(command, env) as (addr, _),
+                  closing(HTTPConnection(addr, timeout=10)) as client):
+                call = requests(client)
+                tests = ["node", f"apps/web/scripts/check-native-{check}.mjs"]
+                if check == "instances":
+                    call("/write", {"name": "MÜHLE_ΟΣ.value", "value": 7})
+                    tests.append(addr)
+                else:
+                    env["SRV"] = "http://" + addr
+                    call("/api/projects/open", {"path": str(project)})
+                    if check == "monitor":
+                        call("/api/run", {"kind": "project"})
+                subprocess.run(tests, cwd=ROOT, env=env, timeout=120, check=True)
 
 
 def main():
@@ -136,6 +199,8 @@ def main():
     screens(ide, edge)
     assets(ide, edge)
     for host in (ide, edge):
+        read_cadence(host)
+        verify_watchdog(host, edge=host == edge)
         for reply in ("ack", "reject", "silent"):
             verify_device_stop(host, edge=host == edge, reply=reply)
         for conflict in (False, True):
@@ -144,6 +209,7 @@ def main():
         env = dict(os.environ, IA2_WINDOWS_BROWSER=browser)
         if "IA2_BROWSER_EVIDENCE_DIR" in env:
             env["IA2_BROWSER_EVIDENCE_DIR"] = str(Path(env["IA2_BROWSER_EVIDENCE_DIR"]) / browser)
+        debug_examples(root, browser, env.get("IA2_BROWSER_EVIDENCE_DIR"))
         subprocess.run([sys.executable, "-B", "-X", "utf8", "scripts/acceptance_modbus.py",
                         ide, edge, web], cwd=ROOT, env=env, timeout=240, check=True)
         for name, hosts in (("workbench", [ide]), ("operator-panel", [edge]), ("hmi-hosts", [ide, edge])):

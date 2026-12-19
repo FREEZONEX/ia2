@@ -231,7 +231,7 @@ fn check_channel(index: usize, mapping: &Mapping, device: &Device, issues: &mut 
         ProtocolConfig::Modbus(cfg) => {
             // Virtual diagnostic channels let PLC closed-loop logic (e.g.
             // FB_PID.track) react to link health and freshness directly in ST.
-            if matches!(mapping.channel.as_str(), "_healthy" | "_poll_age_ms") {
+            if crate::ModbusDiagnostic::from_channel(&mapping.channel).is_some() {
                 if mapping.direction == Direction::Output {
                     issues.push(error(
                         index,

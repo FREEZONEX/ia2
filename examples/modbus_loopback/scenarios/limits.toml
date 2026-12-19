@@ -4,6 +4,12 @@ description = "Reject both out-of-range setpoints, track the exact upper limit a
 expect = { var = "fresh", op = "is_true", within_ms = 3000 }
 
 [[steps]]
+expect = { var = "bus_ok", op = "is_true" }
+
+[[steps]]
+expect = { var = "poll_age_ms", op = "le", value = 200, within_ms = 1500 }
+
+[[steps]]
 set = { var = "flow_sp", value = 101.0 }
 
 [[steps]]

@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict'
 import { deferred } from './acceptance-browser.mjs'
 import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer, request } from 'node:http'
 import { createInterface } from 'node:readline'
@@ -39,6 +40,7 @@ export async function streamGateway(upstream, entry, resources) {
   const path = entry === 'ide' ? '/api/events' : '/events'
   const statusPath = entry === 'ide' ? '/api/runtime/status' : '/status'
   const streams = new Set()
+  const assets = []
   let projectSnapshot = snapshot => snapshot
   let muted = false
   let heldStatus = null
@@ -54,6 +56,18 @@ export async function streamGateway(upstream, entry, resources) {
     const hold = target.pathname === statusPath ? heldStatus : null
     const forward = request(target, { method: req.method, headers }, reply => {
       reply.on('error', () => res.destroy())
+      // A worker can exit as soon as the editor unmounts, before the
+      // browser debugger retrieves its body. Hash each actual response
+      // as it passes through, including repeat loads of the same URL.
+      if (/\.(?:js|css)$/.test(target.pathname)) {
+        const asset = { file: target.pathname.slice(1), status: reply.statusCode }
+        assets.push(asset)
+        if (reply.statusCode === 200) {
+          const digest = createHash('sha256')
+          reply.on('data', chunk => digest.update(chunk))
+          reply.once('end', () => { asset.served = digest.digest('hex') })
+        }
+      }
       if (hold) {
         hold.statusRequests.push(reply.statusCode)
         hold.acknowledge()
@@ -116,6 +130,7 @@ export async function streamGateway(upstream, entry, resources) {
     await closed
   })
   return {
+    assets,
     origin: `http://127.0.0.1:${server.address().port}`,
     setSnapshot: adapt => { projectSnapshot = adapt },
     mute: value => { muted = value },

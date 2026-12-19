@@ -111,7 +111,11 @@ Nodes are a closed set: `group` (absolute positioning only — flow
 layouts are retired; lay children out with coordinates), `text`,
 `value`, `symbol`, `trend`, `alarmbar`, `alarmlist`
 (`{"type":"alarmlist","max_rows":N}` — an alarm-summary table with
-per-row ack, the multi-row companion to the single-line `alarmbar`),
+per-row ack and pages of N rows, default eight. **Next** and **Previous**
+page through all results. A returned alarm still needs acknowledgement
+if it was unacknowledged. The list waits for the first poll and blocks
+acknowledgement after a poll failure until the next successful poll.
+After a missing ACK reply, it rechecks the list without repeating the command),
 `button`, `input`, `nav`, `shape` (`rect` / `ellipse` / `line` / `polyline`;
 `line`/`polyline` also support `radius` for rounded orthogonal pipe corners,
 `casing: true` for double-wall process pipes, `arrow: true` for flow direction
@@ -160,6 +164,13 @@ and `/status?view=panel` for health, including a fresh request before
 writing. Preserve both query strings through proxies. Full snapshots
 and complete status also work. The panel projection omits the force
 table and variable image, and reports only `attention` under `retain`.
+
+On local screens, a change in device health triggers a status refresh.
+Alarm bars share the read with the standalone header. The normal interval
+is two seconds, with closely spaced changes coalesced. Attached edge
+summaries retain their ten-second interval. Read actual write receipts
+and feedback when checking an output. A refreshed alarm bar cannot
+confirm delivery.
 
 The canvas requires a connected feed with an advancing snapshot inside a
 freshness budget: 2 seconds, or twice the runtime's scan cadence when that is

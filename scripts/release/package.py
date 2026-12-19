@@ -59,8 +59,7 @@ def payload(web):
         if src.is_symlink() or has_devices or "\n" in name:
             raise SystemExit(f"Unexpected file in offline bundle: {name}")
         files[name] = src.read_bytes()
-    for name in ("README.md", "start-local.sh"):
-        files[name] = (ROOT / "scripts/release" / name).read_bytes()
+    files["start-local.sh"] = (ROOT / "scripts/release/start-local.sh").read_bytes()
     for path in web.rglob("*"):
         if path.is_symlink():
             raise SystemExit(f"Unexpected link in Web IDE: {path}")
@@ -101,7 +100,12 @@ def main():
     parser.add_argument("--web", type=Path, default=ROOT / "apps/web/dist")
     parser.add_argument("--target", choices=(*UNIX_TARGETS, WINDOWS), action="append",
                         help="package only this platform (repeatable, default: all Unix targets)")
+    parser.add_argument("--revision", type=int, default=1,
+                        help="separate corrected archives under the same release (e.g. 2 adds -r2)")
     args = parser.parse_args()
+    if args.revision < 1:
+        parser.error("--revision must be positive")
+    revision = f"-r{args.revision}" if args.revision > 1 else ""
     if git("status", "--porcelain", "--untracked-files=normal"):
         raise SystemExit("Package from a clean checkout.")
     version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
@@ -115,11 +119,15 @@ def main():
         if target == "darwin-arm64":
             files["open-local.command"] = (ROOT / "scripts/release/open-local.command").read_bytes()
         suffix = ".exe" if target == WINDOWS else ""
+        template = "windows.md" if target == WINDOWS else "README.md"
+        guide = (ROOT / "scripts/release" / template).read_text(encoding="utf-8")
+        guide = guide.replace("{commit}", commit).replace("{revision}", revision.replace("-", " "))
         if target == WINDOWS:
-            for name in ("README.md", "start-local.sh", "scripts/install-skill.sh"):
+            for name in ("start-local.sh", "scripts/install-skill.sh"):
                 del files[name]
-            guide = (ROOT / "scripts/release/windows.md").read_text(encoding="utf-8")
-            files["README.txt"] = guide.replace("{commit}", commit).replace("\n", "\r\n").encode("utf-8-sig")
+            files["README.txt"] = guide.replace("\n", "\r\n").encode("utf-8-sig")
+        else:
+            files["README.md"] = guide.encode("utf-8")
         for name in PROGRAMS:
             path = args.build / target / "bin" / (name + suffix)
             data = path.read_bytes()
@@ -130,8 +138,10 @@ def main():
             raise SystemExit(f"{target} runtime does not contain the expected IA2_BUILD_COMMIT")
         identity = dict(name="IA2", version=version, target=target, commit=commit,
                         cargo_lock_sha256=digest((ROOT / "Cargo.lock").read_bytes()))
+        if revision:
+            identity["archive_revision"] = args.revision
         files["BUILD.json"] = (json.dumps(identity, indent=2) + "\n").encode()
-        folder = f"ia2-v{version}-{target}-web"
+        folder = f"ia2-v{version}-{target}-web{revision}"
         extension = "zip" if target == WINDOWS else "tar.gz"
         path = args.out / f"{folder}.{extension}"
         pack(path, folder, files, timestamp)

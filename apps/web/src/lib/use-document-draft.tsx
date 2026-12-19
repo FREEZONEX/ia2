@@ -23,8 +23,9 @@ export function useDocumentDraft<T extends object>(incoming: T, identity: string
     setState((current) => {
       // A save acknowledges the exact version that was sent. Keep any
       // typing since then, but base its next save on this acknowledgement.
-      if (ownSave && current.identity === identity && !sameContent(current.draft, incoming) &&
-          documentVersion(saved) === documentVersion(current.base)) {
+      // A change notification can arrive before the PUT response. Preserve
+      // the live draft's rows even when they still match what we sent.
+      if (ownSave && current.identity === identity && documentVersion(saved) === documentVersion(current.base)) {
         return { base: incoming, draft: withDocumentVersion(current.draft, incoming), identity, acknowledged: incoming }
       }
       if (current.identity !== identity || sameContent(current.draft, current.base) ||

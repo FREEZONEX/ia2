@@ -152,7 +152,15 @@ export const languageConfiguration: languages.LanguageConfiguration = {
   ],
 }
 
+/** File positions are one-based UTF-16. Monaco hides a leading BOM. */
+export function editorColumn(source: string, line: number, column: number) {
+  return Math.max(1, column - (line === 1 && source.startsWith("\uFEFF") ? 1 : 0))
+}
+
 export const editorOptions: editor.IStandaloneEditorConstructionOptions = {
+  // Chromium's experimental EditContext can move rapid IME updates
+  // from an ST comment to the end of the program.
+  editContext: false,
   // Same stack as the rest of the app (--font-mono in styles.css). If
   // Monaco kept its own fallback list, the editor's glyphs would drift
   // from the tree / monitor mono and the seam would be visible.

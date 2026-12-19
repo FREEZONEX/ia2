@@ -66,7 +66,11 @@ async function jsonOrThrow<T>(res: Response, label: string): Promise<T> {
   if (!res.ok) {
     if (res.status === 412) throw new DocumentConflictError(label)
     const text = await res.text().catch(() => "")
-    throw new Error(`${label} → ${res.status} ${text}`.trim())
+    const failure = new Error(`${label} → ${res.status} ${text}`.trim())
+    if (res.status === 409 && text === "run replaced, X-IA2-Run-Id no longer matches") {
+      throw new Error("The run changed before the request arrived (409)", { cause: failure })
+    }
+    throw failure
   }
   const body = await res.json() as T
   const version = res.headers.get("ETag") ?? res.headers.get("X-IA2-Version")
@@ -485,9 +489,9 @@ export function eventsUrl(): string {
  *  agent docs / GET endpoint surface. The IDE uses this on mount and
  *  after detach to recover `running_info` (the page-reload case where
  *  no SSE `started` event will fire for an already-running program). */
-export async function fetchRuntimeStatus(): Promise<RuntimeStatus> {
+export async function fetchRuntimeStatus(signal?: AbortSignal): Promise<RuntimeStatus> {
   return jsonOrThrow(
-    await apiFetch(`/api/runtime/status`),
+    await apiFetch(`/api/runtime/status`, { signal, cache: "no-store" }),
     "GET /api/runtime/status",
   )
 }
@@ -524,7 +528,9 @@ export async function fetchRuntimeHistory(
 /** Current alarm states, sorted standing-first by the runtime. */
 export async function fetchRuntimeAlarms(runId?: string): Promise<AlarmState[]> {
   return jsonOrThrow(
-    await apiFetch(`/api/runtime/alarms`, { headers: runHeaders(runId) }),
+    await apiFetch(`/api/runtime/alarms`, {
+      headers: runHeaders(runId), cache: "no-store", signal: AbortSignal.timeout(4000),
+    }),
     "GET /api/runtime/alarms",
   )
 }
@@ -534,6 +540,7 @@ export async function ackRuntimeAlarm(id: string, runId?: string): Promise<Alarm
   return jsonOrThrow(
     await apiFetch(`/api/runtime/alarms/${encodeURIComponent(id)}/ack`, {
       method: "POST",
+      signal: AbortSignal.timeout(8000),
       headers: runHeaders(runId),
     }),
     `POST /api/runtime/alarms/${id}/ack`,

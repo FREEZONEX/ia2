@@ -527,6 +527,17 @@ then the panel reopens the stream for complete snapshots. The status view
 preserves the output latch, fault and `retain.attention`. No variable
 image, force list or recovery key list is required for the header.
 
+The standalone header and all alarm bars on the same panel share one
+status read at a time. Both the IDE and standalone panel poll local
+status every two seconds while idle. A device problem appearing, changing
+or clearing in a snapshot triggers an earlier read. The panel coalesces
+changes within 200 ms of the previous read starting. It discards a reply
+superseded by a new condition or a connection change. A snapshot cannot
+confirm delivery of a write. Each operator action still checks fresh status.
+After a failed read the panel waits two seconds to retry. Two consecutive
+failures show `COMMS LOST`. The display can miss transitions between samples.
+Use alarm history to investigate recorded events.
+
 The IDE monitor and IDE-hosted HMI keep the last run's output inhibition
 visible after Stop. They wait for `teardown.pending` to clear and display
 `teardown.latch_reason` with the final adapter report. Registering another
@@ -551,7 +562,7 @@ wrong. The banner also says how long alarm evaluation has been lost (`supervisio
 in the runtime's status, counted by the runtime's own supervisor), and under a project
 whose `[supervision]` policy is `safe_state` how long is left before the runtime latches
 the outputs off, on the chip as well (`ALARMS OFF · OUTPUTS OFF IN 24 s`; `… NOW` once due),
-as of the last status read (every 2 s) and rounded down, so it errs towards sooner. If the
+as of the last status read and rounded down, so it errs towards sooner. If the
 runtime's supervisor says alarm evaluation is lost while the panel's own reading of
 `snapshot_tap` does not, the banner and countdown still show: a pending latch is not for a
 client-side guess to hide. Under `report` there is no countdown, and once the outputs are
@@ -568,6 +579,18 @@ clears pending confirmations, alarm rows and trend buffers. Screen navigation
 still works. The canvas never sends variable writes, operation requests or
 alarm acknowledgements to the local runtime while attached. A local run
 belonging to a different project also disables these controls.
+
+The Monitor and the HMI alarm list show condition and acknowledgement
+separately. A returned alarm stays in the standing list until acknowledged.
+An acknowledged alarm stays there while active. The list waits for the first
+status response before reporting an empty list. If polling fails, the last
+known rows remain visible and acknowledgement is disabled until a fresh
+response arrives. A read times out after four seconds. If an acknowledgement
+has no reply after eight seconds or the reply is lost, the UI reads the
+alarm list again before enabling further acknowledgements. It never retries
+the command automatically. `alarmlist.max_rows` controls entries per page (default
+eight). Use **Next** and **Previous** to reach later rows, including in
+**Show all**.
 
 An attached IDE plots incoming edge snapshots only. Alarm bars and lists
 share a project-scoped `GET /api/edges/{name}/status?view=panel` read every 10 seconds

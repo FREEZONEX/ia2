@@ -2,19 +2,19 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { mkdir } from 'node:fs/promises'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { promisify } from 'node:util'
-import { webkit } from 'playwright-core'
+import { launchBrowser } from './acceptance-browser.mjs'
 
 const { SRV: origin, HOME: home, IA2_BROWSER_EVIDENCE_DIR: evidence } = process.env
 assert.equal(process.env.IA2_ACCEPTANCE_WEB, '1')
 assert.equal(home, process.env.IA2_ACCEPTANCE_HOME)
-assert.match(home, /\/ia2-local-[^/]+$/)
+assert.match(basename(home), /^ia2-local-.+$/)
 assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/)
 const project = 'native_faults'
 const headers = { 'X-IA2-Project': project, 'X-IA2-Origin': 'gui' }
 const errors = []
-const browser = await webkit.launch()
+const browser = await launchBrowser()
 const page = await browser.newPage({ viewport: { width: 1460, height: 980 } })
 page.setDefaultTimeout(10_000)
 if (evidence) await mkdir(evidence, { recursive: true })
@@ -46,7 +46,8 @@ const cursor = text => page.waitForFunction(text => {
   const current = editor?.querySelector('.current-line-exact')?.parentElement
   const row = Array.from(editor?.querySelectorAll('.view-line') ?? [])
     .find(line => line.textContent.replace(/\s/g, '').includes(text))
-  return row && current && row.style.top === current.style.top && editor.querySelector('.inputarea:focus')
+  return row && current && row.style.top === current.style.top &&
+    editor.querySelector('.inputarea:focus, .native-edit-context:focus')
 }, text)
 try {
   page.on('pageerror', error => errors.push(error.message))
@@ -130,7 +131,7 @@ try {
   await stack.getByRole('button').first().click()
   await cursor('raw/width')
   assert.deepEqual(errors, [])
-  console.log('WebKit followed LD, FBD, SFC and ST callers, protected drafts and rejected a stale source.')
+  console.log('Followed LD, FBD, SFC and ST callers, protected drafts and rejected a stale source.')
 } catch (error) {
   console.error(errors, (await page.locator('body').innerText()).slice(-1700))
   if (evidence) await page.screenshot({ path: join(evidence, 'fault-failure.png') })

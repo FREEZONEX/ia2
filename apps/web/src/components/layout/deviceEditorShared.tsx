@@ -63,6 +63,7 @@ export function DeviceSaveBar({
   reload,
   conflict,
   validation,
+  validationActions,
 }: {
   name: string
   protocol: string
@@ -71,6 +72,7 @@ export function DeviceSaveBar({
   reload: () => Promise<void>
   conflict: boolean
   validation?: string
+  validationActions?: React.ReactNode
 }) {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -114,7 +116,14 @@ export function DeviceSaveBar({
           </>
         }
       />
-      {(validation || error) && <ErrorBox className="m-4 mb-0">{validation || error}</ErrorBox>}
+      {(validation || error) && (
+        <div role="alert" className="mx-4 mb-2 flex min-h-0 flex-wrap items-center gap-2 overflow-auto">
+          <ErrorBox className="max-h-20 min-w-0 flex-[1_1_14rem] whitespace-pre-wrap wrap-anywhere">
+            {validation || error}
+          </ErrorBox>
+          {validation && validationActions}
+        </div>
+      )}
     </>
   )
 }

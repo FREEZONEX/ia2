@@ -37,6 +37,7 @@ const server = createServer(async (request, response) => {
 })
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
 const origin = `http://127.0.0.1:${server.address().port}`
+const widths = [1836, 1280, 800, 480, 390]
 const measurements = []
 const errors = []
 const inputNames = ['actual_axis_position', 'actual_axis_position_with_long_variable_name']
@@ -44,8 +45,9 @@ let browser
 
 try {
   browser = await webkit.launch({ headless: true, downloadsPath: resolve(temporary, 'downloads') })
-  for (const width of [1836, 1280, 800, 480]) {
+  for (const width of widths) {
     let running = false
+    const alarms = []
     const page = await browser.newPage({ viewport: { width, height: 1000 }, colorScheme: 'dark' })
     page.setDefaultTimeout(10_000)
     page.on('pageerror', error => errors.push(error.message))
@@ -64,7 +66,7 @@ try {
         '/api/projects': [{ name: tree.name, path: tree.path, is_last_opened: true }],
         '/api/iomap': tree.iomap, '/api/tasks': tree.tasks,
         '/api/runtime/status': { running, mode: running ? { kind: 'running' } : null, forces: [], device_health: [], watchdog_tripped: false, last_error: null },
-        '/api/runtime/alarms': [], '/api/runtime/history': { series: [] },
+        '/api/runtime/alarms': alarms, '/api/runtime/history': { series: [] },
         '/api/agent/status': { active: false, session: null, heartbeat: null },
         '/api/library': [], '/api/hmi': [],
       }
@@ -187,6 +189,21 @@ try {
             passed: (stale ? badgeCount === 1 && visibility?.passed === true : badgeCount === 0)
               && editors === expectedControls && forceButtons === expectedControls })
         }
+        if (stale && running) {
+          const filter = monitor.getByRole('button', { name: 'Stale (2)', exact: true })
+          const visible = await filter.evaluate(button => {
+            const box = button.getBoundingClientRect()
+            return [box.left + 3, box.right - 3].every(x =>
+              button.contains(document.elementFromPoint(x, box.y + box.height / 2)))
+          })
+          if (!visible) throw new Error('Scan controls obscure the stale input filter')
+          await filter.click()
+          const rows = await monitor.locator('tbody th').evaluateAll(nodes => nodes.map(n => n.title))
+          if (rows.length !== inputNames.length || !inputNames.every(name => rows.includes(name))) {
+            throw new Error('Filtered rows do not match stale inputs')
+          }
+          await monitor.getByRole('button', { name: 'All', exact: true }).click()
+        }
         if (stale) await page.screenshot({ path: resolve(output, `monitor-stale-${mode}-${width}.png`) })
       }
     }
@@ -214,6 +231,32 @@ try {
     if (!scrolling.lastColumnVisible || (scrolling.content > scrolling.viewport + 1 && scrolling.scrolled === 0)) {
       throw new Error('All columns must remain reachable by scrolling the Monitor pane')
     }
+    const message = "Device 'feed' — Modbus startup failed before the first poll completed"
+    alarms.push({ id: '__device/feed', variable: 'device:feed', message, severity: 'high',
+      active: true, acked: false, count: 1, raised_at_us: 1_000_000, value_at_raise: 0 })
+    const alarm = monitor.getByText(message, { exact: true })
+    await alarm.scrollIntoViewIfNeeded()
+    if (!await alarm.evaluate(node => node.scrollWidth <= node.clientWidth + 1)) {
+      throw new Error('The alarm cause is truncated')
+    }
+    const ack = monitor.getByRole('button', { name: 'ack', exact: true })
+    const causeId = await alarm.getAttribute('id')
+    const phase = monitor.getByText('Active · awaiting ack', { exact: true })
+    const phaseId = await phase.getAttribute('id')
+    if (!phaseId || !causeId || await ack.getAttribute('aria-describedby') !== `${phaseId} ${causeId}`) {
+      throw new Error('The acknowledgement button must identify the alarm and its state')
+    }
+    const counter = monitor.getByTitle('1 standing alarm', { exact: true })
+    if (!await counter.evaluate(node => {
+      const box = node.getBoundingClientRect()
+      return [box.left + 2, box.right - 2].every(x => node.contains(document.elementFromPoint(x, box.y + box.height / 2)))
+    })) throw new Error('The monitor toolbar clips the alarm count')
+    alarms[0].active = false
+    await monitor.getByText('Returned · awaiting ack', { exact: true }).waitFor()
+    if (!await ack.isEnabled() || !await alarm.isVisible()) {
+      throw new Error('Returned alarms must stay available for acknowledgement')
+    }
+
     measurements.push({ viewport: width, frames: frames.length, deltas, scrolling, inputChecks,
       stable: deltas.every(column => column.xDelta < 0.1 && column.widthDelta < 0.1) })
     await page.close()
@@ -224,7 +267,7 @@ try {
   await browser?.close()
   await new Promise(resolve => server.close(resolve))
 }
-const passed = measurements.length === 4 && measurements.every(result => result.stable && result.inputChecks.every(check => check.passed)) && errors.length === 0
+const passed = measurements.length === widths.length && measurements.every(result => result.stable && result.inputChecks.every(check => check.passed)) && errors.length === 0
 const result = { browser: 'WebKit', data: 'Offline synthetic snapshots; API calls mocked, external requests blocked', measurements, errors, passed }
 await writeFile(resolve(output, 'result.json'), JSON.stringify(result, null, 2) + '\n')
 console.log(JSON.stringify({ passed, output, measurements, errors }, null, 2))

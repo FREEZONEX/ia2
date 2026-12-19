@@ -214,9 +214,11 @@ Get the `program` from `cs get project/variables` and match it to an
 instance in `cs get tasks`. A POU file may contain multiple PROGRAMs.
 Use the full schedule when configuring I/O for multiple instances.
 Isolated runs with ambiguous I/O are rejected before a device opens.
-`cs runtime status` shows fractional poll durations, time since the last
-good read, nonzero poll overruns and current
-`unconfirmed_outputs` and `output_error` separately from the last error.
+`cs runtime status` shows RTT after the first successful poll and
+`max_poll_gap` after the second. The gap includes any outage between
+successful reads. Compare it with `last_good_age` and nonzero poll
+overruns. Read current `unconfirmed_outputs` and `output_error`
+separately from the last error.
 Only a successful replacement on the affected channel clears a write
 failure. Check the input's `stale` flag independently.
 
@@ -405,8 +407,14 @@ The optional `timer` object reports the latest and peak start delay plus
 `late_starts` (at least one period late at dispatch). On Linux
 `linux_rt_priority` reports the timer scan thread's verified `SCHED_RR`
 priority after an explicit request. Status omits it when scheduling is
-inherited. On macOS an
-optional `macos_budget_us` reports the Mach computation budget verified at
+inherited. On Windows `windows_priority` reports a verified relative
+priority on the timer-driven scan thread. In a normal process IA2
+requests +2. Set `IA2_WINDOWS_SCAN_PRIORITY=0` before launching the host
+to leave scheduling unchanged. An explicit `1` or `2` must verify at
+startup. Device I/O and background reconnect threads handling Modbus
+request +1 by default and inherit priority with scan setting 0 or 1. Check start delays and missed
+deadlines on the target machine.
+On macOS an optional `macos_budget_us` reports the Mach computation budget verified at
 startup. On the ordinary macOS path `macos_precedence` reports verified
 relative thread importance. Neither guarantees deadlines. Check
 `timer.watchdog` on live status or probe and `teardown.timer.watchdog`

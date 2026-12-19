@@ -213,6 +213,7 @@ struct RunState {
     macos_budget_us: AtomicU32,
     macos_precedence: AtomicU32,
     linux_rt_priority: AtomicU32,
+    windows_priority: AtomicU32,
     max_scan_us: AtomicU64,
     snapshot_dropped: AtomicU64,
     device_reports: Arc<std::sync::Mutex<Vec<DeviceReport>>>,

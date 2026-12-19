@@ -139,11 +139,11 @@ pub fn validate_devices(devices: &[Device]) -> Vec<DeviceIssue> {
     }
     // Check for two Modbus RTU devices opening the same serial port —
     // independent adapters cannot share a half-duplex UART without collisions.
-    let mut rtu_ports: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut rtu_ports: HashMap<String, Vec<&str>> = HashMap::new();
     for device in devices {
         if let ProtocolConfig::Modbus(cfg) = &device.config {
             if let crate::types::ModbusTransport::Rtu(rtu) = &cfg.transport {
-                let port = rtu.serial_device.trim();
+                let port = rtu.port_name();
                 if !port.is_empty() {
                     rtu_ports
                         .entry(port)
@@ -264,7 +264,7 @@ pub fn modbus_channel_issues(device: &str, channels: &[crate::ModbusChannel]) ->
                 message: format!("channel '{}': {reason}", ch.name),
             })
         };
-        if matches!(ch.name.as_str(), "_healthy" | "_poll_age_ms") {
+        if crate::ModbusDiagnostic::from_channel(&ch.name).is_some() {
             issue("name reserved for virtual Modbus diagnostics");
         }
         let register = matches!(ch.kind, HoldingRegister | InputRegister);

@@ -210,14 +210,15 @@ describe("confirmed Monitor controls", () => {
     fireEvent.click(await screen.findByRole("button", { name: "ack" }))
     expect(await screen.findByRole("alert")).toHaveProperty("textContent", expect.stringContaining("acknowledgment denied"))
     expect(screen.getByRole("button", { name: "ack" })).toBeTruthy()
-    expect(screen.queryByText("ackd")).toBeNull()
+    expect(screen.getByText("Active · awaiting ack")).toBeTruthy()
+    expect(screen.queryByText("Active · acknowledged")).toBeNull()
   })
 
   it("filters variables without removing the current scan status", async () => {
     mountMonitor()
     fireEvent.change(screen.getByRole("textbox", { name: "Search variables" }), { target: { value: "missing" } })
     expect(screen.getByText("No matching variables")).toBeTruthy()
-    expect(screen.getByText("scan #10")).toBeTruthy()
+    expect(screen.getByText(/#10$/).textContent).toBe("scan #10")
   })
 })
 

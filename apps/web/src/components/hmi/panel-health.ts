@@ -21,9 +21,8 @@ import { outputLatchMessage } from "@/lib/output-latch"
 
 import type { HmiRuntimeState } from "./host"
 
-/** Consecutive failed status polls (2 s cadence) before the panel calls
- *  the runtime unreachable. One miss is a network blip; two is a dead
- *  runtime — keeping the last state green forever is not an option. */
+/** Two failed display reads indicate lost communication. Local retries
+ *  wait two seconds even when multiple device conditions change. */
 export const COMMS_LOST_POLLS = 2
 
 export type PanelTone = "ok" | "idle" | "warn" | "alert"
@@ -145,6 +144,7 @@ export function derivePanelHealth(
 /** The slice of the edge runtime's /status the panel reads. The full
  *  shape is documented in docs/api.md (edge runtime table). */
 export type EdgeStatus = {
+  run_id?: string
   retain?: Pick<RetainStatus, "attention"> | null
   project?: string | null
   fault?: string | null
@@ -197,6 +197,7 @@ export function alarmsBlindReason(
 export function edgeRuntimeState(s: EdgeStatus): HmiRuntimeState {
   const latch = outputLatchMessage(s)
   return {
+    runId: s.run_id,
     running: !latch && s.fault == null && (s.mode == null || s.mode.kind === "running"),
     alarm: [s.fault, latch].filter(Boolean).join(". ") || null,
     retainProblem: s.retain?.attention ?? null,

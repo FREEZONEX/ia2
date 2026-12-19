@@ -319,6 +319,24 @@ impl ProtocolConfig {
     }
 }
 
+/// Read-only diagnostic inputs supplied by the Modbus driver. These names
+/// are reserved even when a device is still waiting for its first sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModbusDiagnostic {
+    Healthy,
+    PollAgeMs,
+}
+
+impl ModbusDiagnostic {
+    pub fn from_channel(name: &str) -> Option<Self> {
+        match name {
+            "_healthy" => Some(Self::Healthy),
+            "_poll_age_ms" => Some(Self::PollAgeMs),
+            _ => None,
+        }
+    }
+}
+
 /// Modbus device config. The transport is either TCP (host + port) or
 /// RTU (a serial port + line settings).
 ///
@@ -486,6 +504,28 @@ pub struct ModbusRtuParams {
     /// the master never actually drives the bus and every request times out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rs485: Option<ModbusRs485>,
+}
+
+impl ModbusRtuParams {
+    /// Key for exclusive port ownership, including projects authored on another OS.
+    /// The Windows async serial driver adds its own device prefix when reopening
+    /// the port. Pass it the bare COM name. Preserve case for all other paths.
+    pub fn port_name(&self) -> String {
+        let path = self.serial_device.trim();
+        let name = path
+            .strip_prefix(r"\\.\")
+            .or_else(|| path.strip_prefix(r"\\?\"))
+            .unwrap_or(path);
+        if let Some((prefix, number)) = name.split_at_checked(3) {
+            if prefix.eq_ignore_ascii_case("COM")
+                && !number.is_empty()
+                && number.bytes().all(|b| b.is_ascii_digit())
+            {
+                return name.to_ascii_uppercase();
+            }
+        }
+        path.to_owned()
+    }
 }
 
 /// Linux RS485 (`TIOCSRS485`) direction-control settings for an RTU port.

@@ -510,10 +510,18 @@ Use a tagged `transport` object. Legacy top-level TCP `host` and `port`
 are accepted together only when `transport` is absent. TCP port, poll
 interval, explicit timeout, RTU baud rate and `unhealthy_after_failures`
 must be positive. The effective poll interval has a floor of 5 ms for
-TCP and 10 ms for RTU. Zero disables `output_refresh_ms`. Use
-`slave_id` 1–247 for RTU and gateways. Direct TCP also accepts 0 and 255.
+TCP and 10 ms for RTU. A positive `output_refresh_ms` periodically
+clears output deduplication. The next scan must still submit a valid
+command. A delayed scan or a busy connection can shift the actual write.
+Zero disables periodic refresh. To require a minimum pause between
+requests, set `inter_frame_delay_ms`. Use `slave_id` 1–247 for RTU
+and gateways. Direct TCP also accepts 0 and 255.
 The RTU driver waits at least 3.5 character times through 19,200 baud and
 1.75 ms above that, or a longer `inter_frame_delay_ms` when configured.
+Each RTU device needs its own serial port. Project validation treats
+`COM21`, `com21`, `\\.\COM21` and `\\?\COM21` as the same port even when
+editing on another OS. On Windows the driver gets the bare `COM21` name.
+Unix paths retain their case.
 The IDE can save a Linux target's `transport.rs485` setting on Windows.
 A Windows host refuses to open a local port with this setting. A probe
 returns `ok: false` with the reason. Omit the setting for an adapter
@@ -1039,6 +1047,12 @@ It is absent with inherited scheduling. When a timer-driven macOS scan explicitl
 a time constraint, `timer.macos_budget_us` reports the computation
 budget verified at startup. With ordinary macOS time sharing an optional
 `timer.macos_precedence` reports verified relative thread importance.
+On Windows, `timer.windows_priority` reports the relative scan thread
+priority (1 or 2) verified at startup. It is absent when IA2 leaves
+scheduling unchanged or cannot verify the default. The value describes
+the scan thread setting, independent of dynamic OS priority boosts.
+For the device I/O and reconnect threads, inspect the host log and compare
+`device_health[].modbus.max_poll_gap_ms` with the configured poll period.
 The system can still miss a deadline.
 
 Only an output latch triggered by consecutive missed deadlines has
@@ -1390,11 +1404,21 @@ HTTP 429 when the scan command queue is full. Rejection happens before enqueuein
 Snapshots include `device_health: [{ name, healthy }]` and, on each mapped
 input variable, `input: { device, channel, stale }`. An unavailable device,
 failed input read, or mapping awaiting its first successful read makes that
-input stale. `value`/`bits` remain the VM's last value, **not a fresh field
-measurement**. Recovery clears `stale` only after a successful input read;
+input stale. An ordinary measurement keeps the last VM value, which
+may be its initializer or a restored value before the first read. Recovery clears `stale` only after a successful input read;
 recovering a link while paused is insufficient. Internal and output variables
 have no `input` field; this is not transitive provenance through PLC logic.
 Transport health does not claim a per-channel acquisition timestamp.
+
+Before a Modbus adapter has supplied its first complete image, every
+invocation loads the virtual inputs `_healthy` (BOOL) as false and
+`_poll_age_ms` (DINT) as 2147483647, even after RETAIN. They remain
+stale. A debug force or ST assignment can still override the loaded
+value. A narrower integer mapping saturates at its positive maximum.
+Use DINT and check both health and age against the application's limit.
+After a successful read, age tracks the time since the last complete poll.
+The configured consecutive-failure threshold can delay a change in
+`_healthy` even when an input is already stale.
 
 A Modbus PROGRAM invocation reads one published image per device and
 submits its output changes together. A poll publishes only when all
@@ -1411,8 +1435,21 @@ atomic at the slave.
 historical `last_error`. Poll durations can have fractional milliseconds.
 `poll_count` counts complete successful reads. Until the first one,
 `last_good_age_ms` is 0 and no successful read time is available.
-`poll_overruns` counts completed polls that missed the next deadline,
-including time queued behind a wire operation. RTT covers the read itself.
+After the second successful read, `max_poll_gap_ms` reports the longest
+interval between complete successful reads in this adapter's lifetime.
+It includes scheduling delays, writes and reconnections. During an
+outage use `last_good_age_ms` for the ongoing gap. A new run resets both.
+When startup fails, the row has `connected: false`, `poll_count: 0`
+and the original failure in `last_error`. The live adapter replaces that
+row on handoff. The initial connection worker retries pending devices
+after 1, 2, 4, 8, 16 and then 30 seconds between passes. The device's
+`reconnect_backoff_ms` applies to link loss after startup.
+`poll_overruns` counts successful polls that finished late, including
+time spent waiting to run or queued behind a wire operation. It does not
+count each skipped period. RTT covers the read itself. To check actual
+throughput, measure the change in `poll_count` over elapsed time. One
+poll can contain several requests. The actual rate depends on scheduling
+and device response time. Workers skip elapsed periods.
 The dispatcher checks for a due read between output runs and resumes
 the remaining addresses in order. An overlong read cycle allows up to
 one poll period for pending writes before the next read. An admitted

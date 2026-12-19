@@ -188,6 +188,11 @@ fn device_message(row: &DeviceHealth) -> String {
             return format!("Device '{name}' — {link}output unconfirmed ({error})");
         }
         if !bus.connected {
+            if bus.poll_count == 0 {
+                return format!(
+                    "Device '{name}' — Modbus startup failed before the first poll completed"
+                );
+            }
             return format!("Device '{name}' — Modbus disconnected");
         }
         if bus.consecutive_failures != 0 {

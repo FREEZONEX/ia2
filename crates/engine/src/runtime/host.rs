@@ -94,6 +94,7 @@ impl PreparedProgram {
             macos_budget_us: AtomicU32::new(0),
             macos_precedence: AtomicU32::new(0),
             linux_rt_priority: AtomicU32::new(0),
+            windows_priority: AtomicU32::new(0),
             max_scan_us: AtomicU64::new(0),
             snapshot_dropped: AtomicU64::new(0),
             device_reports: Arc::default(),
@@ -425,7 +426,16 @@ impl RunState {
                 DeviceHealth {
                     name: report.name.clone(),
                     cycle: None,
-                    modbus: device.and_then(|d| d.modbus_diagnostics()),
+                    // A failed connect or seed read has no adapter to query.
+                    // Keep the startup failure visible until a complete image arrives.
+                    modbus: device.and_then(|d| d.modbus_diagnostics()).or_else(|| {
+                        (!report.connected && report.protocol == "modbus").then(|| {
+                            iocore::ModbusDiagnostics {
+                                last_error: report.error.clone(),
+                                ..Default::default()
+                            }
+                        })
+                    }),
                     healthy: report.connected && device.is_some_and(|d| d.is_healthy()),
                 }
             })

@@ -507,6 +507,30 @@ input, textarea { font: inherit; }
 .ia2-readings tr { height: 40px; }
 .ia2-table tbody th { text-align: left; }
 .ia2-table tbody tr:hover { background: var(--secondary); }
+
+/* Keep the name beside its settings when there is room for both columns.
+   Allow the focused control to scroll clear of the pinned name. */
+.ia2-modbus-channels { container: modbus-channels / inline-size; }
+.ia2-channel-scroll .ia2-channel-tuning {
+  position: sticky;
+  inset-inline-start: 12px;
+  width: calc(100cqi - 24px);
+}
+@container modbus-channels (min-width: 420px) {
+  .ia2-channel-scroll { scroll-padding-inline-start: calc(10rem + 28px); }
+  .ia2-channel-scroll tr > :first-child:not([colspan]) {
+    position: sticky;
+    inset-inline-start: 0;
+    z-index: 1;
+    box-shadow: 1px 0 var(--border);
+  }
+  .ia2-channel-scroll td:first-child:not([colspan]) { background: var(--background); }
+  .ia2-channel-scroll tr:hover td:first-child:not([colspan]) { background: var(--secondary); }
+}
+/* Keep the register area visible while editing a protocol offset. */
+@container modbus-channels (min-width: 480px) {
+  .ia2-channel-scroll [data-channel-field="offset"] { scroll-margin-inline-start: 10rem; }
+}
 .ia2-diagram-grid {
   background-color: var(--background);
   background-image: radial-gradient(

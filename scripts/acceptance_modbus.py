@@ -1,6 +1,7 @@
 """Exercise IA2 hosts against an independent, loopback-only Modbus peer."""
 from contextlib import closing, contextmanager
 from http.client import HTTPConnection
+import json
 from pathlib import Path
 import socket
 from socketserver import StreamRequestHandler, ThreadingTCPServer
@@ -10,7 +11,7 @@ import sys
 import threading
 import time
 
-from ia2_local import isolated, private_home, requests, serving
+from ia2_local import isolated, prepare_browser, private_home, requests, serving
 
 PROBE = "/api/devices/loop/modbus-probe"
 ROOT = Path(__file__).resolve().parent.parent
@@ -66,6 +67,8 @@ class Station(ThreadingTCPServer):
             size = (n + 7) // 8
             return bytes([fc, size]) + bytes(size)
         if fc == 3:
+            if self.fault == "drop_read":
+                return None
             self.generation += 1
             values = [self.words.get(addr + i, self.generation) for i in range(n)]
             return struct.pack(f">BB{n}H", fc, 2 * n, *values)
@@ -76,6 +79,10 @@ class Station(ThreadingTCPServer):
             if addr == 7 and self.fault == "disconnect":
                 self.fault = None
                 return None
+            return pdu
+        if fc == 22:
+            or_mask, = struct.unpack(">H", pdu[5:])
+            self.words[addr] = (self.words[addr] & n) | (or_mask & ~n)
             return pdu
         assert fc == 16 and pdu[5] == n * 2
         values = struct.unpack(f">{n}H", pdu[6:])
@@ -218,6 +225,73 @@ def verify_scaling(host):
             until(round_trip, "small signal round trip")
             peer.words[1] = 65535
             until(lambda: peer.words.get(4) == 10000, "reversed scale clamp")
+
+
+def verify_initial_diagnostics(host):
+    """Hold the first read until ST has evaluated the unavailable image."""
+    body = """PROGRAM Main
+VAR
+    sample : UINT := 77;
+    busOk : BOOL := TRUE;
+    ageMs : DINT := 7;
+    narrow : INT := 5;
+    waiting : DINT;
+    incorrect : DINT;
+END_VAR
+IF sample = 77 THEN
+    waiting := waiting + 1;
+    IF busOk OR ageMs <> 2147483647 OR narrow <> 32767 THEN
+        incorrect := incorrect + 1;
+    END_IF;
+    narrow := 5;
+END_IF;
+END_PROGRAM
+"""
+    io = (mapping("sample") + mapping("busOk", "_healthy")
+          + mapping("ageMs", "_poll_age_ms") + mapping("narrow", "_poll_age_ms"))
+    with Station() as peer:
+        peer.fault = "drop_read"
+        peer.words[65535] = 1721
+        with running(host, peer.transport, channel("sample", 65535), body, io) as (call, status):
+            def observed(ready):
+                state = call(status)
+                snap = state.get("last_snapshot") if status == "/status" else call("/api/runtime/snapshot")
+                if not snap or not state.get("device_health"):
+                    return False
+                values = {v["name"]: v["bits"] for v in snap["vars"]}
+                if values["waiting"] < 4 or values["sample"] != (1721 if ready else 77):
+                    return False
+                assert values["incorrect"] == 0 and bool(values["busOk"]) == ready, values
+                dev = state["device_health"][0]
+                if dev["healthy"] != ready:
+                    return False
+                diag = dev["modbus"]
+                if ready:
+                    assert diag["connected"] and diag["poll_count"] > 0, diag
+                    assert values["ageMs"] < 2147483647, values
+                    assert values["narrow"] == min(values["ageMs"], 32767), values
+                else:
+                    assert not diag["connected"] and diag["poll_count"] == 0, diag
+                    assert "max_poll_gap_ms" not in diag, diag
+                    assert "FC03 link closed before the reply" in diag["last_error"], diag
+                    assert values["ageMs"] == 2147483647, values
+                stale = [v["input"]["stale"] for v in snap["vars"] if v.get("input")]
+                assert stale == [not ready] * 4, stale
+                return True
+
+            until(lambda: observed(False), "first poll unavailable")
+            assert peer.frames and peer.frames[0] == (1, struct.pack(">BHH", 3, 65535, 1))
+            alarms = "/alarms" if status == "/status" else "/api/runtime/alarms"
+
+            def startup_alarm(active):
+                return any(a["id"] == "__device/loop" and a["active"] == active
+                           and "startup failed" in a["message"] for a in call(alarms))
+
+            until(lambda: startup_alarm(True), "startup alarm")
+            peer.fault = None
+            until(lambda: observed(True), "first complete input image")
+            until(lambda: startup_alarm(False), "startup alarm return")
+            assert peer.connections >= 2
 
 
 def verify_recovery(host):
@@ -374,7 +448,10 @@ def verify_fairness(host):
                     assert 3 in wire[wire.index(6):len(wire) - wire[::-1].index(6)]
                 else:
                     until(lambda: peer.generation >= 3 * len(targets), "overloaded read cycles")
-                assert call(status)["device_health"][0]["modbus"]["poll_overruns"] > 0
+                # The gap includes time spent behind the slow write or
+                # reading twelve spans, even if individual reads are fast.
+                diag = call(status)["device_health"][0]["modbus"]
+                assert diag["poll_overruns"] > 0 and diag["max_poll_gap_ms"] >= 30, diag
 
 
 def verify_schedule(server):
@@ -401,6 +478,28 @@ END_PROGRAM
         call("/api/stop", {})
 
 
+def verify_rtu_port_ownership(server):
+    """Validate offline, even on a host without COM ports. Do not start the project."""
+    with isolated(server) as (addr, env), closing(HTTPConnection(addr, timeout=10)) as conn:
+        def rtu(port):
+            return f"kind='rtu'\nserial_device='{port}'\nbaud_rate=19200"
+
+        path = project(Path(env["HOME"]), rtu("COM21"), channel("sample", 0), "PROGRAM Main END_PROGRAM\n")
+        template = (path / "devices/loop.toml").read_text()
+        for name, port in [("alias", r"\\.\com21"), ("other", "COM22"),
+                           ("upper", "/dev/ttyUSB0"), ("lower", "/dev/ttyusb0")]:
+            device = template.replace('name="loop"', f'name="{name}"').replace(rtu("COM21"), rtu(port))
+            (path / f"devices/{name}.toml").write_text(device)
+        call = requests(conn)
+        call("/api/projects/open", {"path": str(path)})
+        errors = call("/api/project/validate", {})
+        assert len(errors) == 2, errors
+        for owner in ("loop", "alias"):
+            assert any(e["code"] == "device-validate"
+                       and f"device '{owner}': serial port 'COM21'" in e["message"] for e in errors), errors
+        assert not call("/api/runtime/status")["running"]
+
+
 def verify_probe(server, web):
     with Station() as peer, isolated(server, web) as (addr, env), closing(HTTPConnection(addr, timeout=10)) as c:
         source = "PROGRAM Main\nVAR total : DINT; END_VAR\ntotal := total + 1;\nEND_PROGRAM\n"
@@ -423,6 +522,119 @@ def verify_probe(server, web):
                            check=True, timeout=60)
             assert (255, bytes.fromhex("03001e0002")) in peer.frames
             assert all(p[0] in (1, 3) for _, p in peer.frames)
+
+
+def verify_channel_edits(server, edge, web):
+    """Run the same browser-edited device file on both hosts without hand edits."""
+    body = """PROGRAM Main
+VAR
+    flowIn, flowOut, tempIn, tempOut : REAL;
+    flagIn, maskOut : BOOL;
+END_VAR
+flowOut := flowIn;
+tempOut := tempIn;
+maskOut := flagIn;
+END_PROGRAM
+"""
+    inputs = {"flowIn": 10, "tempIn": 65535, "flagIn": 20}
+    outputs = {"flowOut": 1002, "tempOut": 1010, "maskOut": 1012}
+    channels = "".join(channel(k, v) for k, v in inputs.items())
+    channels += "".join(channel(k, v, "write") for k, v in outputs.items())
+    links = "".join(mapping(k) for k in inputs) + "".join(mapping(k, direction="output") for k in outputs)
+
+    with Station() as peer, isolated(server, web) as (addr, env), closing(HTTPConnection(addr, timeout=10)) as c:
+        home = Path(env["HOME"])
+        path = project(home, peer.transport, channels, body, links, poll=25, extra="max_span_gap=0")
+        call = requests(c)
+        call("/api/projects/open", {"path": str(path)})
+        unit = 0 if env.get("IA2_WINDOWS_BROWSER") == "msedge" else 255
+        subprocess.run(["node", "apps/web/scripts/check-modbus-tuning.mjs", str(unit)],
+                       env=dict(env, SRV="http://" + addr), cwd=ROOT, check=True, timeout=60)
+        assert not peer.frames and not call("/api/project/validate", {})
+        device = path / "devices/loop.toml"
+        saved = device.read_bytes()
+
+        def exercise():
+            start = len(peer.frames)
+            # Two reversed scale endpoints, an interior value, clamping, and
+            # one step larger than the configured 0.125 engineering deadband.
+            for raw, scaled, flag, bits in [(0, 10000, False, 0xc12e1234), (12500, 3750, True, 0x409c5678),
+                                            (20000, 0, False, 0xc3800400), (32000, 0, True, 0x41220000),
+                                            (19950, 25, False, 0xc0180000)]:
+                a, b, c, d = bits.to_bytes(4, "big")
+                peer.words.update({10: raw, 20: 0x0fd6 | (flag << 15), 65534: d << 8 | c, 65535: b << 8 | a})
+                # DCBA in, BADC out. FC22 must preserve every bit except bit 5.
+                expected = [scaled, b << 8 | a, d << 8 | c, 0xb59a | (flag << 5)]
+                until(lambda: [peer.words.get(i) for i in (1002, 1010, 1011, 1012)] == expected,
+                      f"edited channels, input {raw}, expected registers {expected}")
+            assert {pdu[0] for _, pdu in peer.frames[start:]} == {3, 6, 16, 22}
+            assert all(u == unit for u, _ in peer.frames)
+
+        def check_stop():
+            # 12.5 engineering units over -12.5..87.5 must write 2500 raw.
+            writes = [pdu for _, pdu in peer.frames if pdu[0] != 3]
+            assert writes[-1] == struct.pack(">BHH", 6, 1002, 2500), writes[-1].hex()
+            assert peer.words[1002] == 2500
+
+        peer.words[1012] = 0xb59a
+        run = call("/api/run", {})
+        exercise()
+        call("/api/stop", {})
+
+        def stopped():
+            state = call("/api/runtime/status")
+            report = state.get("teardown")
+            if not report or report["pending"]:
+                return False
+            assert state["run_id"] == run["run_id"] and not report.get("error"), report
+            return report["failsafe_status"]["acknowledged"] == ["loop"]
+
+        until(stopped, "edited device stop acknowledgement")
+        check_stop()
+        peer.frames.clear()
+        peer.words.clear()
+        peer.words[1012] = 0xb59a
+        with serving([edge, "--project-dir", path, "--state-dir", home / "state"], env):
+            exercise()
+        check_stop()
+        assert not peer.errors and device.read_bytes() == saved
+        print("Verified cancelled access edits and FC06 stop value 2500 on both hosts.")
+        print(f"Modbus unit {unit} passed on both hosts (browser edits, scaling, byte order, masked writes)")
+
+
+def verify_alarm_ui(edge, web):
+    """Drive the edge HMI from an FC03 reading, including return before ACK."""
+    with private_home() as (home, env):
+        class Levels(Station):
+            def reply(self, pdu):
+                assert pdu == bytes.fromhex("03ffff0001")
+                self.words[65535] = 5 if (home / "returned").exists() else 90
+                return super().reply(pdu)
+
+        with Levels() as peer:
+            path = project(home, peer.transport, channel("sensor", 65535),
+                           "PROGRAM Main\nVAR sensor : UINT; measured : DINT; END_VAR\n"
+                           "measured := sensor;\nEND_PROGRAM\n", mapping("sensor"), poll=25)
+            (path / "alarms.toml").write_text("".join(
+                f'[[alarms]]\nid="level{i}"\nvariable="measured"\ncondition="gt"\n'
+                f'limit={10*i}.0\nseverity="high"\nmessage="Level above {10*i} percent"\n'
+                for i in range(1, 6)))
+            table = dict(type="alarmlist", id="current", x=16, y=16, w=340, h=214, max_rows=2)
+            doc = dict(version=1, level=2, title="Levels", grid=dict(w=390, h=270, snap=8),
+                       root=dict(type="group", id="plate", layout="absolute", children=[table]))
+            (path / "hmi").mkdir()
+            (path / "hmi/level.hmi.json").write_text(json.dumps(doc))
+            cmd = [edge, "--project-dir", path, "--state-dir", home / "state", "--static-dir", web]
+            with serving(cmd, env) as (addr, _), closing(HTTPConnection(addr, timeout=10)) as client:
+                call = requests(client)
+                until(lambda: sum(a["active"] for a in call("/alarms")) == 5, "five active alarms")
+                prepare_browser(env)
+                env["SRV"] = "http://" + addr
+                subprocess.run(["node", "apps/web/scripts/check-modbus-alarms.mjs"],
+                               env=env, cwd=ROOT, check=True, timeout=80)
+                states = call("/alarms")
+                assert all(a["acked"] and not a["active"] for a in states), states
+                assert sorted(a["count"] for a in states) == [0, 1, 1, 1, 1, 1], states
 
 
 def verify_demo(server):
@@ -517,7 +729,11 @@ if __name__ == "__main__":
         raise RuntimeError("run without Python -O")
     server, edge, *web = [Path(arg).resolve(strict=True) for arg in sys.argv[1:]]
     verify_demo(server)
+    verify_rtu_port_ownership(server)
     verify_probe(server, web[0] if web else None)
+    if web:
+        verify_channel_edits(server, edge, web[0])
+        verify_alarm_ui(edge, web[0])
     verify_schedule(server)
     if sys.platform == "linux":
         for rate in (9600, 115200):
@@ -526,6 +742,7 @@ if __name__ == "__main__":
         verify_tcp_addresses(binary)
         verify_images(binary)
         verify_scaling(binary)
+        verify_initial_diagnostics(binary)
         verify_recovery(binary)
         verify_late_write(binary)
         verify_fairness(binary)
