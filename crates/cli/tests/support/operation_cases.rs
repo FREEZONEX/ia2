@@ -243,8 +243,11 @@ fn operation_api_preserves_versions_across_rejection_handoff_start_and_stop() {
     let server = spawn_server(tmp.path());
     server.open_project(&project);
     let scenario = project.join("scenarios/idle_interlocks.toml");
-    let cs_path = env!("CARGO_BIN_EXE_cs");
-    let scenario_result = cs(&server.base)
+    // The suite may be running against an unpacked release. Run its
+    // simulator too, even when a separate development build exists.
+    let mut agent = cs(&server.base);
+    let simulator = agent.get_program().to_owned();
+    let scenario_result = agent
         .args([
             "--project",
             "operation_smoke",
@@ -253,7 +256,9 @@ fn operation_api_preserves_versions_across_rejection_handoff_start_and_stop() {
             "--label",
             "operation fixture scenario",
             "--",
-            cs_path,
+        ])
+        .arg(simulator)
+        .args([
             "--server",
             &server.base,
             "--project",
