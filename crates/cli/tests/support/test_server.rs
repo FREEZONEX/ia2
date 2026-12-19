@@ -188,6 +188,21 @@ pub fn start(
     let record = logs.join("launch.txt");
     fs::write(&record, format!("{context}\n")).map_err(|e| e.to_string())?;
 
+    let launch_error = |e: io::Error| {
+        let message = format!(
+            "server binary could not be executed: {e}; build -p server in the same target/profile\n{context}"
+        );
+        let _ = fs::write(&record, &message);
+        message
+    };
+    // Some Linux translation layers start a helper that exits with 127
+    // for a missing binary. Keep that distinct from an early server exit.
+    // Leave PATH lookups and Windows executable suffixes to the OS.
+    #[cfg(unix)]
+    if program.is_absolute() {
+        fs::metadata(&program).map_err(launch_error)?;
+    }
+
     let (out_pipe, out_writer) = log_pipe().map_err(|e| format!("creating stdout pipe: {e}"))?;
     let (err_pipe, err_writer) = log_pipe().map_err(|e| format!("creating stderr pipe: {e}"))?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -196,22 +211,12 @@ pub fn start(
         command.process_group(0);
     }
     let deadline = Instant::now() + timeout;
-    let child = match command
+    let child = command
         .stdin(Stdio::null())
         .stdout(out_writer)
         .stderr(err_writer)
         .spawn()
-    {
-        Ok(child) => child,
-        Err(e) => {
-            let cause = format!(
-                "server binary could not be executed: {e}; build -p server in the same target/profile"
-            );
-            let message = format!("{cause}\n{context}");
-            let _ = fs::write(record, &message);
-            return Err(message);
-        }
-    };
+        .map_err(launch_error)?;
     // Drop the Command's copies of the writers so the readers can see EOF.
     drop(command);
     let (bound_tx, bound_rx) = mpsc::channel();

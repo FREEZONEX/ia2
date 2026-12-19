@@ -660,7 +660,9 @@ fn raw_request(
     let mut buf = [0u8; 4096];
     loop {
         match stream.read(&mut buf) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => panic!("reading the HTTP response after {} bytes: {e}", raw.len()),
             Ok(n) => {
                 raw.extend_from_slice(&buf[..n]);
                 // A WebSocket upgrade keeps the socket open: the head is the answer.
