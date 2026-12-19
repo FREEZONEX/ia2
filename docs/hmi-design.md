@@ -531,8 +531,12 @@ The standalone header and all alarm bars on the same panel share one
 status read at a time. Both the IDE and standalone panel poll local
 status every two seconds while idle. A device problem appearing, changing
 or clearing in a snapshot triggers an earlier read. The panel coalesces
-changes within 200 ms of the previous read starting. It discards a reply
-superseded by a new condition or a connection change. A snapshot cannot
+changes within 200 ms of the previous read starting. A short fault can
+appear in status between two healthy snapshots. If the device problems
+reported by status change and disagree with the latest snapshot, the
+panel requests one early recheck under the same 200 ms limit. A persistent
+disagreement alone does not increase the polling rate. The panel discards
+a reply superseded by a new condition or a connection change. A snapshot cannot
 confirm delivery of a write. Each operator action still checks fresh status.
 After a failed read the panel waits two seconds to retry. Two consecutive
 failures show `COMMS LOST`. The display can miss transitions between samples.

@@ -603,18 +603,24 @@ END_PROGRAM
 
 
 def verify_alarm_ui(edge, web):
-    """Drive the edge HMI from an FC03 reading, including return before ACK."""
+    """Drive status recovery and alarm paging from the same FC03 register."""
     with private_home() as (home, env):
+        pause = home / "pause-reads"
+
         class Levels(Station):
             def reply(self, pdu):
                 assert pdu == bytes.fromhex("03ffff0001")
+                if pause.exists():
+                    return bytes([0x83, 4])
                 self.words[65535] = 5 if (home / "returned").exists() else 90
                 return super().reply(pdu)
 
         with Levels() as peer:
             path = project(home, peer.transport, channel("sensor", 65535),
                            "PROGRAM Main\nVAR sensor : UINT; measured : DINT; END_VAR\n"
-                           "measured := sensor;\nEND_PROGRAM\n", mapping("sensor"), poll=25)
+                           "measured := sensor;\nEND_PROGRAM\n", mapping("sensor"), poll=25,
+                           # Show stale inputs without adding a device alarm to the five levels.
+                           extra="unhealthy_after_failures=4000")
             (path / "alarms.toml").write_text("".join(
                 f'[[alarms]]\nid="level{i}"\nvariable="measured"\ncondition="gt"\n'
                 f'limit={10*i}.0\nseverity="high"\nmessage="Level above {10*i} percent"\n'
@@ -628,6 +634,9 @@ def verify_alarm_ui(edge, web):
             with serving(cmd, env) as (addr, _), closing(HTTPConnection(addr, timeout=10)) as client:
                 call = requests(client)
                 until(lambda: sum(a["active"] for a in call("/alarms")) == 5, "five active alarms")
+                pause.touch(exist_ok=False)
+                until(lambda: call("/status")["device_health"][0]["modbus"]["consecutive_failures"],
+                      "a failed read before the first panel request")
                 prepare_browser(env)
                 env["SRV"] = "http://" + addr
                 subprocess.run(["node", "apps/web/scripts/check-modbus-alarms.mjs"],

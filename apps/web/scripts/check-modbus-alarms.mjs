@@ -1,6 +1,6 @@
 // The peer in acceptance_modbus.py changes the actual FC03 response on return.
 import assert from 'node:assert/strict'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, unlink, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { deferred, launchBrowser } from './acceptance-browser.mjs'
 
@@ -65,7 +65,23 @@ try {
     await pane.getByText(range, { exact: true }).waitFor()
   }
 
-  await page.goto(origin + '/hmi/level')
+  // Hold the live stream so this fault is visible only to status. A
+  // second read must confirm recovery before the normal two-second poll.
+  const status = r => r.url() === origin + '/status?view=panel'
+  const fault = page.getByTitle('Check I/O · loop (Inputs stale)', { exact: true })
+  const [first] = await Promise.all([
+    page.waitForResponse(status),
+    page.goto(origin + '/hmi/level', { waitUntil: 'commit' }),
+  ])
+  const [recovered] = await Promise.all([
+    page.waitForResponse(status, { timeout: 1500 }),
+    unlink(join(home, 'pause-reads')),
+    fault.waitFor(),
+  ])
+  assert.ok((await first.json()).device_health[0].modbus.consecutive_failures)
+  assert.equal((await recovered.json()).device_health[0].modbus.consecutive_failures, 0)
+  await fault.waitFor({ state: 'hidden' })
+  console.log('Modbus HMI recovered after FC03 exception without a snapshot')
   await pane.getByText('Loading alarms…', { exact: true }).waitFor()
   firstPoll.resolve()
   await rows.first().waitFor()

@@ -48,6 +48,14 @@ function watch(host: HmiHost) {
         return
       }
       liveFeedStore.setScanPeriodMs(state.scanPeriodMs, generation)
+      // A brief fault can appear only in status, between two healthy
+      // snapshots. Recheck a new disagreement once, even if the next
+      // snapshot is unchanged. A persistent mismatch keeps the idle rate.
+      if (!host.alarmSummaryOnly) {
+        const reported = JSON.stringify(state.unhealthyDevices ?? [])
+        changed = reported !== snapshotProblems
+          && reported !== JSON.stringify(reading.state?.unhealthyDevices ?? [])
+      }
       publish({ state, failedPolls: 0 })
     } catch {
       if (disposed || generation !== liveFeedStore.getGeneration()) return
@@ -64,13 +72,13 @@ function watch(host: HmiHost) {
   function problems() {
     return JSON.stringify(deviceProblems(liveFeedStore.getSnapshot()?.device_health))
   }
-  let previous = problems()
+  let snapshotProblems = problems()
   let observedGeneration = liveFeedStore.getGeneration()
   function observe() {
     const next = problems()
     const current = liveFeedStore.getGeneration()
-    if (previous === next && observedGeneration === current) return
-    previous = next
+    if (snapshotProblems === next && observedGeneration === current) return
+    snapshotProblems = next
     if (observedGeneration !== current) {
       observedGeneration = current
       publish({ state: null, failedPolls: reading.failedPolls })
