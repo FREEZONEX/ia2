@@ -1,8 +1,10 @@
 """Compare the frozen watchdog window with actual writes to a loopback slave."""
+import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http.client import HTTPConnection
+import json
 from pathlib import Path
 import socket
 import struct
@@ -82,16 +84,50 @@ def record(listener):
     return words, resets
 
 
-def verify(binary, *, edge):
+def check_trace(path, pid, window, started):
+    """Match the diagnostic writer to the same five scans seen over HTTP."""
+    records = [json.loads(line) for line in path.read_bytes().splitlines()]
+    header, end = records[0], records[-1]
+    if header["kind"] != "start" or header["pid"] != pid or not header["tid"]:
+        raise RuntimeError(("unexpected scan process or thread", header))
+    rows = [r for r in records if r["kind"] == "miss"]
+    if (end["kind"] != "end" or end["written"] != len(rows)
+            or end["dropped"] or end["marker_errors"]):
+        raise RuntimeError(("incomplete scan trace", end))
+    if sys.platform == "win32":
+        # CPython's Windows performance counter also uses QPC, in nanoseconds.
+        if (header["clock"] != "QueryPerformanceCounter" or header["marker_enabled"]
+                or not started <= end["mono_ns"] <= time.perf_counter_ns()):
+            raise RuntimeError(("wrong Windows clock or epoch", header, end))
+    actual = {}
+    for total, row in enumerate(rows, 1):
+        if (row["total"] != total or row["pid"] != pid or row["tid"] != header["tid"]
+                or row["scan"] in actual or row["end_ns"] > end["mono_ns"]
+                or row["deadline_ns"] != row["due_ns"] + 50_000_000
+                or row["late_ns"] != row["end_ns"] - row["deadline_ns"]):
+            raise RuntimeError(("inconsistent scan trace", row))
+        actual[row["scan"]] = (row["start_delay_ns"], row["body_ns"])
+    for miss in window:
+        expected = (miss["start_delay_ns"], miss["duration_ns"])
+        if actual.get(miss["scan_count"]) != expected:
+            raise RuntimeError(("trace differs from watchdog", miss, actual))
+    print(f'{header["clock"]} trace matched all five watchdog scans and closed without drops.')
+
+
+def verify(binary, *, edge, trace=False):
     with private_home() as (home, env), socket.socket() as listener, ThreadPoolExecutor(1) as pool:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
         listener.settimeout(8)
         project = fixture(home, listener.getsockname()[1])
+        capture = home / "scan.jsonl"
+        if trace:
+            env["IA2_SCAN_TRACE_JSONL"] = str(capture)
         prefix = "" if edge else "/api/runtime"
         command = [binary]
         if edge:
             command.extend(["--project-dir", project, "--state-dir", home / "state"])
+        started = time.perf_counter_ns()
         with (serving(command, env) as (addr, proc), closing(HTTPConnection(addr, timeout=6)) as conn):
             peer = pool.submit(record, listener)
             request = requests(conn)
@@ -127,10 +163,17 @@ def verify(binary, *, edge):
             raise RuntimeError(("expected one reset at latch and one at shutdown per channel", resets))
         if not words or max(words) != fifth - 1:
             raise RuntimeError(("unexpected last normal write", fifth, words))
+        if trace:
+            check_trace(capture, proc.pid, misses, started)
         print(f"{binary.name} published through scan {fifth - 1}, withheld scan {fifth}, "
               f"and reset all {CHANNELS} registers twice.")
 
 
 if __name__ == "__main__":
-    verify(Path(sys.argv[1]).resolve(), edge=False)
-    verify(Path(sys.argv[2]).resolve(), edge=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("server", type=Path)
+    parser.add_argument("runtime", type=Path)
+    parser.add_argument("--trace", action="store_true", help="check a scan-trace runtime build")
+    args = parser.parse_args()
+    verify(args.server.resolve(), edge=False)
+    verify(args.runtime.resolve(), edge=True, trace=args.trace)

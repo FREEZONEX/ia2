@@ -1,7 +1,7 @@
 //! Opt-in, bounded scan diagnostics. No formatting or filesystem I/O on the
 //! scan thread. This is experimental instrumentation, not a realtime claim.
 #![cfg_attr(
-    not(any(target_os = "linux", target_os = "macos")),
+    not(any(target_os = "linux", target_os = "macos", windows)),
     allow(dead_code, unused_imports)
 )]
 use serde::Serialize;
@@ -14,11 +14,58 @@ use std::time::{Duration, Instant};
 
 const CAPACITY: usize = 4096;
 
-// Match Rust Instant. Darwin uptime excludes time asleep.
-#[cfg(target_os = "macos")]
-const CLOCK: (libc::clockid_t, &str) = (libc::CLOCK_UPTIME_RAW, "CLOCK_UPTIME_RAW");
-#[cfg(not(target_os = "macos"))]
-const CLOCK: (libc::clockid_t, &str) = (libc::CLOCK_MONOTONIC, "CLOCK_MONOTONIC");
+// Align Instant with the OS clock once, before the first scan. The writer
+// can then timestamp each phase without another system call on the scan path.
+#[cfg(unix)]
+mod source {
+    use std::io;
+
+    // Darwin uptime, like Instant, excludes time asleep.
+    #[cfg(target_os = "macos")]
+    const CLOCK: (libc::clockid_t, &str) = (libc::CLOCK_UPTIME_RAW, "CLOCK_UPTIME_RAW");
+    #[cfg(not(target_os = "macos"))]
+    const CLOCK: (libc::clockid_t, &str) = (libc::CLOCK_MONOTONIC, "CLOCK_MONOTONIC");
+    pub(super) const NAME: &str = CLOCK.1;
+
+    pub(super) fn now_ns() -> io::Result<u64> {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: clock_gettime writes a valid timespec through this pointer.
+        if unsafe { libc::clock_gettime(CLOCK.0, &mut ts) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64)
+    }
+}
+
+#[cfg(windows)]
+mod source {
+    use std::io;
+    use windows_sys::Win32::System::Performance::{
+        QueryPerformanceCounter, QueryPerformanceFrequency,
+    };
+
+    pub(super) const NAME: &str = "QueryPerformanceCounter";
+
+    pub(super) fn now_ns() -> io::Result<u64> {
+        let (mut hz, mut ticks) = (0, 0);
+        // SAFETY: both calls synchronously fill a caller-owned LARGE_INTEGER.
+        if unsafe {
+            QueryPerformanceFrequency(&mut hz) == 0 || QueryPerformanceCounter(&mut ticks) == 0
+        } {
+            return Err(io::Error::last_os_error());
+        }
+        if hz <= 0 || ticks < 0 {
+            return Err(io::Error::other("invalid Windows performance counter"));
+        }
+        // QPC frequency is machine-specific. Scale in u128 so long uptimes
+        // cannot overflow the intermediate product or lose low bits to f64.
+        u64::try_from(ticks as u128 * 1_000_000_000 / hz as u128)
+            .map_err(|_| io::Error::other("Windows performance counter overflow"))
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Miss {
@@ -37,21 +84,15 @@ struct Clock {
     uncertainty_ns: u64,
 }
 impl Clock {
+    #[cfg(any(unix, windows))]
     fn capture() -> io::Result<Self> {
         let before = Instant::now();
-        // SAFETY: clock_gettime writes a valid timespec through this pointer.
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        if unsafe { libc::clock_gettime(CLOCK.0, &mut ts) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let mono_ns = source::now_ns()?;
         let after = Instant::now();
         let width = after.duration_since(before);
         Ok(Self {
             anchor: before + width / 2,
-            mono_ns: ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64,
+            mono_ns,
             uncertainty_ns: width.as_nanos() as u64,
         })
     }
@@ -156,19 +197,22 @@ impl Recorder {
         let Some(path) = std::env::var_os("IA2_SCAN_TRACE_JSONL") else {
             return Self::disabled();
         };
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             let _ = (path, instances, completion);
             tracing::warn!(
-                "scan diagnostics require Linux or macOS; no diagnostic capture started"
+                "scan diagnostics require Linux, macOS or Windows; no diagnostic capture started"
             );
             Self::disabled()
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             #[cfg(target_os = "linux")]
             // SAFETY: gettid takes no pointers and has no side effects.
             let tid = unsafe { libc::syscall(libc::SYS_gettid) } as u64;
+            #[cfg(windows)]
+            // SAFETY: returns the calling scan thread's ID without taking pointers.
+            let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }.into();
             #[cfg(target_os = "macos")]
             let tid = {
                 let mut tid = 0;
@@ -181,7 +225,7 @@ impl Recorder {
             };
             #[cfg(target_os = "linux")]
             let marker = std::env::var_os("IA2_SCAN_TRACE_MARKER");
-            #[cfg(target_os = "macos")]
+            #[cfg(not(target_os = "linux"))]
             let marker: Option<std::ffi::OsString> = None;
             match Self::open(
                 Path::new(&path),
@@ -210,7 +254,7 @@ impl Recorder {
             }
         }
     }
-    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    #[cfg(any(unix, windows))]
     fn open(
         path: &Path,
         marker: Option<&Path>,
@@ -257,7 +301,7 @@ impl Recorder {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(unix, windows))]
 fn write_records(
     log: File,
     mut marker: Option<File>,
@@ -269,8 +313,9 @@ fn write_records(
 ) -> io::Result<()> {
     let mut log = io::BufWriter::new(log);
     let header = serde_json::json!({"schema":"ia2.scan.v1", "kind":"start", "pid":std::process::id(),
-        "tid":tid, "clock":CLOCK.1, "clock_uncertainty_ns":clock.uncertainty_ns,
-        "units":names, "queue_capacity":CAPACITY, "marker_enabled":marker.is_some(), "marker_path":std::env::var("IA2_SCAN_TRACE_MARKER").ok()});
+        "tid":tid, "clock":source::NAME, "clock_uncertainty_ns":clock.uncertainty_ns,
+        "units":names, "queue_capacity":CAPACITY, "marker_enabled":marker.is_some(),
+        "marker_path":marker.as_ref().and_then(|_| std::env::var("IA2_SCAN_TRACE_MARKER").ok())});
     writeln!(log, "{header}")?;
     log.flush()?;
     let (mut written, mut marker_errors) = (0u64, 0u64);

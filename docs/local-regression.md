@@ -117,6 +117,7 @@ The watchdog check runs a 50 ms task on each host and injects five
 registers. Its last ordinary value must identify the fourth miss. Every
 address must receive a zero at inhibition and again at shutdown. Repeat
 with `python3 -B scripts/acceptance_watchdog.py target/release/server target/release/ia2-runtime`.
+
 Both hosts also run with an undrained console pipe. The check fills the
 logging queue with 288 zero-duration injections, verifies visible loss,
 trips the watchdog and confirms the simulated coil returns to zero before
@@ -140,6 +141,29 @@ check. Prepare dependencies separately for these suites as well. Cargo
 runs offline using the selected checkout's target directory by default.
 Use separate target directories and checkouts for concurrent runs.
 `RUST_TEST_THREADS` can limit test concurrency and appears in the report.
+
+### Scan trace
+
+To check the optional recorder on Windows, build a separate diagnostic
+runtime in a fresh target directory. From the repository root in PowerShell,
+run the following commands with a native Windows Rust toolchain and Python 3.11+.
+
+```powershell
+cargo build --locked --target-dir target/diagnostics -p server
+if ($LASTEXITCODE) { throw "IDE build failed" }
+cargo build --locked --target-dir target/diagnostics -p ia2-runtime --features scan-trace
+if ($LASTEXITCODE) { throw "Diagnostic build failed" }
+python -B -X utf8 scripts/acceptance_watchdog.py target/diagnostics/debug/server.exe target/diagnostics/debug/ia2-runtime.exe --trace
+if ($LASTEXITCODE) { throw "Watchdog trace check failed" }
+```
+
+The check matches all five missed scans from the standalone runtime's
+watchdog window with the JSONL records, including the start delays and
+execution times. It checks the scan thread ID, the final loss counters
+and, on Windows, the clock against Python's performance counter. The
+loopback station still checks all 256 output registers on both hosts.
+On macOS and Linux use the same commands without the PowerShell checks
+or `.exe` suffixes. Keep diagnostic builds separate from distribution files.
 
 ### Two clocks for the same scenario
 

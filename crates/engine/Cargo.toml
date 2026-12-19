@@ -7,10 +7,15 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-scan-trace = ["dep:libc"]
+scan-trace = ["dep:libc", "dep:windows-sys"]
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = ["Win32_System_Performance", "Win32_System_Threading"] }
 
 [dependencies]
-libc = { version = "0.2", optional = true }
 ia2-st = { path = "../st" }
 
 tokio.workspace = true

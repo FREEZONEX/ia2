@@ -1124,8 +1124,9 @@ Use `python3 -B scripts/soak-edge.py --period-ms 2 --scans 10000
 --macos-budget-us 500` with a release build to check it without devices.
 Omit the budget to exercise the default timer.
 
-The optional `scan-trace` feature on `ia2-runtime` enables a Linux or macOS
-diagnostic recorder. It remains inactive unless `IA2_SCAN_TRACE_JSONL` names a new file.
+The optional `scan-trace` feature on `ia2-runtime` enables a diagnostic
+recorder on Linux, macOS and Windows. Release archives omit this feature.
+Recording remains inactive unless `IA2_SCAN_TRACE_JSONL` names a new file.
 On Linux `IA2_SCAN_TRACE_MARKER` may name a pre-created private tracefs instance's
 `trace_marker`. It is opened in nonblocking mode. A failed open disables
 the capture, and an incomplete write increments `marker_errors`.
@@ -1145,6 +1146,12 @@ the unchanged production binary or infer a realtime guarantee from average scan
 throughput. On Linux correlate the payload's CLOCK_MONOTONIC timestamps and scan TID
 with the same-clock scheduler/IRQ stream. The writer emits markers later.
 On macOS the clock is CLOCK_UPTIME_RAW and tracefs markers are unavailable.
+On Windows the header identifies `QueryPerformanceCounter`. Timestamps use
+the performance counter's origin, converted to nanoseconds with the local
+counter frequency. The `tid` is the Windows thread ID of the scan worker.
+To compare against another trace, use the same machine, boot and clock.
+The values do not represent UTC. Windows ignores `IA2_SCAN_TRACE_MARKER`.
+For a device-free check, [compare the trace with the watchdog window](local-regression.md#scan-trace).
 Only enable on hardware after a device-free Linux check and a measured overhead
 pilot. A native Mac build does not validate Linux tracefs or serve as an edge
 binary. Disable tracing and restore the original service environment/build at
