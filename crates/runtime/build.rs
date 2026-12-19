@@ -16,6 +16,9 @@
 //! changed value always re-runs this script.
 use std::process::Command;
 
+#[path = "../macos_link.rs"]
+mod macos_link;
+
 fn probe(cmd: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(cmd).args(args).output().ok()?;
     if !out.status.success() {
@@ -26,6 +29,8 @@ fn probe(cmd: &str, args: &[&str]) -> Option<String> {
 }
 
 fn main() {
+    macos_link::configure();
+
     // A build that cannot see a git tree (a source tarball, or a checkout
     // mounted into a container without its .git) gets `unknown` unless the
     // build system passes the commit in.

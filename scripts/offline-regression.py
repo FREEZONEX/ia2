@@ -18,6 +18,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
+MACOS_RELEASE_CONFIG = ("--config", ".cargo/macos-release.toml") if sys.platform == "darwin" else ()
 STEPS = {
     "adaptation": ("./scripts/check-agent-adaptation.sh",),
     "runner-tests": ("python3", "-B", "scripts/test-offline-regression.py"),
@@ -30,7 +31,8 @@ STEPS = {
     "cli-sim": ("cargo", "test", "--locked", "-p", "ia2-cli", "--test", "sim_e2e"),
     # Wire types live in both libraries and the server binary.
     "web-types": ("cargo", "test", "--locked", "--workspace", "--lib", "--bins", "export_bindings_"),
-    "release": ("cargo", "build", "--locked", "--release", "-p", "server", "-p", "ia2-cli",
+    "release": ("cargo", "build", "--locked", "--release", *MACOS_RELEASE_CONFIG,
+                "-p", "server", "-p", "ia2-cli",
                 "-p", "ia2-runtime", "-p", "lsp-launcher"),
     "native-acceptance": ("python3", "-B", "scripts/ia2_local.py", "release"),
     "native-browser": ("python3", "-B", "scripts/ia2_local.py", "release", "--web"),
