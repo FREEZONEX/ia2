@@ -1,5 +1,9 @@
+use std::cell::RefCell;
+use std::io::{BufRead, BufReader, Read};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{copy_dir, cs, repo_root, spawn_server, TestServer};
@@ -11,19 +15,80 @@ fn id(n: u32) -> String {
     format!("a0000000-0000-4000-8000-{n:012}")
 }
 
-fn json_output(output: std::process::Output, code: i32) -> Value {
-    assert_eq!(
-        output.status.code(),
-        Some(code),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    if code == 0 {
-        serde_json::from_slice(&output.stdout).expect("CLI JSON reply")
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let line = stderr.lines().last().expect("CLI error body");
-        serde_json::from_str(line).unwrap_or_else(|error| panic!("{error}: {stderr}"))
+// Windows can keep a process alive for seconds after it has printed its
+// response. Act on that response immediately so the PLC's lease and short
+// receipt states are measured independently of process teardown.
+#[derive(Default)]
+struct Replies(RefCell<Vec<(Child, i32)>>);
+
+impl Replies {
+    fn read(&self, server: &TestServer, args: &[&str], input: Option<Value>, code: i32) -> Value {
+        let cli = cs(&server.base);
+        let mut cmd = Command::new(cli.get_program());
+        cmd.args(cli.get_args())
+            .args(["--project", "operation_smoke", "--json"])
+            .args(args);
+        if input.is_some() {
+            cmd.stdin(Stdio::piped());
+        }
+        if code == 0 {
+            cmd.stdout(Stdio::piped());
+        } else {
+            cmd.stderr(Stdio::piped());
+        }
+
+        self.reap(false);
+        let mut pending = self.0.borrow_mut();
+        pending.push((cmd.spawn().expect("start cs"), code));
+        let (child, _) = pending.last_mut().unwrap();
+        if let Some(body) = input {
+            serde_json::to_writer(child.stdin.take().unwrap(), &body).unwrap();
+        }
+        let output: &mut dyn Read = if code == 0 {
+            child.stdout.as_mut().unwrap()
+        } else {
+            child.stderr.as_mut().unwrap()
+        };
+        let mut reader = BufReader::new(output);
+        if code != 0 {
+            let mut header = String::new();
+            reader.read_line(&mut header).unwrap();
+            assert!(header.starts_with("error: "), "{header}");
+        }
+        let mut json = serde_json::Deserializer::from_reader(&mut reader);
+        let reply = Value::deserialize(&mut json).expect("CLI JSON reply");
+        assert!(reader.buffer().iter().all(u8::is_ascii_whitespace));
+        reply
+    }
+
+    fn reap(&self, wait: bool) {
+        let mut pending = self.0.borrow_mut();
+        let mut failures = Vec::new();
+        for i in (0..pending.len()).rev() {
+            if !wait && pending[i].0.try_wait().unwrap().is_none() {
+                continue;
+            }
+            let (child, code) = pending.swap_remove(i);
+            let result = child.wait_with_output();
+            if !matches!(&result, Ok(out) if out.status.code() == Some(code)
+                && out.stdout.iter().chain(&out.stderr).all(u8::is_ascii_whitespace))
+            {
+                failures.push((code, result));
+            }
+        }
+        if !std::thread::panicking() {
+            assert!(
+                failures.is_empty(),
+                "unexpected cs exit or output: {failures:?}"
+            );
+        }
+    }
+}
+
+impl Drop for Replies {
+    fn drop(&mut self) {
+        // Join outstanding commands even when the scenario fails.
+        self.reap(true);
     }
 }
 
@@ -45,6 +110,7 @@ struct Run<'a> {
     server: &'a TestServer,
     target: Value,
     renew_every: Duration,
+    replies: Replies,
 }
 
 impl<'a> Run<'a> {
@@ -53,12 +119,14 @@ impl<'a> Run<'a> {
             .args(["--project", "operation_smoke", "run"])
             .assert()
             .success();
+        let replies = Replies::default();
         let view = until(|| {
-            let status = Self::get(server, GROUP);
+            let status = replies.read(server, &["get", GROUP], None, 0);
             (status["fresh"] == true).then_some(status)
         });
         Self {
             server,
+            replies,
             target: view["target"].clone(),
             renew_every: Duration::from_millis(view["lease_ms"].as_u64().unwrap() / 3),
         }
@@ -95,41 +163,20 @@ impl<'a> Run<'a> {
         }
     }
 
-    fn get(server: &TestServer, path: &str) -> Value {
-        json_output(
-            cs(&server.base)
-                .args(["--project", "operation_smoke", "--json", "get", path])
-                .output()
-                .unwrap(),
-            0,
-        )
-    }
-
     fn status(&self) -> Value {
-        Self::get(self.server, GROUP)
+        self.replies.read(self.server, &["get", GROUP], None, 0)
     }
 
     fn command(&self, command: Value, code: i32) -> Value {
         let body = json!({ "target": self.target, "command": command });
-        let value = json_output(
-            cs(&self.server.base)
-                .args([
-                    "--project",
-                    "operation_smoke",
-                    "--json",
-                    "api",
-                    "POST",
-                    API,
-                    "--from",
-                    "-",
-                ])
-                .write_stdin(body.to_string())
-                .output()
-                .unwrap(),
+        let value = self.replies.read(
+            self.server,
+            &["api", "POST", API, "--from", "-"],
+            Some(body),
             code,
         );
         println!(
-            "cs {} exit {code}: {}",
+            "cs {} expected exit {code}: {}",
             command["action"],
             if command["action"] == "acquire" || command["action"] == "transfer" {
                 &value["controller"]
@@ -161,7 +208,12 @@ impl<'a> Run<'a> {
     }
 
     fn read_receipt(&self, receipt: &str) -> Value {
-        Self::get(self.server, &format!("{GROUP}/receipts/{receipt}"))
+        self.replies.read(
+            self.server,
+            &["get", &format!("{GROUP}/receipts/{receipt}")],
+            None,
+            0,
+        )
     }
 
     fn receipt(&self, receipt: &str, status: &str) -> Value {
