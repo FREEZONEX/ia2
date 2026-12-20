@@ -349,7 +349,10 @@ With `--static-dir` the IDE streams regular files and falls back to
 `index.html` for extensionless page routes. Unknown `/api` paths, missing
 `/assets` and missing filenames with extensions return 404. Failure to
 read the editor shell for a page route returns 500. Both hosts serve
-`HEAD`, byte ranges and conditional requests. Place regular files inside
+`HEAD`, byte ranges and conditional requests. Outside `/assets/`, the
+static file service sets `Cache-Control: no-cache` even on 304 responses.
+This lets browsers check the IDE and HMI entry pages against the current
+bundle before reusing them. Place regular files inside
 the selected asset directory. Named pipes and internal symbolic links
 are unsupported.
 

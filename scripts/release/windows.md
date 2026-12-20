@@ -5,6 +5,8 @@ IA2 v0.4.0    Windows x64{revision}
 
 旧版 Modbus 工程请先在副本上核对。曾把通道改成只读再改回可写，或切换过寄存器类型的用户，请在 Tune 中对照备份检查 Stop / Trip failsafe、写入死区、量程和位号。旧版可能在保存时清除这些设置。已经丢失的值无法通过升级恢复。
 
+升级或回退后若仍用原网址，先保存草稿，再按 Ctrl+Shift+R 强制刷新 IDE 和 HMI，或用新的隐私窗口打开。旧版页面可能仍在浏览器缓存中。
+
 首次采集成功前，_healthy 为 FALSE，_poll_age_ms（DINT）为 2147483647。普通测量值可能仍是初值或保留值。使用测量值前请同时检查通信状态和数据年龄。
 
 配置 RTU 时，请在 Serial device 中填写 COM21 这样的端口名。COM21、com21 和 \\.\COM21 会被识别为同一端口。同一工程中的两个设备不能共用一个串口。
@@ -21,6 +23,8 @@ English
 
 Before running an older Modbus project, check a copy against your backup. If you switched an output to read-only and back or changed register types, open Tune and verify Stop / Trip failsafe, write deadband, scaling and bit number. Earlier builds could discard these settings on save. An upgrade cannot recover lost values.
 
+If you reuse the same URL after an upgrade or rollback, save your drafts and force a reload of the IDE and HMI with Ctrl+Shift+R, or open a new private window. The browser may still have a copy of an earlier build.
+
 Until the first complete poll, _healthy is FALSE and _poll_age_ms (DINT) is 2147483647. Measurements can still contain initial or retained values. Check both health and age before using them.
 
 For RTU, enter a port name such as COM21 in Serial device. IA2 treats COM21, com21 and \\.\COM21 as the same port. Two devices in a project cannot share a serial port.
@@ -36,6 +40,8 @@ Exit IA2 before upgrading. Back up state, external projects and RETAIN checkpoin
 日本語
 
 旧版の Modbus プロジェクトは、実行前にコピーをバックアップと照合してください。出力を読み取り専用にしてから書き込み可能に戻した場合やレジスター型を切り替えた場合は、Tune で Stop / Trip failsafe、書き込みデッドバンド、スケーリング、ビット番号を確認してください。旧版では保存時にこれらの設定が消えることがありました。失われた値は更新しても復元できません。
+
+更新やロールバック後も同じ URL を使う場合は、編集中の内容を保存してから Ctrl+Shift+R で IDE と HMI を再読み込みするか、新しいプライベートウィンドウで開いてください。ブラウザーに旧版のページが残っていることがあります。
 
 初回のポーリングが成功するまで、_healthy は FALSE、_poll_age_ms（DINT）は 2147483647 です。測定値には初期値や保持値が残っている場合があります。使用前に通信状態と最終取得からの経過時間を確認してください。
 

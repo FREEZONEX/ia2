@@ -2,7 +2,8 @@
 //! path. Keep streaming, range requests and conditional reads in Tower.
 use axum::{
     extract::Request,
-    http::{StatusCode, Uri},
+    http::{header, HeaderValue, StatusCode, Uri},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, get_service, MethodRouter},
 };
@@ -118,8 +119,22 @@ fn directory(root: &Path) -> ServeDir<web::DefaultServeDirFallback, Regular> {
         .append_index_html_on_directories(false)
 }
 
+// Page URLs survive an upgrade or rollback. Without an explicit policy a
+// browser can reuse yesterday's HTML without asking the current host for
+// its entry point. Vite gives files under /assets/ content-based names.
+async fn revalidate_pages(req: Request, next: Next) -> Response {
+    let asset = req.uri().path().starts_with("/assets/");
+    let mut response = next.run(req).await;
+    if !asset {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    }
+    response
+}
+
 pub fn files(root: &Path) -> MethodRouter {
-    get_service(directory(root))
+    get_service(directory(root)).layer(middleware::from_fn(revalidate_pages))
 }
 
 async fn entry(
@@ -151,6 +166,7 @@ pub fn panel(root: &Path) -> MethodRouter {
             response
         }
     })
+    .layer(middleware::from_fn(revalidate_pages))
 }
 
 /// Deep links can load the IDE. Unknown APIs and missing assets must
@@ -188,4 +204,5 @@ pub fn editor(root: &Path) -> MethodRouter {
                 .into_response()
         }
     })
+    .layer(middleware::from_fn(revalidate_pages))
 }

@@ -312,11 +312,31 @@ def assets(server, edge):
                 if body != b"ar " or partial.getheader("Content-Range") != "bytes 1-3/14":
                     raise RuntimeError("incorrect asset range")
                 fetch(client, "/assets/main.js", 304, **{"If-None-Match": head.getheader("ETag")})
-            for route in ("/hmi", "/hmi/", "/hmi/screen", "/hmi.html"):
-                if fetch(panel, route, 200)[0] != b"panel":
-                    raise RuntimeError("wrong HMI entry")
-            if fetch(ide, "/settings", 200)[0] != b"editor":
-                raise RuntimeError("wrong deep link")
+            # A bookmark keeps the same URL across upgrades and rollbacks.
+            # Exercise the response pair a browser caches, then replace both
+            # entry files with an older build while the hosts stay up.
+            bookmarks = []
+            for client, routes, expected in (
+                (ide, ("/", "/index.html", "/settings", "/?project=observer"), b"editor"),
+                (ide, ("/hmi.html",), b"panel"),
+                (panel, ("/hmi", "/hmi/", "/hmi/screen", "/hmi.html"), b"panel"),
+            ):
+                for route in routes:
+                    body, first = fetch(client, route, 200)
+                    if body != expected or first.getheader("Cache-Control") != "no-cache":
+                        raise RuntimeError(("stale or incorrect entry", route))
+                    validators = {"If-None-Match": first.getheader("ETag"),
+                                  "If-Modified-Since": first.getheader("Last-Modified")}
+                    _, same = fetch(client, route, 304, **validators)
+                    if same.getheader("Cache-Control") != "no-cache":
+                        raise RuntimeError(("lost revalidation policy", route))
+                    bookmarks.append((client, route, expected, validators))
+            for page, body in (("index.html", b"EDITOR"), ("hmi.html", b"PANEL")):
+                (web / page).write_bytes(body)
+                os.utime(web / page, (1700000000, 1700000000))
+            for client, route, expected, validators in bookmarks:
+                if fetch(client, route, 200, **validators)[0] != expected.upper():
+                    raise RuntimeError(("rollback served a stale page", route))
             for client, path, route, refused in (
                 (ide, web / "index.html", "/settings", 500),
                 (panel, web / "hmi.html", "/hmi/screen", 404),

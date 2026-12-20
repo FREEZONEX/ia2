@@ -166,6 +166,10 @@ reconnection. Test any SSE proxy with a full image and a dropped event.
 REST, MQTT and disk samples do not use incremental frames.
 
 The edge serves `/hmi`, `/hmi/` and screen links from `hmi.html`.
+Browsers revalidate the page when opening a screen. On the first upgrade
+from a build that allowed a cached page at the same URL, reload each open
+panel with the browser cache bypassed or open the URL in a new private
+window. Check the displayed project and connection before operating it.
 Use real files in the web bundle. The IDE and edge stream regular files
 from open descriptors. The operator shell returns 404 when its file is
 absent or a special file. A later regular file becomes available on the

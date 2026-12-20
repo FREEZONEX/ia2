@@ -33,6 +33,10 @@ runtime values fail before project compilation or device/scan startup. Older
 browsers sending neither header remain a blind-GET limitation, not authenticated
 clients. Full contract: `docs/api.md`, **Auth**.
 
+The IDE and HMI serve their entry pages with `Cache-Control: no-cache`.
+When reusing an older installation's URL, reload once with the cache
+bypassed or open a new private window before checking the new UI.
+
 Exit codes (uniform, enforced): `0` success · `1` problems in YOUR
 content (check diagnostics, failed probe, remote deploy failure, sim
 expectation failed) · `2` bad request — usage errors AND HTTP 4xx, with
