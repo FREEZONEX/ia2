@@ -136,11 +136,15 @@ The project tree, POU list and variable indexes take a shared document
 permit while reading their inputs. A concurrent save in the same server
 waits for that read, then can proceed while the server parses the captured
 sources. A response describes that read even if a later save has finished.
+Within one open project, runtime status, the library list, ST checks and
+project validation also coordinate their file reads with document writes.
+The server releases the read lock before compiling the captured sources.
 
 The GET body and tag come from one read. A guarded replacement checks
 the selected path and original bytes under the project writer lock after
 staging and syncing the new file. Independent IA2 processes sharing a
-directory can see **503** while another process holds the lock. Re-read
+directory can see **503** while another process holds the lock. Library
+imports and removals also take an exclusive transaction lock. Re-read
 before retrying. A missing version uses a create-only publish.
 
 On Linux and macOS the store also checks the file displaced by the

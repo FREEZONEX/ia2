@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::errors::StoreError;
 use crate::library_transaction;
@@ -27,6 +27,7 @@ pub struct ProjectStore {
     root: PathBuf,
     manifest: Arc<ProjectManifest>,
     screens: Arc<screens::Headers>,
+    file_access: Arc<RwLock<()>>,
 }
 
 /// The same view of a launch plan on both hosts, or of the current
@@ -119,6 +120,7 @@ impl ProjectStore {
             root,
             manifest: Arc::new(manifest),
             screens: Arc::default(),
+            file_access: Arc::default(),
         };
         admit(&store)?;
         store.migrate_applications_to_pous()?;
@@ -175,6 +177,7 @@ impl ProjectStore {
             root,
             manifest: Arc::new(manifest),
             screens: Arc::default(),
+            file_access: Arc::default(),
         };
         store.seed(&seed_tasks)?;
         Ok(store)
@@ -188,6 +191,31 @@ impl ProjectStore {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    // Runtime status, library listings and compiler input reads share this
+    // open store with document saves, even outside the HTTP editor queue.
+    // Serialize only the conflicting disk operations. A library transaction
+    // or another process still reports busy immediately. The tuple releases
+    // the file lock first. The local lock protects no in-memory state.
+    fn snapshot_guard(
+        &self,
+    ) -> Result<(library_transaction::LibraryGuard, RwLockReadGuard<'_, ()>), StoreError> {
+        let slot = self
+            .file_access
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok((library_transaction::read_guard(&self.root)?, slot))
+    }
+
+    fn edit_guard(
+        &self,
+    ) -> Result<(library_transaction::LibraryGuard, RwLockWriteGuard<'_, ()>), StoreError> {
+        let slot = self
+            .file_access
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok((library_transaction::try_write_guard(&self.root)?, slot))
     }
 
     /// Validated backing file for a whole-document API resource. Centralized
@@ -233,7 +261,7 @@ impl ProjectStore {
     }
 
     pub fn runtime_layout(&self) -> Result<RuntimeLayout, StoreError> {
-        let _guard = library_transaction::read_guard(&self.root)?;
+        let _guard = self.snapshot_guard()?;
         let tasks = self.read_tasks()?.unwrap_or_default();
         Ok(RuntimeLayout::from_config(&tasks, &self.list_devices()?))
     }
@@ -244,8 +272,7 @@ impl ProjectStore {
     pub fn build_inputs(&self, scope: InputScope<'_>) -> Result<RuntimeInputs, InputError> {
         let compile_only = matches!(scope, InputScope::Compile);
         let context = |context| move |source| InputError { context, source };
-        let _guard =
-            library_transaction::read_guard(&self.root).map_err(context("locking project"))?;
+        let _guard = self.snapshot_guard().map_err(context("locking project"))?;
         let manifest = self
             .current_manifest()
             .map_err(context("reading project.toml"))?;
@@ -295,7 +322,7 @@ impl ProjectStore {
 
     /// Fresh, validated persistence/admission policy for the next run.
     pub fn read_retain_policy(&self) -> Result<crate::RetainPolicy, StoreError> {
-        let _guard = library_transaction::read_guard(&self.root)?;
+        let _guard = self.snapshot_guard()?;
         Ok(self.current_manifest()?.retain)
     }
 
@@ -309,7 +336,7 @@ impl ProjectStore {
         ),
         StoreError,
     > {
-        let _guard = library_transaction::read_guard(&self.root)?;
+        let _guard = self.snapshot_guard()?;
         let manifest = self.current_manifest()?;
         Ok((manifest.operation, manifest.governance))
     }
@@ -339,7 +366,7 @@ impl ProjectStore {
     /// source. Doing it this way keeps the project crate parser-free
     /// (independent of the compiler).
     pub fn tree_skeleton(&self) -> Result<ProjectTreeSkeleton, StoreError> {
-        let _guard = library_transaction::read_guard(&self.root)?;
+        let _guard = self.snapshot_guard()?;
         let pous = self.read_pous_unlocked()?;
         let devices = self.list_devices()?;
         let edges = self.list_edges()?;
@@ -370,7 +397,7 @@ impl ProjectStore {
     // stays parser-free.
 
     pub fn list_pou_paths(&self) -> Result<Vec<String>, StoreError> {
-        let _guard = library_transaction::read_guard(&self.root)?;
+        let _guard = self.snapshot_guard()?;
         self.list_pou_paths_unlocked()
     }
 
@@ -390,7 +417,7 @@ impl ProjectStore {
     /// Read a complete set of POU inputs before parsing or compiling. A
     /// clone of the store and a separate process use the same project lock.
     pub fn read_pous(&self) -> Result<Vec<PouFileSource>, StoreError> {
-        let _guard = library_transaction::read_guard(&self.root)?;
+        let _guard = self.snapshot_guard()?;
         self.read_pous_unlocked()
     }
 
@@ -409,7 +436,7 @@ impl ProjectStore {
         &self,
         primary: Option<&str>,
     ) -> Result<(Option<PouFileSource>, Vec<PouFileSource>), StoreError> {
-        let _guard = library_transaction::read_guard(&self.root)?;
+        let _guard = self.snapshot_guard()?;
         self.read_pou_context_unlocked(primary)
     }
 
@@ -441,6 +468,8 @@ impl ProjectStore {
         read: impl FnOnce(&Path, PouLanguage) -> Result<T, E>,
     ) -> Result<T, E> {
         validate_path(path)?;
+        // A caller-supplied callback may re-enter the store. Keep the file
+        // lock, but never hold the non-recursive local lock across it.
         let _guard = library_transaction::read_guard(&self.root)?;
         let (file, language) = self
             .pou_file_path(path)
@@ -476,7 +505,7 @@ impl ProjectStore {
         type_: PouType,
         language: PouLanguage,
     ) -> Result<(String, DocumentVersion), StoreError> {
-        let _guard = library_transaction::try_write_guard(&self.root)?;
+        let _guard = self.edit_guard()?;
         validate_path(path)?;
         if self.pou_file_path(path).is_some() {
             return Err(StoreError::AlreadyExists(path.into()));
@@ -494,7 +523,7 @@ impl ProjectStore {
     }
 
     pub fn delete_pou_file(&self, path: &str) -> Result<(), StoreError> {
-        let _guard = library_transaction::try_write_guard(&self.root)?;
+        let _guard = self.edit_guard()?;
         validate_path(path)?;
         let (file, _lang) = self
             .pou_file_path(path)
@@ -526,7 +555,7 @@ impl ProjectStore {
     pub fn library_state(
         &self,
     ) -> Result<(std::collections::BTreeMap<String, String>, Vec<String>), StoreError> {
-        let _guard = library_transaction::read_guard(&self.root)?;
+        let _guard = self.snapshot_guard()?;
         Ok((
             self.read_libraries_unlocked()?,
             self.list_pou_paths_unlocked()?,
@@ -534,7 +563,7 @@ impl ProjectStore {
     }
 
     pub fn read_libraries(&self) -> Result<std::collections::BTreeMap<String, String>, StoreError> {
-        let _guard = library_transaction::read_guard(&self.root)?;
+        let _guard = self.snapshot_guard()?;
         self.read_libraries_unlocked()
     }
 
@@ -643,7 +672,7 @@ impl ProjectStore {
     }
 
     pub fn delete_device(&self, name: &str) -> Result<(), StoreError> {
-        let _guard = library_transaction::try_write_guard(&self.root)?;
+        let _guard = self.edit_guard()?;
         validate_path(name)?;
         let path = self.root.join("devices").join(format!("{name}.toml"));
         reject_project_symlinks(&self.root, &path)?;
@@ -713,7 +742,7 @@ impl ProjectStore {
     }
 
     pub fn delete_edge(&self, name: &str) -> Result<(), StoreError> {
-        let _guard = library_transaction::try_write_guard(&self.root)?;
+        let _guard = self.edit_guard()?;
         validate_path(name)?;
         let path = self.root.join("edges").join(format!("{name}.toml"));
         reject_project_symlinks(&self.root, &path)?;
@@ -750,7 +779,7 @@ impl ProjectStore {
     }
 
     fn create_folder(&self, subdir: &str, path: &str) -> Result<(), StoreError> {
-        let _guard = library_transaction::try_write_guard(&self.root)?;
+        let _guard = self.edit_guard()?;
         validate_path(path)?;
         let dir = self.root.join(subdir).join(path);
         reject_project_symlinks(&self.root, &dir)?;
@@ -774,7 +803,7 @@ impl ProjectStore {
     /// alike should delete contents explicitly first so an accidental
     /// recursive wipe isn't possible via a single API call.
     fn delete_folder(&self, subdir: &str, path: &str) -> Result<(), StoreError> {
-        let _guard = library_transaction::try_write_guard(&self.root)?;
+        let _guard = self.edit_guard()?;
         validate_path(path)?;
         let dir = self.root.join(subdir).join(path);
         reject_project_symlinks(&self.root, &dir)?;
@@ -855,7 +884,7 @@ impl ProjectStore {
             return Ok(MigrationReport::Skipped);
         }
         // The server calls this while it holds the registry lock.
-        let _guard = library_transaction::try_write_guard(&self.root)?;
+        let _guard = self.edit_guard()?;
         if self.read_tasks()?.is_some() {
             return Ok(MigrationReport::Skipped);
         }

@@ -502,7 +502,7 @@ def verify_rtu_port_ownership(server):
 
 
 def verify_editor_metadata(server):
-    """Keep the project tree and wiring indexes live during conditional Modbus saves."""
+    """Exercise background IDE reads and diagnostics during conditional Modbus saves."""
     with Station() as peer, isolated(server) as (addr, env), closing(HTTPConnection(addr, timeout=10)) as writer:
         body = "PROGRAM Main\nVAR total : DINT; END_VAR\ntotal := total + 1;\nEND_PROGRAM\n"
         path = project(Path(env["HOME"]), peer.transport, channel("feed", 8), body)
@@ -515,18 +515,37 @@ def verify_editor_metadata(server):
         initial = response.getheader("ETag")
         assert response.status == 200 and initial
         headers = {"Content-Type": "application/json", "X-IA2-Origin": "cs", "If-Match": initial}
+        check = "/api/check?language=st&path=main"
         reads = ["/api/project", "/api/pous/main/variables", "/api/project/pous",
-                 "/api/project/variables", endpoint]
+                 "/api/project/variables", endpoint, "/api/runtime/status", "/api/library",
+                 "/api/project/validate", check]
         count = 160
         ready = threading.Barrier(len(reads) + 1, timeout=10)
 
-        def read(fetch, url, address):
+        def read(client, url, address):
             ready.wait()
+            if url == check:
+                client.request("POST", url, body.encode(),
+                               {"Content-Type": "text/plain; charset=utf-8", "X-IA2-Origin": "cs"})
+                response = client.getresponse()
+                data = response.read()
+                assert response.status == 200 and json.loads(data) == [], (response.status, data[:200])
+                return
+            fetch = requests(client)
+            if url == "/api/project/validate":
+                errors = fetch(url, {})
+                assert errors == [], errors
+                return
             row = fetch(url)
             # Either the previous or current version is valid at this barrier.
             if url in ("/api/project", endpoint):
                 config = row["devices"][0] if url == "/api/project" else row
                 assert config["channels"][0]["address"] in (address - 1, address)
+            elif url == "/api/runtime/status":
+                assert not row["running"] and row["configuration_source"] == "project", row
+                assert not row.get("configuration_error"), row
+            elif url == "/api/library":
+                assert isinstance(row, list)
             elif url == "/api/project/pous":
                 assert row["pous"][0]["name"] == "Main"
             else:
@@ -534,10 +553,10 @@ def verify_editor_metadata(server):
                 assert variables[0]["name"] == "total"
 
         with ExitStack() as clients, ThreadPoolExecutor(max_workers=len(reads)) as pool:
-            readers = [(requests(clients.enter_context(closing(HTTPConnection(addr, timeout=10)))), url)
+            readers = [(clients.enter_context(closing(HTTPConnection(addr, timeout=10))), url)
                        for url in reads]
             for address in range(9, 9 + count):
-                futures = [pool.submit(read, fetch, url, address) for fetch, url in readers]
+                futures = [pool.submit(read, client, url, address) for client, url in readers]
                 ready.wait()
                 device["channels"][0]["address"] = address
                 writer.request("PUT", endpoint, json.dumps(device), headers)

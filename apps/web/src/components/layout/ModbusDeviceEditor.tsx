@@ -323,6 +323,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
           <div className="mt-3">
             <button
               type="button"
+              aria-expanded={showAdvanced}
               onClick={() => setShowAdvanced((v) => !v)}
               className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground"
             >

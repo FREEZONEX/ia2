@@ -8,8 +8,8 @@ use super::{
 };
 use crate::ContentHash;
 use crate::{
-    hmi::HmiDoc, library_transaction, write_atomic_checked, AlarmConfig, AtomicGuard, Device, Edge,
-    IoMap, NorthboundConfig, StoreError, Tasks,
+    hmi::HmiDoc, write_atomic_checked, AlarmConfig, AtomicGuard, Device, Edge, IoMap,
+    NorthboundConfig, StoreError, Tasks,
 };
 use std::{
     borrow::Cow,
@@ -290,7 +290,7 @@ impl ProjectStore {
         doc: Document<'_>,
         expected: Option<&DocumentVersion>,
     ) -> Result<DocumentVersion, StoreError> {
-        let _guard = library_transaction::try_write_guard(&self.root)?;
+        let _guard = self.edit_guard()?;
         self.save_unlocked(doc, expected)
     }
 
@@ -317,7 +317,7 @@ impl ProjectStore {
     }
 
     pub(super) fn insert_document(&self, doc: Document<'_>) -> Result<DocumentVersion, StoreError> {
-        let _guard = library_transaction::try_write_guard(&self.root)?;
+        let _guard = self.edit_guard()?;
         let path = doc.path(self)?;
         self.insert_unlocked(path, &doc.encode()?)
     }

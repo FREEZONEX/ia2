@@ -110,8 +110,10 @@ reader capacity was busy. Finish outstanding downloads before retrying.
 | `pous/<dir>/` etc. (trailing slash) | — | creates a folder | `cs rm pous/<dir>/` deletes one |
 
 The project tree and variable indexes use the files captured during their
-read. They can finish parsing after a later edit. When you need the results
-of a particular save, start the read after the save returns.
+read. The IDE also coordinates the file reads for status, library listings,
+ST checks and project validation with saves in the same open project.
+Parsing and diagnostics can finish after a later edit. When you need the
+results of a particular save, start the read after the save returns.
 
 ## `cs api` — the escape hatch
 

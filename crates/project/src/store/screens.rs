@@ -4,7 +4,6 @@ use super::{
     reject_project_symlinks, validate_path, Document, DocumentFile, DocumentVersion, ProjectStore,
     StoreError, MAX_SOURCE_FILES, MAX_WALK_DEPTH,
 };
-use crate::library_transaction;
 use std::{
     collections::HashMap,
     fs,
@@ -185,7 +184,7 @@ impl ProjectStore {
     }
 
     pub fn delete_hmi(&self, path: &str) -> Result<(), StoreError> {
-        let _guard = library_transaction::try_write_guard(&self.root)?;
+        let _guard = self.edit_guard()?;
         validate_path(path)?;
         let file = self.hmi_file(path);
         reject_project_symlinks(&self.root, &file)?;

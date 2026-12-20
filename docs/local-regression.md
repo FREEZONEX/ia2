@@ -93,14 +93,19 @@ timing or transceiver direction. The `release` suite also uses WebKit to
 change a range while its response is delayed, navigate with unsaved
 changes, and keep a filtered row visible while editing during a save.
 The filter refreshes after the last edit is saved. The same test saves an
-RTU configuration without opening a serial port. It checks the cursor and
-a later edit while a save is pending, then checks that a delayed response
-cannot replace a newer value saved by a second client. Any HTTP 5xx response
+RTU configuration without opening a serial port. During a pending save it
+types the last character of a serial port and edits a register offset.
+For each input the test toggles the timing panel during event capture,
+forcing a render before the editor handles the change. The edit must
+survive both that render and the save reply. It also checks the cursor
+position and a newer value saved by a second client. Any HTTP 5xx response
 during the browser check fails the run, including a busy project tree.
 In a separate stopped project the script pairs each of 160 conditional
-device saves with five concurrent reads of the tree, device, POU list and
-variable indexes. It verifies that a stale save returns HTTP 412 and leaves
-the last address intact.
+device saves with nine concurrent requests covering the tree, device, POU
+list, two variable indexes, runtime status, library list, ST check and
+project validation. It checks the diagnostics and the reported source of
+the runtime configuration even for HTTP 200 responses. A stale save must
+return HTTP 412 and leave the last address intact.
 A [browser check](../apps/web/scripts/check-modbus-tuning.mjs) also edits six mapped channels in the IDE.
 It renames a filtered row, uses Tab and Tune, jumps from duplicate-name
 and overlapping-output errors to the affected fields, and checks that

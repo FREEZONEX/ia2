@@ -34,6 +34,19 @@ try {
   const port = field('Port')
   const offset = field('Offset for feed')
   const channels = () => page.locator('[data-channel-index]').evaluateAll(inputs => inputs.map(x => x.value))
+  // Force a real editor render after the native edit but before React
+  // handles its input event, the same ordering as a background refresh.
+  async function editAcrossRender(input, edit, expected) {
+    const advanced = button('Closed-loop timing & resilience')
+    const backoff = field('Reconnect backoff (ms)')
+    const expanded = await backoff.isVisible()
+    await advanced.evaluate(control => {
+      document.addEventListener('input', () => control.click(), { capture: true, once: true })
+    })
+    await edit()
+    assert.equal(await backoff.isVisible(), !expanded)
+    assert.equal(await input.inputValue(), expected)
+  }
   async function commit(shortcut = false) {
     const reply = page.waitForResponse(r => r.url().endsWith('/api/devices/loop') && r.request().method() === 'PUT')
     if (shortcut) await page.keyboard.press('Control+s')
@@ -96,7 +109,10 @@ try {
   // value while a real PUT is in flight and keep the cursor in the field.
   await serial.fill('COM22')
   await delay('/api/devices/loop', 'PUT', () => page.keyboard.press('Control+s'), async () => {
-    await serial.fill('COM21')
+    await serial.press('End')
+    await serial.press('Backspace')
+    assert.equal(await serial.inputValue(), 'COM2')
+    await editAcrossRender(serial, () => serial.press('1'), 'COM21')
     assert(await button('Test & Probe').isDisabled())
   })
   await page.getByText('Saving…', { exact: true }).waitFor({ state: 'hidden' })
@@ -160,7 +176,8 @@ try {
   const filter = field('Filter channels')
   await filter.fill('25')
   await offset.fill('26')
-  await delay('/api/devices/loop', 'PUT', () => save.click(), () => offset.fill('27'))
+  await delay('/api/devices/loop', 'PUT', () => save.click(),
+    () => editAcrossRender(offset, () => offset.fill('27'), '27'))
   // The acknowledgement for 26 must leave the later edit visible.
   await page.getByText('Saving…', { exact: true }).waitFor({ state: 'hidden' })
   assert.equal(await offset.inputValue(), '27')
@@ -171,6 +188,8 @@ try {
   const saved = await page.request.get(origin + '/api/devices/loop')
   assert.equal(saved.status(), 200)
   assert.equal((await saved.json()).channels[0].address, 27)
+
+  console.log('Modbus kept serial and offset edits across concurrent renders and save replies.')
 
   // A second client saves after our write, before the first reply reaches
   // the editor. The older reply must not undo the newer notification.

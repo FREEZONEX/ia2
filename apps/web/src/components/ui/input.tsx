@@ -27,8 +27,19 @@ function splitInputLayoutClasses(className?: string): { layout: string; rest: st
   return { layout: layout.join(' '), rest: rest.join(' ') };
 }
 
-const Input = React.forwardRef<HTMLInputElement, InputProps>(
-  ({ className, wrapClassName, type, icon, highlightOnFocus = true, rightIcon, ...props }, ref) => {
+// A background refresh can commit between the browser updating the DOM
+// and React reading the input event. Rewriting an unchanged controlled
+// value in that interval loses a keystroke. Keep the field mounted with
+// the same props, but dispatch to the latest committed form handlers.
+function useInputHandler<E extends React.SyntheticEvent<HTMLInputElement>>(handler?: (event: E) => void) {
+  const current = React.useRef(handler);
+  React.useLayoutEffect(() => { current.current = handler; }, [handler]);
+  const dispatch = React.useCallback((event: E) => current.current?.(event), []);
+  return handler && dispatch;
+}
+
+const InputField = React.memo(
+  function InputField({ className, wrapClassName, type, icon, highlightOnFocus = true, rightIcon, ...props }: InputProps) {
     const { layout, rest } = splitInputLayoutClasses(className);
     return (
       <div className={cn('relative flex max-w-full items-center', layout, wrapClassName)}>
@@ -36,7 +47,6 @@ const Input = React.forwardRef<HTMLInputElement, InputProps>(
           <span className="text-muted-foreground pointer-events-none absolute left-3 flex items-center">{icon}</span>
         )}
         <input
-          ref={ref}
           type={type}
           data-slot="input"
           className={cn(
@@ -61,6 +71,9 @@ const Input = React.forwardRef<HTMLInputElement, InputProps>(
   }
 );
 
-Input.displayName = 'Input';
-
-export { Input };
+export function Input({ onChange, onBlur, onFocus, ...props }: InputProps) {
+  const change = useInputHandler(onChange);
+  const blur = useInputHandler(onBlur);
+  const focus = useInputHandler(onFocus);
+  return <InputField {...props} onChange={change} onBlur={blur} onFocus={focus} />;
+}
