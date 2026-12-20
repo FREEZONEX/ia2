@@ -286,7 +286,7 @@ export function ModbusDeviceEditor({ device, onSave, link }: DeviceEditorProps) 
             )}
           />
           <ModbusTransportEditor
-            key={documentVersion(device)}
+            version={documentVersion(draft)}
             transport={draft.transport}
             onTransport={(t) => update({ transport: t })}
           />
@@ -814,51 +814,32 @@ function ChannelTuningRow({
 // ============================================================
 
 function ModbusTransportEditor({
+  version,
   transport,
   onTransport,
 }: {
+  version: string | undefined
   transport: ModbusTransport
   onTransport: (t: ModbusTransport) => void
 }) {
-  const [tcpDraft, setTcpDraft] = useState(() =>
-    transport.kind === "tcp"
-      ? { host: transport.host, port: transport.port }
-      : { host: "127.0.0.1", port: 5502 },
-  )
-  const [rtuDraft, setRtuDraft] = useState(() =>
-    transport.kind === "rtu"
-      ? {
-          serial_device: transport.serial_device,
-          baud_rate: transport.baud_rate,
-          data_bits: transport.data_bits,
-          stop_bits: transport.stop_bits,
-          parity: transport.parity,
-          rs485: transport.rs485,
-        }
-      : {
-          serial_device: "",
-          baud_rate: 9600,
-          data_bits: "eight" as ModbusDataBits,
-          stop_bits: "one" as ModbusStopBits,
-          parity: "none" as ModbusParity,
-          rs485: null,
-        },
-  )
-
-  useEffect(() => {
-    if (transport.kind === "tcp") {
-      setTcpDraft({ host: transport.host, port: transport.port })
+  // Keep the input mounted through a save so focus and the caret survive.
+  // Only a switch within the same draft can restore the inactive transport.
+  const previous = useRef<{ version?: string; transport: ModbusTransport } | null>(null)
+  const switchTo = (kind: ModbusTransport["kind"]) => {
+    if (transport.kind === kind) return
+    const other = previous.current
+    previous.current = { version, transport }
+    if (other && other.version === version && other.transport.kind === kind) {
+      onTransport(other.transport)
+    } else if (kind === "tcp") {
+      onTransport({ kind, host: "127.0.0.1", port: 5502 })
     } else {
-      setRtuDraft({
-        serial_device: transport.serial_device,
-        baud_rate: transport.baud_rate,
-        data_bits: transport.data_bits,
-        stop_bits: transport.stop_bits,
-        parity: transport.parity,
-        rs485: transport.rs485,
+      onTransport({
+        kind, serial_device: "", baud_rate: 9600, data_bits: "eight",
+        stop_bits: "one", parity: "none", rs485: null,
       })
     }
-  }, [transport])
+  }
 
   return (
     <>
@@ -868,7 +849,7 @@ function ModbusTransportEditor({
           <button
             type="button"
             aria-pressed={transport.kind === "tcp"}
-            onClick={() => onTransport({ kind: "tcp", ...tcpDraft })}
+            onClick={() => switchTo("tcp")}
             className={
               "px-3 py-1 transition-colors " +
               (transport.kind === "tcp"
@@ -881,7 +862,7 @@ function ModbusTransportEditor({
           <button
             type="button"
             aria-pressed={transport.kind === "rtu"}
-            onClick={() => onTransport({ kind: "rtu", ...rtuDraft })}
+            onClick={() => switchTo("rtu")}
             className={
               "border-l border-border px-3 py-1 transition-colors " +
               (transport.kind === "rtu"

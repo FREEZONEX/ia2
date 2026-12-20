@@ -16,6 +16,9 @@ try {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } })
   page.setDefaultTimeout(10_000)
   page.on('pageerror', error => errors.push(error.message))
+  page.on('response', response => {
+    if (response.status() >= 500) errors.push(`${response.status()} ${new URL(response.url()).pathname}`)
+  })
   await page.route('**/*', route => {
     const url = new URL(route.request().url())
     if (url.origin === origin) return route.continue()
@@ -83,9 +86,30 @@ try {
   await field('Serial device').fill('COM21')
   await button('TCP').click()
   await button('RTU (serial)').click()
-  assert.equal(await field('Serial device').inputValue(), 'COM21')
+  const serial = field('Serial device')
+  assert.equal(await serial.inputValue(), 'COM21')
   await button('TCP').click()
   assert.equal(await port.inputValue(), original)
+  await button('RTU (serial)').click()
+  await commit(true)
+  // The read-back can omit rs485: null. Switch back to the original
+  // value while a real PUT is in flight and keep the cursor in the field.
+  await serial.fill('COM22')
+  await delay('/api/devices/loop', 'PUT', () => page.keyboard.press('Control+s'), async () => {
+    await serial.fill('COM21')
+    assert(await button('Test & Probe').isDisabled())
+  })
+  await page.getByText('Saving…', { exact: true }).waitFor({ state: 'hidden' })
+  assert.equal(await serial.inputValue(), 'COM21')
+  assert(await serial.evaluate(el => document.activeElement === el && el.selectionStart === el.value.length))
+  assert(await save.isEnabled())
+  await commit(true)
+  const rtu = await (await page.request.get(origin + '/api/devices/loop')).json()
+  assert.equal(rtu.transport.serial_device, 'COM21')
+  assert.equal(rtu.slave_id, 17)
+  assert.equal(await button('Test & Probe').count(), 1)
+  await button('TCP').click()
+  await port.fill(original)
   await id.fill('255')
   await commit(true)
 
@@ -147,6 +171,36 @@ try {
   const saved = await page.request.get(origin + '/api/devices/loop')
   assert.equal(saved.status(), 200)
   assert.equal((await saved.json()).channels[0].address, 27)
+
+  // A second client saves after our write, before the first reply reaches
+  // the editor. The older reply must not undo the newer notification.
+  const endpoint = origin + '/api/devices/loop'
+  const otherPort = original === '5502' ? 5503 : 5502
+  await offset.fill('29')
+  await delay('/api/devices/loop', 'PUT', () => save.click(), async () => {
+    await port.focus()
+    const current = await page.request.get(endpoint)
+    const other = await current.json()
+    assert.equal(other.channels[0].address, 29)
+    other.channels[0].address = 30
+    other.transport.port = otherPort
+    const refresh = page.waitForResponse(async r => r.url() === endpoint && r.request().method() === 'GET' &&
+      r.ok() && (await r.json()).channels[0].address === 30)
+    const response = await page.request.put(endpoint, {
+      headers: { 'X-IA2-Origin': 'cs', 'If-Match': current.headers().etag }, data: other,
+    })
+    assert.equal(response.status(), 200)
+    assert.equal((await refresh).headers().etag, response.headers()['x-ia2-version'])
+  })
+  await page.getByText('Saving…', { exact: true }).waitFor({ state: 'hidden' })
+  await page.waitForFunction(() => document.querySelector('[aria-label="Offset for feed"]').value === '30')
+  assert(await save.isDisabled())
+  assert.equal(await port.inputValue(), String(otherPort))
+  assert(await port.evaluate(el => document.activeElement === el))
+  await port.fill(original)
+  await offset.fill('27')
+  await commit()
+  console.log('Modbus saved RTU edits, kept focus and retained a newer client update.')
   if (process.platform === 'win32') {
     // Only the fresh project just created by acceptance_modbus.py.
     const dir = join(process.env.IA2_ACCEPTANCE_HOME, 'Documents/IA2/observer/devices')

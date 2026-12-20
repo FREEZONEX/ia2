@@ -132,6 +132,10 @@ Document GETs share four file readers/encoders and up to sixteen
 responses in flight per IDE process. Requests waiting more than three
 seconds for these permits return **429**. Writes serialize within one
 open project. Closing or reopening waits for edits already committing.
+The project tree, POU list and variable indexes take a shared document
+permit while reading their inputs. A concurrent save in the same server
+waits for that read, then can proceed while the server parses the captured
+sources. A response describes that read even if a later save has finished.
 
 The GET body and tag come from one read. A guarded replacement checks
 the selected path and original bytes under the project writer lock after

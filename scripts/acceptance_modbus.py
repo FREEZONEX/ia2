@@ -1,5 +1,6 @@
 """Exercise IA2 hosts against an independent, loopback-only Modbus peer."""
-from contextlib import closing, contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing, contextmanager
 from http.client import HTTPConnection
 import json
 from pathlib import Path
@@ -500,6 +501,63 @@ def verify_rtu_port_ownership(server):
         assert not call("/api/runtime/status")["running"]
 
 
+def verify_editor_metadata(server):
+    """Keep the project tree and wiring indexes live during conditional Modbus saves."""
+    with Station() as peer, isolated(server) as (addr, env), closing(HTTPConnection(addr, timeout=10)) as writer:
+        body = "PROGRAM Main\nVAR total : DINT; END_VAR\ntotal := total + 1;\nEND_PROGRAM\n"
+        path = project(Path(env["HOME"]), peer.transport, channel("feed", 8), body)
+        call = requests(writer)
+        call("/api/projects/open", {"path": str(path)})
+        endpoint = "/api/devices/loop"
+        writer.request("GET", endpoint)
+        response = writer.getresponse()
+        device = json.loads(response.read())
+        initial = response.getheader("ETag")
+        assert response.status == 200 and initial
+        headers = {"Content-Type": "application/json", "X-IA2-Origin": "cs", "If-Match": initial}
+        reads = ["/api/project", "/api/pous/main/variables", "/api/project/pous",
+                 "/api/project/variables", endpoint]
+        count = 160
+        ready = threading.Barrier(len(reads) + 1, timeout=10)
+
+        def read(fetch, url, address):
+            ready.wait()
+            row = fetch(url)
+            # Either the previous or current version is valid at this barrier.
+            if url in ("/api/project", endpoint):
+                config = row["devices"][0] if url == "/api/project" else row
+                assert config["channels"][0]["address"] in (address - 1, address)
+            elif url == "/api/project/pous":
+                assert row["pous"][0]["name"] == "Main"
+            else:
+                variables = row["variables"] if url == "/api/project/variables" else row
+                assert variables[0]["name"] == "total"
+
+        with ExitStack() as clients, ThreadPoolExecutor(max_workers=len(reads)) as pool:
+            readers = [(requests(clients.enter_context(closing(HTTPConnection(addr, timeout=10)))), url)
+                       for url in reads]
+            for address in range(9, 9 + count):
+                futures = [pool.submit(read, fetch, url, address) for fetch, url in readers]
+                ready.wait()
+                device["channels"][0]["address"] = address
+                writer.request("PUT", endpoint, json.dumps(device), headers)
+                response = writer.getresponse()
+                data = response.read()
+                assert response.status == 200 and json.loads(data)["ok"], (response.status, data[:200])
+                headers["If-Match"] = response.getheader("X-IA2-Version")
+                assert headers["If-Match"]
+                for future in futures:
+                    future.result()
+        device["channels"][0]["address"] = 8
+        headers["If-Match"] = initial
+        writer.request("PUT", endpoint, json.dumps(device), headers)
+        response = writer.getresponse()
+        response.read()
+        assert response.status == 412 and call(endpoint)["channels"][0]["address"] == 8 + count
+        assert not peer.connections
+    print(f"Modbus editor verified {count} saves, {count * len(reads)} concurrent reads and one stale write (412)")
+
+
 def verify_probe(server, web):
     with Station() as peer, isolated(server, web) as (addr, env), closing(HTTPConnection(addr, timeout=10)) as c:
         source = "PROGRAM Main\nVAR total : DINT; END_VAR\ntotal := total + 1;\nEND_PROGRAM\n"
@@ -739,6 +797,7 @@ if __name__ == "__main__":
     server, edge, *web = [Path(arg).resolve(strict=True) for arg in sys.argv[1:]]
     verify_demo(server)
     verify_rtu_port_ownership(server)
+    verify_editor_metadata(server)
     verify_probe(server, web[0] if web else None)
     if web:
         verify_channel_edits(server, edge, web[0])

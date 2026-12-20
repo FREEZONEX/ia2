@@ -1,6 +1,6 @@
 //! Editing and inspecting individual program files.
 
-use super::{access, language_job, owned_store, CreateFolderRequest, ProjectName, RunResponse};
+use super::{access, CreateFolderRequest, ProjectName, RunResponse};
 use crate::conditional::{self, Versioned};
 use crate::error::ApiError;
 use crate::events::{topic, MutationDetail};
@@ -188,14 +188,15 @@ pub async fn pou_variables(
     project: ProjectName,
     AxumPath(path): AxumPath<String>,
 ) -> Result<Json<Vec<VariableInfo>>, ApiError> {
-    let store = owned_store(&state, &project)?;
-    language_job(move || -> Result<_, ApiError> {
-        let (source, language) =
-            store.with_pou_file(&path, |file, lang| -> Result<_, ApiError> {
+    access::inspect_map(
+        state,
+        project,
+        move |store| {
+            store.with_pou_file(&path, |file, lang| {
                 Ok((project::SourceReader::default().read(file)?, lang))
-            })?;
-        Ok(Json(ia2_engine::extract_symbols(&source, language)))
-    })
+            })
+        },
+        |(source, language)| Json(ia2_engine::extract_symbols(&source, language)),
+    )
     .await
-    .map_err(ApiError::from)?
 }

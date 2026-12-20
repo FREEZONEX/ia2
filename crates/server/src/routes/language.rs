@@ -240,25 +240,30 @@ pub async fn project_pous(
     State(state): State<AppState>,
     project: ProjectName,
 ) -> Result<Json<ProjectPous>, ApiError> {
-    access::inspect(state, project, move |store| {
-        let mut out = Vec::new();
-        for project::PouFileSource {
-            path,
-            source,
-            language,
-        } in store.read_pous()?
-        {
-            for d in ia2_engine::extract_pou_declarations(&source, language) {
-                out.push(PouInProject {
-                    file_path: path.clone(),
-                    name: d.name,
-                    type_: d.type_,
-                    language: d.language,
-                });
+    access::inspect_map(
+        state,
+        project,
+        |store| Ok(store.read_pous()?),
+        |files| {
+            let mut out = Vec::new();
+            for project::PouFileSource {
+                path,
+                source,
+                language,
+            } in files
+            {
+                for d in ia2_engine::extract_pou_declarations(&source, language) {
+                    out.push(PouInProject {
+                        file_path: path.clone(),
+                        name: d.name,
+                        type_: d.type_,
+                        language: d.language,
+                    });
+                }
             }
-        }
-        Ok(ProjectPous { pous: out })
-    })
+            ProjectPous { pous: out }
+        },
+    )
     .await
     .map(Json)
 }
@@ -294,26 +299,31 @@ pub async fn project_variables(
     State(state): State<AppState>,
     project: ProjectName,
 ) -> Result<Json<ProjectVariables>, ApiError> {
-    access::inspect(state, project, move |store| {
-        let mut out = Vec::new();
-        for project::PouFileSource {
-            path,
-            source,
-            language,
-        } in store.read_pous()?
-        {
-            for group in ia2_engine::extract_symbol_groups(&source, language) {
-                out.extend(group.variables.into_iter().map(|v| ProjectVariable {
-                    file_path: path.clone(),
-                    program: group.program.clone(),
-                    name: v.name,
-                    type_name: v.type_name,
-                    direction: v.direction,
-                }));
+    access::inspect_map(
+        state,
+        project,
+        |store| Ok(store.read_pous()?),
+        |files| {
+            let mut out = Vec::new();
+            for project::PouFileSource {
+                path,
+                source,
+                language,
+            } in files
+            {
+                for group in ia2_engine::extract_symbol_groups(&source, language) {
+                    out.extend(group.variables.into_iter().map(|v| ProjectVariable {
+                        file_path: path.clone(),
+                        program: group.program.clone(),
+                        name: v.name,
+                        type_name: v.type_name,
+                        direction: v.direction,
+                    }));
+                }
             }
-        }
-        Ok(ProjectVariables { variables: out })
-    })
+            ProjectVariables { variables: out }
+        },
+    )
     .await
     .map(Json)
 }

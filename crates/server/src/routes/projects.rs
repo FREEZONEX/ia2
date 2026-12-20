@@ -1,6 +1,6 @@
 //! Workspace selection, project lifecycle and durable open-window state.
 
-use super::{language_job, owned_store, resolve_project_name, ProjectName, RunResponse};
+use super::{access, language_job, resolve_project_name, ProjectName, RunResponse};
 use crate::error::ApiError;
 use crate::events::{topic, AppEvent, MutationDetail};
 use crate::state::AppState;
@@ -300,32 +300,34 @@ pub async fn project_tree(
     State(state): State<AppState>,
     project: ProjectName,
 ) -> Result<Json<ProjectTree>, ApiError> {
-    let store = owned_store(&state, &project)?;
-    language_job(move || -> Result<_, ApiError> {
-        let skel = store.tree_skeleton()?;
-        let pous: Vec<PouFile> = skel
-            .pous
-            .into_iter()
-            .map(|f| PouFile {
-                path: f.path,
-                declarations: ia2_engine::extract_pou_declarations(&f.source, f.language),
-            })
-            .collect();
-        Ok(ProjectTree {
-            name: skel.name,
-            path: skel.path,
-            pous,
-            pou_folders: skel.pou_folders,
-            devices: skel.devices,
-            device_folders: skel.device_folders,
-            edges: skel.edges,
-            edge_folders: skel.edge_folders,
-            iomap: skel.iomap,
-            tasks: skel.tasks,
-        })
-    })
+    access::inspect_map(
+        state,
+        project,
+        |store| Ok(store.tree_skeleton()?),
+        |skel| {
+            let pous: Vec<PouFile> = skel
+                .pous
+                .into_iter()
+                .map(|f| PouFile {
+                    path: f.path,
+                    declarations: ia2_engine::extract_pou_declarations(&f.source, f.language),
+                })
+                .collect();
+            ProjectTree {
+                name: skel.name,
+                path: skel.path,
+                pous,
+                pou_folders: skel.pou_folders,
+                devices: skel.devices,
+                device_folders: skel.device_folders,
+                edges: skel.edges,
+                edge_folders: skel.edge_folders,
+                iomap: skel.iomap,
+                tasks: skel.tasks,
+            }
+        },
+    )
     .await
-    .map_err(ApiError::from)?
     .map(Json)
 }
 

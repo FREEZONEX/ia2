@@ -25,13 +25,25 @@ pub(crate) async fn inspect<T: Send + 'static>(
     project: ProjectName,
     read: impl FnOnce(&ProjectStore) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
+    inspect_map(state, project, read, std::convert::identity).await
+}
+
+/// Capture one consistent input under the project's read permit. Once the
+/// input is owned, parsing it can continue without holding up the next save.
+pub(super) async fn inspect_map<S: 'static, T: Send + 'static>(
+    state: AppState,
+    project: ProjectName,
+    read: impl FnOnce(&ProjectStore) -> Result<S, ApiError> + Send + 'static,
+    map: impl FnOnce(S) -> T + Send + 'static,
+) -> Result<T, ApiError> {
     let session = state.projects.lock().select(project.as_deref())?;
     let permit = session.documents.read_owned().await;
     state.projects.lock().check_open(&session.store)?;
     let pinned = session.store.clone();
     let result = language_job(move || {
-        let _permit = permit;
-        read(&session.store)
+        let input = read(&session.store)?;
+        drop(permit);
+        Ok(map(input))
     })
     .await
     .map_err(ApiError::from)?;

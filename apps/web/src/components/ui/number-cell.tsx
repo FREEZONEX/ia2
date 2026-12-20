@@ -35,6 +35,9 @@ export function NumberCell({
   const [focused, setFocused] = React.useState(false)
   const displayed = Number.isFinite(value) ? String(value) : ""
   const [draft, setDraft] = React.useState(displayed)
+  // Strict fields publish each keystroke. Keep partial input formatting
+  // only while it represents the value currently accepted by the form.
+  const showDraft = focused && (!strict || Object.is(value, draft === "" ? NaN : Number(draft)))
 
   React.useEffect(() => {
     if (!focused) setDraft(displayed)
@@ -52,7 +55,7 @@ export function NumberCell({
       type="number"
       min={min}
       max={max}
-      value={focused ? draft : displayed}
+      value={showDraft ? draft : displayed}
       aria-invalid={strict && (!Number.isFinite(value) || (min != null && value < min) ||
         (max != null && value > max) || (props.step !== "any" && !Number.isInteger(value))) || undefined}
       onFocus={(e) => {

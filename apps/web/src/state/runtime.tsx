@@ -10,6 +10,7 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from "react"
+import type { SaveDocument } from "@/lib/use-document-draft"
 import type { AppEvent } from "@/types/generated/AppEvent"
 import type { MutationEvent } from "@/types/generated/MutationEvent"
 import type { FaultFrame } from "@/types/generated/FaultFrame"
@@ -299,7 +300,7 @@ type AppState = {
   createDeviceFolder: (path: string) => Promise<boolean>
   createEdge: (name: string, host: string) => Promise<boolean>
   deleteEdge: (name: string) => Promise<void>
-  saveEdge: (edge: Edge) => Promise<void>
+  saveEdge: SaveDocument<Edge>
   createEdgeFolder: (path: string) => Promise<boolean>
 
   /** Open an SSH tunnel to the edge's runtime port and switch the SSE
@@ -308,12 +309,12 @@ type AppState = {
   /** Close the SSH tunnel and switch back to the local bridge SSE. */
   detachEdge: () => Promise<void>
 
-  saveTasks: (tasks: Tasks) => Promise<void>
+  saveTasks: SaveDocument<Tasks>
   /** One-shot migration: extract inline CONFIGURATION blocks from POUs
    * into tasks.toml, strip them from the POU source files. */
   migrateTasks: () => Promise<MigrationResponse>
-  saveDevice: (device: Device) => Promise<void>
-  saveIomap: (iomap: IoMap) => Promise<void>
+  saveDevice: SaveDocument<Device>
+  saveIomap: SaveDocument<IoMap>
 
   // Runtime actions. `run()` runs the project's tasks.toml schedule.
   // `run(program, file_path)` runs JUST that PROGRAM ad-hoc, compiling
@@ -1217,6 +1218,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     setView("tasks")
   }, [confirmDiscard, form, view])
 
+  // A mutation GET can deliver another client's edit before our PUT returns.
+  // Publish the acknowledgement only if the displayed snapshot is unchanged.
+  // Always return our own version to the caller for any edits still in flight.
   const saveDevice = useCallback(
     async (device: Device) => {
       setError(null)
@@ -1224,14 +1228,16 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         const owner = currentProject()
         const saved = await apiUpdateDevice(device.name, device)
         if (owner !== currentProject() || owner !== displayedProjectRef.current) return
-        setCurrentDevice((cur) => cur?.name === device.name ? withDocumentVersion(device, saved) : cur)
+        const written = withDocumentVersion(device, saved)
+        setCurrentDevice((cur) => cur === currentDevice && cur?.name === device.name ? written : cur)
         await refreshProject()
+        return written
       } catch (e) {
         setError(String(e))
         throw e
       }
     },
-    [refreshProject],
+    [currentDevice, refreshProject],
   )
 
   const saveIomap = useCallback(
@@ -1239,17 +1245,20 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       setError(null)
       try {
         const owner = currentProject()
+        const rev = iomapRevisionRef.current
         const saved = await apiUpdateIomap(next)
         if (owner !== currentProject() || owner !== displayedProjectRef.current) return
-        ++iomapRevisionRef.current
-        setIomap(withDocumentVersion(next, saved))
+        if (rev === iomapRevisionRef.current) ++iomapRevisionRef.current
+        const written = withDocumentVersion(next, saved)
+        setIomap((cur) => cur === iomap ? written : cur)
         await refreshProject()
+        return written
       } catch (e) {
         setError(String(e))
         throw e
       }
     },
-    [refreshProject],
+    [iomap, refreshProject],
   )
 
   const saveTasks = useCallback(
@@ -1257,17 +1266,20 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       setError(null)
       try {
         const owner = currentProject()
+        const rev = tasksRevisionRef.current
         const saved = await apiUpdateTasks(next)
         if (owner !== currentProject() || owner !== displayedProjectRef.current) return
-        ++tasksRevisionRef.current
-        setTasks(withDocumentVersion(next, saved))
+        if (rev === tasksRevisionRef.current) ++tasksRevisionRef.current
+        const written = withDocumentVersion(next, saved)
+        setTasks((cur) => cur === tasks ? written : cur)
         await refreshProject()
+        return written
       } catch (e) {
         setError(String(e))
         throw e
       }
     },
-    [refreshProject],
+    [tasks, refreshProject],
   )
 
   const migrateTasks = useCallback(async (): Promise<MigrationResponse> => {
@@ -1491,14 +1503,16 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         const owner = currentProject()
         const saved = await apiUpdateEdge(edge.name, edge)
         if (owner !== currentProject() || owner !== displayedProjectRef.current) return
-        setCurrentEdge((cur) => cur?.name === edge.name ? withDocumentVersion(edge, saved) : cur)
+        const written = withDocumentVersion(edge, saved)
+        setCurrentEdge((cur) => cur === currentEdge && cur?.name === edge.name ? written : cur)
         await refreshProject()
+        return written
       } catch (e) {
         setError(String(e))
         throw e
       }
     },
-    [refreshProject],
+    [currentEdge, refreshProject],
   )
 
   const createEdgeFolderAction = useCallback(

@@ -92,7 +92,15 @@ over a private PTY at 9600 and 115200 baud. A PTY cannot verify electrical
 timing or transceiver direction. The `release` suite also uses WebKit to
 change a range while its response is delayed, navigate with unsaved
 changes, and keep a filtered row visible while editing during a save.
-The filter refreshes after the last edit is saved.
+The filter refreshes after the last edit is saved. The same test saves an
+RTU configuration without opening a serial port. It checks the cursor and
+a later edit while a save is pending, then checks that a delayed response
+cannot replace a newer value saved by a second client. Any HTTP 5xx response
+during the browser check fails the run, including a busy project tree.
+In a separate stopped project the script pairs each of 160 conditional
+device saves with five concurrent reads of the tree, device, POU list and
+variable indexes. It verifies that a stale save returns HTTP 412 and leaves
+the last address intact.
 A [browser check](../apps/web/scripts/check-modbus-tuning.mjs) also edits six mapped channels in the IDE.
 It renames a filtered row, uses Tab and Tune, jumps from duplicate-name
 and overlapping-output errors to the affected fields, and checks that

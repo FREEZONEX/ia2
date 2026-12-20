@@ -50,7 +50,7 @@ import {
 } from "@/lib/api"
 import { deployOutcome } from "@/lib/deploy-outcome"
 import { useRuntime } from "@/state/runtime"
-import { DocumentReloadButton, useDocumentDraft } from "@/lib/use-document-draft"
+import { DocumentReloadButton, type SaveDocument, useDocumentDraft } from "@/lib/use-document-draft"
 import type { DeployReport } from "@/types/generated/DeployReport"
 import type { Edge } from "@/types/generated/Edge"
 import type { EdgeProbe } from "@/types/generated/EdgeProbe"
@@ -100,7 +100,7 @@ function Editor({
 }: {
   edge: Edge
   attached: boolean
-  onSave: (e: Edge) => Promise<void>
+  onSave: SaveDocument<Edge>
   onAttach: () => Promise<void>
   onDetach: () => Promise<void>
 }) {

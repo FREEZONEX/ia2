@@ -7,7 +7,7 @@ import { Input } from "@/components/ui/input"
 import { PaneHeader } from "@/components/ui/pane-header"
 import { ErrorBox } from "@/components/ui/error-box"
 import { fetchDevice } from "@/lib/api"
-import { DocumentReloadButton, useDocumentDraft } from "@/lib/use-document-draft"
+import { DocumentReloadButton, type SaveDocument, useDocumentDraft } from "@/lib/use-document-draft"
 import type { Device } from "@/types/generated/Device"
 import type { Direction } from "@/types/generated/Direction"
 import type { IoMap } from "@/types/generated/IoMap"
@@ -26,7 +26,7 @@ import { mappedSlot } from "./ioWiring"
 export type LinkProps = {
   deviceName: string
   iomap: IoMap
-  saveIomap: (next: IoMap) => Promise<void>
+  saveIomap: SaveDocument<IoMap>
   apps: string[]
   varsByApp: Record<string, VariableInfo[]>
 }
@@ -35,7 +35,7 @@ export type LinkProps = {
  * callback, and the linked-to plumbing. */
 export type DeviceEditorProps = {
   device: Device
-  onSave: (device: Device) => Promise<void>
+  onSave: SaveDocument<Device>
   link: LinkProps
 }
 
