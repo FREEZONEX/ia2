@@ -1,6 +1,7 @@
 //! Single owner for Modbus request timing and acknowledgement checks.
 //! The same link serves the seed, periodic reads, output batches and stop.
 
+use super::dispatch::BatchLimits;
 use super::{establish, request_timeout, ModbusConfig, ModbusTransport, XferError};
 #[cfg(windows)]
 use iocore::realtime::AsyncDeadlineTimer;
@@ -65,8 +66,8 @@ pub(super) struct Link {
     next_request: Instant,
     #[cfg(windows)]
     timer: Option<AsyncDeadlineTimer>,
-    pub(super) batch_coils: bool,
-    pub(super) batch_registers: bool,
+    pub(super) ordinary_limits: BatchLimits,
+    pub(super) stop_limits: BatchLimits,
     mask_write: bool,
 }
 
@@ -101,8 +102,8 @@ impl Link {
             timer: AsyncDeadlineTimer::open()
                 .inspect_err(|error| tracing::warn!(%error, "using Tokio for Modbus timing"))
                 .ok(),
-            batch_coils: true,
-            batch_registers: true,
+            ordinary_limits: BatchLimits::NORMAL,
+            stop_limits: BatchLimits::default(),
             mask_write: true,
         })
     }

@@ -712,13 +712,30 @@ poller up to 250 ms to finish the current frame. It cancels a blocked
 poller and waits for it to exit before releasing the connection. Closing
 the transport does not confirm the output or retry a lost acknowledgement.
 
-For Modbus, `protocol: modbus exception: …` means the slave replied but
-rejected that write; the failsafe sweep continues to the remaining
-writable channels and reports that some outputs are unconfirmed.
-`transport: …` means the link failed (or timed out), so the sweep aborts
-the remaining writes to keep shutdown bounded. A later transport failure
-takes precedence over an earlier protocol rejection. Neither case is
-reported as “outputs in failsafe”.
+On Stop or Trip the Modbus worker discards queued ordinary writes.
+It visits configured stop values in declaration order. Adjacent channels
+can share FC15 (coils) or FC16 (holding registers) up to the largest
+multi-channel request of that kind acknowledged on this connection.
+Reconnection clears both limits. Without that evidence the worker
+writes one channel at a time. It never fills address gaps or splits a
+32-bit value. Packed bits in one register can share a mask. `zero`
+writes raw zero, while `value` uses the channel's engineering scale.
+
+A grouped FC15 or FC16 rejected with exception 01, 02 or 03 falls back
+to individual channels for that function on this connection. A single
+two-word channel still requires FC16. Other protocol exceptions leave
+the affected writes unconfirmed and the sweep continues with later
+groups. A timeout, connection loss or mismatched acknowledgement aborts
+the sweep without replaying the ambiguous request. A transport failure
+takes precedence over an earlier protocol rejection.
+
+Check the full stop sequence on a software station with representative
+request delays. Each frame still observes `inter_frame_delay_ms` and
+the RTU silence interval. Sparse addresses, a newly connected device
+or a fallback to individual writes can exhaust the shutdown deadline.
+Some outputs can then retain running values even when every request
+that reached the station succeeded. Inspect the final receipt and
+independent feedback.
 
 For a live run, `/health` and `/status` expose `failsafe_status` separately from
 `watchdog_tripped`: `pending` device names, `acknowledged` adapter names, and

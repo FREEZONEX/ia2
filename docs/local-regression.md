@@ -389,6 +389,15 @@ The loopback peer applies a two-register FC16 write and holds its reply
 past the timeout. It then allows reads on the new connection while
 rejecting replacement writes. Both hosts must report fresh input and
 an unconfirmed output until the next accepted write.
+
+Both hosts also run a stop test with a 30 ms inter-frame delay. A peer
+checks all 128 stop registers. An unsigned 32-bit value at offset 119
+must stay in one frame. The peer verifies two unchanged neighbors and
+rejects the next register group, which must fall back to single writes.
+It then checks the two coils ending at offset 65535. The live
+`modbus_loopback/scenarios/limits.toml` run also checks the coil and
+both register readbacks after a watchdog trip.
+
 To compare scheduling on the same Windows PC, use a fresh, device-free
 run for each policy. From the verification checkout, point `$bundle` at
 the extracted directory. The check compares the requested policy with

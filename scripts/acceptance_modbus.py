@@ -91,8 +91,8 @@ class Station(ThreadingTCPServer):
         return pdu[:5]
 
 
-def channel(name, address, access="read", extra=""):
-    stop = 'failsafe={mode="hold"}\n' if access == "write" else ""
+def channel(name, address, access="read", extra="", *, failsafe='mode="hold"'):
+    stop = f"failsafe={{{failsafe}}}\n" if access == "write" else ""
     return (f'[[channels]]\nname="{name}"\naddress={address}\nkind="holding_register"\n'
             f'access="{access}"\n{stop}{extra}\n')
 
@@ -427,6 +427,72 @@ END_PROGRAM
             finally:
                 resume.set()
     print(f"{host.name} kept FC16 unconfirmed through reconnect until the next accepted write.")
+
+
+def verify_stop_bank(host):
+    """A responsive peer with a 30 ms turnaround cannot accept 128 single writes in 3 s."""
+    class Bank(Station):
+        lamps = None
+
+        def reply(self, pdu):
+            # Two unmapped outputs behind a read-only point and a held output.
+            # This bank accepts only per-channel writes.
+            if pdu[:5] == struct.pack(">BHH", 16, 130, 2):
+                return bytes([0x90, 2])  # Illegal Data Address
+            if pdu[0] == 15:
+                assert pdu[:6] == struct.pack(">BHHB", 15, 65534, 2, 1)
+                self.lamps = pdu[6]
+                return pdu[:5]
+            return super().reply(pdu)
+
+    with Bank() as peer:
+        channels, declarations, code, mappings = [], [], [], []
+        expected = {}
+        for addr in range(128):
+            # The 32-bit output at 119 must stay intact across the 120-word cut.
+            if addr == 120:
+                continue
+            name = f"cmd{addr}"
+            pair = addr == 119
+            value = 0x1234ABCD if pair else 200 + addr
+            if pair:
+                expected.update({119: 0x1234, 120: 0xABCD})
+            else:
+                expected[addr] = value
+            channels.append(channel(name, addr, "write", 'data_type="u32"' if pair else "",
+                                    failsafe=f'mode="value",value={value}.0'))
+            declarations.append(f"{name} : {'UDINT' if pair else 'UINT'};")
+            code.append(f"{name} := {1000 + addr};")
+            mappings.append(mapping(name, direction="output"))
+        channels.extend([channel("sense", 128), channel("keep", 129, "write")])
+        peer.words.update({128: 444, 129: 555, 130: 666, 131: 777})
+        for i in range(2):
+            channels.append(channel(f"single{i}", 130 + i, "write", failsafe='mode="zero"'))
+        for i in range(2):
+            coil = channel(f"lamp{i}", 65534 + i, "write", failsafe=f'mode="value",value={i}.0')
+            channels.append(coil.replace("holding_register", "coil"))
+            declarations.append(f"lamp{i} : BOOL;")
+            code.append(f"lamp{i} := TRUE;")
+            mappings.append(mapping(f"lamp{i}", direction="output"))
+        body = "\n".join(["PROGRAM Main", "VAR", *declarations, "END_VAR", *code, "END_PROGRAM", ""])
+        with running(host, peer.transport, "".join(channels), body, "".join(mappings),
+                     poll=300, extra="inter_frame_delay_ms=30") as (call, status):
+            until(lambda: peer.words.get(127) == 1127 and peer.lamps == 3, "bank outputs")
+            first = len(peer.frames)
+            # The context stops the edge and checks its exit status. The IDE
+            # stays open, so also verify its completed teardown receipt.
+            if status == "/api/runtime/status":
+                call("/api/stop", {})
+                until(lambda: (call(status).get("teardown") or {}).get("pending") is False,
+                      "stop bank receipt")
+                report = call(status)["teardown"]["failsafe_status"]
+                assert report["acknowledged"] == ["loop"] and not report["unconfirmed"], report
+        writes = [struct.unpack(">BHH", p[:5]) for _, p in peer.frames[first:] if p[0] not in (1, 3)]
+        assert writes == [(16, 0, 119), (16, 119, 9), (16, 130, 2),
+                          (6, 130, 0), (6, 131, 0), (15, 65534, 2)], writes
+        assert peer.lamps == 2
+        assert peer.words == {**expected, 128: 444, 129: 555, 130: 0, 131: 0}
+        print(f"{host.name} verified 128 stop registers, single-write fallback and two coils.")
 
 
 def verify_fairness(host):
@@ -832,5 +898,6 @@ if __name__ == "__main__":
         verify_initial_diagnostics(binary)
         verify_recovery(binary)
         verify_late_write(binary)
+        verify_stop_bank(binary)
         verify_fairness(binary)
         print(f"Modbus {binary.name} passed (loopback TCP, process images, recovery)")

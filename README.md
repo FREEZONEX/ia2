@@ -224,8 +224,9 @@ Try the [simulated tank](examples/loop_overview/) to generate a live HMI
 and compare commands with feedback without hardware. The
 [Modbus TCP loopback](examples/modbus_loopback/) sends a valve command and
 simulated flow through the built-in demo slave. Run `track.toml` to check
-two setpoints and `limits.toml` to check both limits and recovery. Use
-only the private demo listener for these scenarios.
+two setpoints and `limits.toml` to check both limits and recovery.
+The latter then trips the scan watchdog and checks the coil and both
+registers for zero. Use only the private demo listener for these scenarios.
 
 In **Devices**, save a Modbus connection, use **Read range** on the saved
 device and review the offsets before adding the results as read-only

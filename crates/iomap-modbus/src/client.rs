@@ -1181,31 +1181,6 @@ async fn poll_once(
     Ok(())
 }
 
-/// The caller has checked kind and access. A two-register channel is
-/// always one FC16 transaction, never two independent half-word writes.
-async fn write_one(
-    client: &mut Link,
-    address: u16,
-    wire: &WireValue,
-    inhibit: Option<&AtomicBool>,
-) -> Result<(), XferError> {
-    let req = match wire {
-        WireValue::Coil(on) => Request::WriteSingleCoil(address, *on),
-        WireValue::Regs(Words::Single(word)) => Request::WriteSingleRegister(address, *word),
-        WireValue::Regs(Words::Pair(words)) => {
-            Request::WriteMultipleRegisters(address, words.as_slice().into())
-        }
-        WireValue::Bit { bit, on } => {
-            let mask = 1u16 << bit;
-            return client
-                .masked_write(address, !mask, if *on { mask } else { 0 }, inhibit)
-                .await;
-        }
-    };
-    client.request(req, inhibit).await?;
-    Ok(())
-}
-
 fn needs_stop_write(ch: &ModbusChannel) -> bool {
     ch.access == ModbusAccess::Write
         && matches!(
@@ -1215,95 +1190,22 @@ fn needs_stop_write(ch: &ModbusChannel) -> bool {
         && !matches!(ch.failsafe, Some(ModbusFailsafe::Hold))
 }
 
-/// Apply configured safe values to every writable channel.
-///
-/// Honors `ModbusFailsafe`:
-/// - `None | Some(Zero)` → writes 0 (scaled/clamped if scaling is configured
-///   only when `Value` is given; `Zero` writes raw 0 for legacy safety)
-/// - `Some(Value { value })` → writes the configured safe engineering/raw value
-/// - `Some(Hold)` → leaves the channel untouched
-///
-/// Continues past per-channel *protocol* errors and returns the first; a
-/// *transport* error aborts the sweep so shutdown does not burn time timing
-/// out on a dead link.
-async fn do_failsafe(
-    device: &str,
-    client: &mut Link,
-    channels: &[ModbusChannel],
-) -> Result<(), XferError> {
-    let mut first_err: Option<XferError> = None;
-    for ch in channels.iter().filter(|c| needs_stop_write(c)) {
-        let wire = match ch.failsafe {
-            Some(ModbusFailsafe::Hold) => continue,
-            Some(ModbusFailsafe::Value { value }) => {
-                if !value.is_finite() {
-                    first_err.get_or_insert_with(|| {
-                        XferError::Protocol(format!(
-                            "channel '{}' has non-finite failsafe value",
-                            ch.name
-                        ))
-                    });
-                    continue;
-                }
-                let cv = if ch.kind == ModbusChannelKind::Coil || ch.bit.is_some() {
-                    ChannelValue::Bool(value != 0.0)
-                } else {
-                    ChannelValue::F64(value)
-                };
-                match encode_wire(ch, cv) {
-                    Ok(w) => w,
-                    Err(e) => {
-                        let pe = XferError::Protocol(e.to_string());
-                        first_err.get_or_insert(pe);
-                        continue;
-                    }
-                }
-            }
-            None | Some(ModbusFailsafe::Zero) => match ch.kind {
-                ModbusChannelKind::Coil => WireValue::Coil(false),
-                ModbusChannelKind::HoldingRegister if ch.bit.is_some() => {
-                    let bit = ch.bit.unwrap();
-                    if bit > 15 {
-                        first_err.get_or_insert_with(|| {
-                            XferError::Protocol(format!(
-                                "channel '{}' bit index {bit} out of range 0..=15",
-                                ch.name
-                            ))
-                        });
-                        continue;
-                    }
-                    WireValue::Bit { bit, on: false }
-                }
-                ModbusChannelKind::HoldingRegister => WireValue::Regs(if ch.width() == 2 {
-                    Words::Pair([0, 0])
-                } else {
-                    Words::Single(0)
-                }),
-                _ => continue,
-            },
-        };
-        match write_one(client, ch.address, &wire, None).await {
-            Ok(()) => {}
-            Err(e @ XferError::Transport(_)) => {
-                tracing::warn!(device = %device, channel = %ch.name, error = %e.message(), "failsafe aborted: transport gone");
-                return Err(e);
-            }
-            Err(e) => {
-                tracing::warn!(device = %device, channel = %ch.name, error = %e.message(), "failsafe write failed");
-                first_err.get_or_insert(e);
-            }
+/// Only an explicit Value goes through engineering scaling. The default
+/// (Zero) is raw zero, even if the channel has a nonzero offset.
+fn stop_wire(ch: &ModbusChannel) -> Result<WireValue, XferError> {
+    debug_assert!(needs_stop_write(ch));
+    let value = match ch.failsafe {
+        Some(ModbusFailsafe::Value { value }) => ChannelValue::F64(value),
+        _ if ch.kind == ModbusChannelKind::HoldingRegister && ch.bit.is_none() => {
+            return Ok(WireValue::Regs(if ch.width() == 2 {
+                Words::Pair([0, 0])
+            } else {
+                Words::Single(0)
+            }));
         }
-    }
-    match first_err {
-        Some(e) => {
-            tracing::warn!(device = %device, "modbus failsafe sweep completed with rejected writes; some outputs unconfirmed");
-            Err(e)
-        }
-        None => {
-            tracing::info!(device = %device, "modbus failsafe applied");
-            Ok(())
-        }
-    }
+        _ => ChannelValue::Bool(false),
+    };
+    encode_wire(ch, value).map_err(|e| XferError::Protocol(e.to_string()))
 }
 
 fn drop_link(
@@ -1453,19 +1355,13 @@ async fn poll_task(
         match work {
             Work::Control(cmd) => match cmd {
                 Some(CtrlCmd::Failsafe { ack }) => {
-                    // Discard any remaining queued ordinary writes before safe sweep.
-                    writes.clear();
                     if let Ok(mut p) = pending.lock() {
                         p.discard();
                         p.refresh();
                     }
-                    let res = match link.as_mut() {
-                        Some(client) => do_failsafe(&device, client, &config.channels).await,
-                        None if !config.channels.iter().any(needs_stop_write) => Ok(()),
-                        None => Err(XferError::Transport(
-                            "modbus connection down (reconnecting)".into(),
-                        )),
-                    };
+                    let res = writes
+                        .send_failsafe(&device, &config.channels, link.as_mut())
+                        .await;
                     if matches!(res, Err(XferError::Transport(_))) && link.is_some() {
                         drop_link(&device, &mut link, &mut retry_at, &mut backoff, &diag);
                     }

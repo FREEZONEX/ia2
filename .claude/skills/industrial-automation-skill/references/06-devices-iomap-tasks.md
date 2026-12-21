@@ -158,6 +158,15 @@ A poll only publishes a complete image. Failed reads retain the previous image, 
 
 The mailbox keeps the latest encoded command per channel. Contiguous outputs can share FC15 (coils) or FC16 (holding registers). Devices explicitly rejecting a batch use per-channel writes, with FC16 still required for a two-word value. A timeout or mismatched acknowledgement drops the link. The failed frame is unconfirmed. The next scan may resubmit its command. Unsent commands stay queued until superseded, cleared by stop or sent after reconnection. Check `device_health[].modbus` on `/api/runtime/status` for poll RTT, overruns, confirmed ordinary write frames, coalesced commands and errors. A write acknowledgement does not establish physical feedback.
 
+Stop and Trip keep declaration order. Group adjacent outputs of the same
+kind in the project when practical. The adapter combines them only up
+to a multi-channel FC15 or FC16 size already acknowledged on this
+connection. Reconnection clears both limits. Exceptions 01, 02 and 03
+on a group switch that function to per-channel writes. A 32-bit channel
+still needs FC16. A missing reply aborts the sweep. Test the full
+request spacing, including fallback, on a private station. Even a
+responsive peer can run out of time before all stop values are sent.
+
 Within one PROGRAM invocation each Modbus device supplies one input
 image and accepts output changes as a group. Several wire requests can
 still be required. A non-finite reading leaves the prior complete image

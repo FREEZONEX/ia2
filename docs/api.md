@@ -1914,6 +1914,15 @@ for a later cyclic exchange; OPC UA and CANopen attempt only explicitly
 configured safe values, which need not be zero. Background reconnection and
 initialization commands are outside the normal output-phase inhibit.
 
+On Modbus Stop or Trip the adapter skips read-only channels and `hold`
+outputs. It visits the remaining channels in declaration order. Consecutive
+coils or registers can share a request up to the largest successful
+multi-channel write of that kind on this connection. A reconnect clears
+that history. Each 32-bit value still uses a single FC16 request. A
+failed write can leave some outputs at their running values, even with
+a responsive peer. Inspect the final receipt and independent feedback.
+See [Modbus shutdown behavior](edge-deploy.md#shutdown-and-failsafe-evidence).
+
 The engine's `latch_outputs_off` returns an error for unconfirmed devices while
 keeping the normal-output inhibit set. A subsequent explicit call retries only
 unconfirmed devices; it does not clear the latch or replace its first reason.

@@ -302,7 +302,9 @@ inspect `teardown.watchdog_tripped`, `teardown.latch_reason`,
 to the last stopped run until its project closes or a new run starts.
 The error includes failed or unconfirmed final RETAIN attempts. Check
 `persistence.final_save` for skipped writes and check device feedback
-separately after shutdown.
+separately after shutdown. For Modbus, check the reported starting
+channel and offset on a failed stop write. Long frame gaps or per-channel
+fallback can leave a stop incomplete even when normal polling works.
 
 ```
 cs run [--program NAME [--file path.st]]  # tasks.toml schedule, or one PROGRAM

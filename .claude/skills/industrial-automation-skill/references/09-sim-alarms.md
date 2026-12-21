@@ -286,7 +286,10 @@ while input samples are current. The built-in device alarm keeps the
 cause seen at raise time through return and acknowledgement. A successful poll alone cannot resolve
 a failed write. The private `examples/modbus_loopback` scenarios check
 normal tracking and both ends of the accepted range using actual
-readbacks. They need the real-time simulation clock and the demo slave.
+readbacks. At the end of `limits.toml`, five delayed scans trip the
+watchdog with both registers nonzero. The scenario checks that C0 turns
+off and HR0 and HR1 both read back zero while the watchdog stays latched.
+Use the real-time simulation clock and a fresh private demo slave.
 Process alarms neither raise nor clear on stale inputs; debounce restarts on
 valid input. History buckets containing stale samples carry `stale: true`,
 including persisted edge history: graph them as gaps, not healthy flat lines.

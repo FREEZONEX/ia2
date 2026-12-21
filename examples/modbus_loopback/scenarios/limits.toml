@@ -1,4 +1,4 @@
-description = "Reject both out-of-range setpoints, track the exact upper limit and restart at zero"
+description = "Reject both out-of-range setpoints, track the exact upper limit and check both stop registers after a watchdog trip"
 
 [[steps]]
 expect = { var = "fresh", op = "is_true", within_ms = 3000 }
@@ -56,3 +56,38 @@ expect = { var = "enable_fb", op = "is_false", within_ms = 1500 }
 
 [[steps]]
 expect_watchdog = { tripped = false, during_ms = 500 }
+
+# Loopback only. Deliberately miss five task deadlines while both HR0
+# and HR1 are nonzero. The same Modbus sweep serves Trip and Stop.
+[[steps]]
+set = { var = "flow_sp", value = 60.0 }
+
+[[steps]]
+set = { var = "run_request", value = true }
+
+[[steps]]
+expect = { var = "tracking", op = "is_true", within_ms = 4000 }
+
+[[steps]]
+expect = { var = "valve_fb", op = "ge", value = 55.0, within_ms = 1500 }
+
+[[steps]]
+inject = { scan_stall_ms = 50, scans = 5 }
+
+[[steps]]
+expect_watchdog = { tripped = true, within_ms = 3000 }
+
+[[steps]]
+expect = { var = "enable_fb", op = "is_false", within_ms = 1500 }
+
+[[steps]]
+expect = { var = "valve_fb", op = "eq", value = 0.0, within_ms = 1500 }
+
+[[steps]]
+expect = { var = "flow_fb", op = "eq", value = 0.0, within_ms = 1500 }
+
+[[steps]]
+expect_never = { var = "fresh", op = "is_false", during_ms = 500 }
+
+[[steps]]
+expect_watchdog = { tripped = true, during_ms = 300 }
