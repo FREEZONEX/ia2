@@ -19,12 +19,27 @@ try {
   page.setDefaultTimeout(10_000)
   page.on('pageerror', error => errors.push(error.message))
   let offline = false
+  const status = r => r.url() === origin + '/status?view=panel'
+  let releasedAt
+  let recheckedAt
   const runs = new Set()
   const posts = []
   await page.route('**/*', async route => {
     const url = new URL(route.request().url())
     if (url.origin !== origin) return route.abort()
     if (url.pathname === '/events') await stream.promise
+    if (status(route.request())) {
+      if (releasedAt === undefined) {
+        // Hold a real fault reply longer than the coalescing window.
+        // The next successful FC03 and its diagnostics need time to arrive.
+        const response = await route.fetch()
+        await new Promise(resolve => setTimeout(resolve, 250))
+        await unlink(join(home, 'pause-reads'))
+        releasedAt = performance.now()
+        return route.fulfill({ response })
+      }
+      recheckedAt ??= performance.now()
+    }
     if (url.pathname.startsWith('/alarms')) runs.add(route.request().headers()['x-ia2-run-id'])
     if (url.pathname.endsWith('/ack') && route.request().method() === 'POST') {
       posts.push(url.pathname)
@@ -67,7 +82,6 @@ try {
 
   // Hold the live stream so this fault is visible only to status. A
   // second read must confirm recovery before the normal two-second poll.
-  const status = r => r.url() === origin + '/status?view=panel'
   const fault = page.getByTitle('Check I/O · loop (Inputs stale)', { exact: true })
   const [first] = await Promise.all([
     page.waitForResponse(status),
@@ -75,13 +89,15 @@ try {
   ])
   const [recovered] = await Promise.all([
     page.waitForResponse(status, { timeout: 1500 }),
-    unlink(join(home, 'pause-reads')),
     fault.waitFor(),
   ])
   assert.ok((await first.json()).device_health[0].modbus.consecutive_failures)
-  assert.equal((await recovered.json()).device_health[0].modbus.consecutive_failures, 0)
+  const failures = (await recovered.json()).device_health[0].modbus.consecutive_failures
+  const gap = Math.round(recheckedAt - releasedAt)
+  assert.ok(gap >= 150, `Recheck came only ${gap} ms after releasing the first response`)
+  assert.equal(failures, 0, `Recheck after ${gap} ms still had ${failures} FC03 failures`)
   await fault.waitFor({ state: 'hidden' })
-  console.log('Modbus HMI recovered after FC03 exception without a snapshot')
+  console.log(`Modbus HMI recovered after FC03 exception without a snapshot (recheck after ${gap} ms)`)
   await pane.getByText('Loading alarms…', { exact: true }).waitFor()
   firstPoll.resolve()
   await rows.first().waitFor()

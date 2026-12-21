@@ -6,6 +6,7 @@ import { derivePanelHealth } from "./panel-health"
 
 type Reading = { state: HmiRuntimeState | null; failedPolls: number; lastRunId?: string }
 const waiting: Reading = { state: null, failedPolls: 0 }
+const recheckMs = 200
 
 // The header and all alarm bars on one host share a single read. Only
 // display data is shared. A confirmed action still requests fresh status.
@@ -26,9 +27,9 @@ function watch(host: HmiHost) {
     listeners.forEach(notify => notify())
   }
 
-  function schedule() {
+  function schedule(idleMs = interval) {
     clearTimeout(timer)
-    const delay = changed ? Math.max(0, earliest - performance.now()) : interval
+    const delay = changed ? Math.max(0, earliest - performance.now()) : idleMs
     timer = setTimeout(read, delay)
   }
 
@@ -36,7 +37,8 @@ function watch(host: HmiHost) {
     busy = true
     changed = false
     // Coalesce flapping links, even when several devices change together.
-    earliest = performance.now() + 200
+    earliest = performance.now() + recheckMs
+    let nextPollMs = interval
     const generation = liveFeedStore.getGeneration()
     try {
       const state = await host.runtimeState()
@@ -49,12 +51,15 @@ function watch(host: HmiHost) {
       }
       liveFeedStore.setScanPeriodMs(state.scanPeriodMs, generation)
       // A brief fault can appear only in status, between two healthy
-      // snapshots. Recheck a new disagreement once, even if the next
-      // snapshot is unchanged. A persistent mismatch keeps the idle rate.
+      // snapshots. Give the runtime time after the reply to update
+      // its diagnostics. A slow response must not consume that wait.
+      // A new live event still takes precedence in schedule().
       if (!host.alarmSummaryOnly) {
         const reported = JSON.stringify(state.unhealthyDevices ?? [])
-        changed = reported !== snapshotProblems
-          && reported !== JSON.stringify(reading.state?.unhealthyDevices ?? [])
+        if (reported !== snapshotProblems
+          && reported !== JSON.stringify(reading.state?.unhealthyDevices ?? [])) {
+          nextPollMs = recheckMs
+        }
       }
       publish({ state, failedPolls: 0 })
     } catch {
@@ -63,7 +68,7 @@ function watch(host: HmiHost) {
       publish({ state: reading.state, failedPolls: reading.failedPolls + 1 })
     } finally {
       busy = false
-      if (!disposed) schedule()
+      if (!disposed) schedule(nextPollMs)
     }
   }
 

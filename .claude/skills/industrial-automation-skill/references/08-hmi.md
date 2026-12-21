@@ -169,9 +169,10 @@ On local screens, a change in device health triggers a status refresh.
 Alarm bars share the read with the standalone header. The normal interval
 is two seconds, with closely spaced changes coalesced. A new status
 that disagrees with the latest snapshot about device problems triggers
-one early recheck. This catches recovery from short faults that occurred
-between snapshots. Attached edge summaries retain their ten-second interval. Read actual write receipts
-and feedback when checking an output. A refreshed alarm bar cannot
+one recheck 200 ms after the reply arrives. This gives the runtime time
+to report recovery from a brief fault even when the first reply was slow.
+Attached edge summaries retain their ten-second interval. Read actual
+write receipts and feedback when checking an output. A refreshed alarm bar cannot
 confirm delivery.
 
 The canvas requires a connected feed with an advancing snapshot inside a

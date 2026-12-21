@@ -534,8 +534,10 @@ or clearing in a snapshot triggers an earlier read. The panel coalesces
 changes within 200 ms of the previous read starting. A short fault can
 appear in status between two healthy snapshots. If the device problems
 reported by status change and disagree with the latest snapshot, the
-panel requests one early recheck under the same 200 ms limit. A persistent
-disagreement alone does not increase the polling rate. The panel discards
+panel schedules one recheck 200 ms after receiving the reply. Even a slow
+response leaves time for the next poll and the runtime's diagnostic update.
+A new live change can still trigger a read under the normal coalescing rule.
+A persistent disagreement alone does not increase the polling rate. The panel discards
 a reply superseded by a new condition or a connection change. A snapshot cannot
 confirm delivery of a write. Each operator action still checks fresh status.
 After a failed read the panel waits two seconds to retry. Two consecutive
