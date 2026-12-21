@@ -14,7 +14,8 @@ or read the [English, Chinese and Japanese release notes](docs/releases/v0.4.0.m
 The binary packages include the Web IDE, CLI, runtime, language server,
 library, offline examples and a local launcher.
 
-**Windows x64** · [Download the ZIP](https://github.com/FREEZONEX/ia2/releases/download/v0.4.0/ia2-v0.4.0-windows-x86_64-web.zip),
+**Windows x64** · [Download the r2 ZIP](https://github.com/FREEZONEX/ia2/releases/download/v0.4.0/ia2-v0.4.0-windows-x86_64-web-r2.zip),
+[check its SHA-256](https://github.com/FREEZONEX/ia2/releases/download/v0.4.0/SHA256SUMS.windows-r2),
 choose **Extract All** into a writable folder and double-click **IA2.exe**.
 No installer or development tools are required. The console prints the local
 URL. Keep it open, select **native_writes → Tasks → Run project**, then
@@ -22,7 +23,27 @@ search for **Tick** in Monitor. Choose **Stop project** and press Ctrl+C
 in the console to exit. A second launch from the same folder uses the
 existing server. Quit before copying the `state` folder into a fresh extraction.
 Internal projects move with it. Back up external projects separately.
-The unsigned Windows package has its own source revision in `BUILD.json`.
+
+The Windows ZIP is unsigned. All four r2 packages use
+[1a04822a](https://github.com/FREEZONEX/ia2/tree/1a04822a0c4d67ab75c274eeac01ce1606617d80).
+The v0.4.0 tag and earlier downloads remain available.
+
+**Before running an existing Modbus project**, compare a copy with your
+backup. If a writable channel was switched to read-only and back or its
+register type changed, check **Tune** for **Stop / Trip failsafe**, write deadband,
+scaling and bit number. Earlier editors could lose these settings on save.
+Updating cannot recover lost values.
+
+Check the stop receipt and independent feedback. On a slow link, the old
+builds could time out before writing every output. The r2 client groups
+adjacent outputs within limits confirmed on the current connection.
+Sparse addresses, a new connection and single-write devices can still
+exhaust the deadline. Verify every unconfirmed output.
+
+If you reuse the same URL, save your drafts and force a reload of the IDE
+and HMI (Ctrl+Shift+R on Windows), or use a new private window. An earlier
+version of the editor may still be in the browser cache.
+
 See the [Windows results](docs/releases/v0.4.0-windows.md) and
 [verification steps](docs/local-regression.md#windows-x64).
 

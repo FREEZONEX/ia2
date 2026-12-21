@@ -249,10 +249,23 @@ missing, repeated or unrecognized write invalidates the sample.
 
 ## Binary archives
 
-Use a clean checkout of the release commit. Build the Web IDE once after
-generating its bindings. Set `IA2_BUILD_COMMIT` to the full commit ID when
-building the four Rust executables on each target. On macOS, build with
-the release linker config.
+Use a clean Git checkout of the release commit. The packager reads the
+tracked file list, commit and timestamp from Git. A source ZIP is enough to
+run the download checks but does not contain this metadata.
+
+For the v0.4.0 r2 packages, use commit
+[`1a04822a`](https://github.com/FREEZONEX/ia2/tree/1a04822a0c4d67ab75c274eeac01ce1606617d80).
+The macOS build includes the release linker configuration from that revision.
+
+The CLI integration tests at this revision start lease renewal when they
+receive a complete grant. They then check every child process exit code.
+Nested simulations use the same CLI as the parent. The server still
+rejects expired leases. To reproduce the Windows tests, run them with
+the source and binaries from the same commit.
+
+Generate the bindings and build the Web IDE once. Set `IA2_BUILD_COMMIT`
+to the full commit ID for all four Rust executables. On macOS, use the
+release linker config.
 
 ```sh
 cargo build --release --locked --config .cargo/macos-release.toml \
@@ -279,6 +292,32 @@ check all four `--version` results and repeat acceptance on the extracted binari
 Run `./start-local.sh` in a fresh writable copy and check that the two example
 projects open, the demo listener stays off and edits survive a restart.
 
+### Standalone HMI startup
+
+The status request and the live event stream can finish opening in either
+order. When the stream opens, the panel discards readings from the previous
+connection and checks status again. A fresh panel can briefly show
+`Running — no active faults`, switch to `Waiting for runtime status` and
+return to Running. A status badge alone cannot confirm a field output.
+
+We saw this during the macOS Firefox retest of the downloaded r2 edge
+runtime. One check found Running, then read Waiting before it injected a
+fault. We kept the failure separate from the 24 fault and recovery cycles
+completed on the unchanged rerun. In all, the downloaded macOS IDE and edge
+packages completed 144 cycles across Chrome, Firefox and WebKit. The longest
+measured recovery in those cycles was 222.2 ms.
+
+For the startup check, open a new browser context for each trial and record
+the alarm bar text, the EventSource open event, the first frame and both
+status replies. Use a loopback peer that keeps acknowledging writes. An
+initial transition from Running back to Waiting occurred on 32 of 48 fresh
+loads with no added delay (Chrome 2, Firefox 15, WebKit 15) and on 18 of 18
+with the event request delayed by 80–350 ms. On each transition the panel
+cleared the old reading within 2 ms of opening the stream. Both replies
+reported a healthy device with no unconfirmed outputs. The second wait
+lasted up to 186 ms. All 66 trials ended in Running without a reload.
+Timing on other machines and networks can vary.
+
 ### Windows x64
 
 To rebuild, use a clean checkout of the Windows commit recorded in `BUILD.json`.
@@ -288,27 +327,69 @@ The original Unix downloads and checksums are unchanged. Revision 2
 uses a distinct folder and filename ending in `-r2`. The `archive_revision`
 in `BUILD.json` identifies the revised package.
 
-Use a native x64 MSVC Rust toolchain, Visual Studio C++ Build Tools, Python
-3.11 or newer and the locked Web dependencies. The following PowerShell
-example stages a Windows-only build. Use fresh output directories and
-stop on a failed external command. The Web assets may also come from a
-separate build of the same frontend.
+The published r2 ZIP targets `x86_64-pc-windows-gnullvm` and was
+cross-compiled on macOS. To test that download, follow the
+[Windows verification steps](releases/v0.4.0-windows.md).
+The commands below build and test a separate ZIP on Windows. Binary
+hashes can differ across toolchains.
+
+Use a fresh PowerShell session and checkout, Rust 1.95 with the selected
+target, a standard Python 3.11+ installation, Node 24, the pnpm version
+from `package.json`, Edge and Chrome. For embedded Python, verify that
+the `._pth` file points to the `scripts` folder of this checkout. The child
+processes also need to import modules from that folder. Choose one
+toolchain before running the block.
+
+Use `git clone -c core.autocrlf=false` to preserve the source bytes and
+check out the commit recorded in `BUILD.json`. Windows keeps a small lock
+file when opening an example. The block adds only the pattern
+`/examples/*/.ia2-library-lock` to this clone's `.git/info/exclude` so
+the packager can still check for unrelated changes after the tests.
+Leave lock files in place while any process has the project open.
+
+- **MSVC** uses Visual Studio C++ Build Tools and the default `$triple` below.
+- **GNU LLVM** uses LLVM-MinGW. Put its `bin` directory on `PATH` and set
+  `$triple` in the block to `"x86_64-pc-windows-gnullvm"`.
 
 ```powershell
+$env:CARGO_TARGET_DIR = Join-Path (Get-Location) "target"
 $env:IA2_BUILD_COMMIT = (git rev-parse HEAD)
-$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = "-C target-feature=+crt-static"
+if ($LASTEXITCODE) { throw "Run this from a Git checkout" }
+$exclude = git rev-parse --git-path info/exclude
+if ($LASTEXITCODE) { throw "Cannot locate the Git exclude file" }
+$pattern = '/examples/*/.ia2-library-lock'
+if (!(Test-Path -LiteralPath $exclude) -or (Get-Content -LiteralPath $exclude) -notcontains $pattern) {
+    Add-Content -LiteralPath $exclude -Value ([Environment]::NewLine + $pattern) -Encoding ascii -ErrorAction Stop
+}
+pnpm install --frozen-lockfile
+if ($LASTEXITCODE) { throw "Dependency install failed" }
+$triple = "x86_64-pc-windows-msvc"
+if ($triple -eq "x86_64-pc-windows-gnullvm") {
+    $env:CC_x86_64_pc_windows_gnullvm = "x86_64-w64-mingw32-clang"
+    $env:AR_x86_64_pc_windows_gnullvm = "llvm-ar"
+    $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER = "x86_64-w64-mingw32-clang"
+    $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static"
+} else {
+    $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = "-C target-feature=+crt-static"
+}
 $env:CARGO_PROFILE_RELEASE_STRIP = "symbols"
-cargo build --locked --target x86_64-pc-windows-msvc -p server
+cargo build --locked --target $triple -p server
 if ($LASTEXITCODE) { throw "Test server build failed" }
-cargo test --locked --workspace --lib --bins --tests --target x86_64-pc-windows-msvc
+cargo test --locked --workspace --lib --bins --tests --target $triple
 if ($LASTEXITCODE) { throw "Rust tests failed" }
-pnpm --filter @cs/web build
+cargo test --locked -p ia2-engine --features scan-trace --target $triple
+if ($LASTEXITCODE) { throw "Scan trace failed" }
+pnpm --filter '@cs/web' exec tsc --noEmit
+if ($LASTEXITCODE) { throw "Web type check failed" }
+pnpm --filter '@cs/web' test
+if ($LASTEXITCODE) { throw "Web tests failed" }
+pnpm --filter '@cs/web' build
 if ($LASTEXITCODE) { throw "Web build failed" }
-cargo build --release --locked --target x86_64-pc-windows-msvc -p server -p ia2-runtime -p ia2-cli -p lsp-launcher
+cargo build --release --locked --target $triple -p server -p ia2-runtime -p ia2-cli -p lsp-launcher
 if ($LASTEXITCODE) { throw "Rust build failed" }
 $bin = New-Item -ItemType Directory -Force target\bundles\windows-x86_64\bin
 "server", "cs", "ia2-runtime", "lsp-launcher" | ForEach-Object {
-    Copy-Item "target\x86_64-pc-windows-msvc\release\$_.exe" $bin -ErrorAction Stop
+    Copy-Item "target\$triple\release\$_.exe" $bin -ErrorAction Stop
 }
 python -X utf8 scripts/release/package.py target/bundles target/windows-assets --target windows-x86_64 --revision 2
 if ($LASTEXITCODE) { throw "Packaging failed" }
@@ -487,6 +568,14 @@ finishes. `launch.txt` records exit information and any cleanup issues,
 including streams that stayed open past the cleanup deadline. Failed
 starts identify an unavailable binary, an early exit, or a readiness
 deadline and include log tails.
+
+Under full-system x86-64 emulation, a cold Python interpreter and its
+child may exceed the 1 s or 2 s limits of the two inherited-pipe tests.
+Those tests launch Python without starting IA2. Preserve the first result
+and inspect the binary and exit status in the logs. For comparison, run
+the suite without other CPU-intensive work, then compare a fresh guest
+with one that has already loaded the Python modules. Keep the timeouts
+unchanged and record both runs.
 
 Set `IA2_TEST_SERVER_LOG_DIR` to keep the startup fault fixtures' original
 `launch.txt`, `stdout.log`, and `stderr.log` alongside the outer test output.
