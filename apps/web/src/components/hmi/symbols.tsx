@@ -659,20 +659,28 @@ function Gauge({ w, h, live, props }: SymProps) {
   )
 }
 
+/** Preserve the authored instrument's limits when projecting it into a row.
+ * Only the original vertical gauge has a default range. */
+export function analogScale(props: Record<string, unknown> | undefined, value: number | null | undefined) {
+  const vertical = props !== undefined && props.orientation !== "h"
+  const min = num(props ?? {}, "min", vertical ? 0 : NaN)
+  const max = num(props ?? {}, "max", vertical ? 100 : NaN)
+  const lo = num(props ?? {}, "lo", NaN)
+  const hi = num(props ?? {}, "hi", NaN)
+  const scaled = Number.isFinite(max - min) && max > min
+  const banded = vertical ? Number.isFinite(lo) && Number.isFinite(hi) : scaled && lo < hi
+  const alarm = banded && value != null && (value < lo || value > hi)
+  const position = (v: number) => `${Math.max(0, Math.min(100, 100 * ((v - min) / (max - min))))}%`
+  return { min, max, lo, hi, scaled, banded, alarm, position }
+}
+
 /** A compact PV/SP readout. Without a declared scale the values stand
  * alone, so a missing engineering range cannot look like a 0–100 sensor. */
 function HorizontalAnalog({ live, props }: SymProps) {
   const value = live.value
   const sp = live.sp
   const unit = str(props, "unit")
-  const min = num(props, "min", NaN)
-  const max = num(props, "max", NaN)
-  const scaled = Number.isFinite(max - min) && max > min
-  const position = (v: number) => `${Math.max(0, Math.min(100, 100 * ((v - min) / (max - min))))}%`
-  const lo = num(props, "lo", NaN)
-  const hi = num(props, "hi", NaN)
-  const banded = scaled && lo < hi
-  const alarm = banded && value != null && (value < lo || value > hi)
+  const { min, max, lo, hi, scaled, banded, alarm, position } = analogScale(props, value)
   return (
     <div className="flex h-full min-w-0 flex-col justify-center gap-1 overflow-hidden">
       <div className="flex items-baseline justify-between gap-2">
@@ -710,11 +718,8 @@ function HorizontalAnalog({ live, props }: SymProps) {
  *  pointer and reading to the alarm colour and adds the alarm badge —
  *  nothing flashes. */
 function Analog({ w, h, live, props }: SymProps) {
-  const min = num(props, "min", 0)
-  const max = num(props, "max", 100)
+  const { min, max, lo, hi, banded, alarm } = analogScale(props, live.value)
   const span = max - min || 1
-  const lo = num(props, "lo", NaN)
-  const hi = num(props, "hi", NaN)
   const unit = str(props, "unit") ?? ""
   const lbl = label(props)
   const svgH = Math.max(40, h - (lbl ? TAG_H : 0))
@@ -725,8 +730,7 @@ function Analog({ w, h, live, props }: SymProps) {
   const yFor = (v: number) => bottom - ((Math.max(min, Math.min(max, v)) - min) / span) * (bottom - top)
   const v = live["value"]
   const sp = live["sp"]
-  const banded = Number.isFinite(lo) && Number.isFinite(hi)
-  const inBand = v == null || !banded ? true : v >= lo && v <= hi
+  const inBand = !alarm
   return (
     <div className="flex h-full w-full flex-col items-center">
       <svg width={w} height={svgH} viewBox={`0 0 ${w} ${svgH}`} className="overflow-visible">

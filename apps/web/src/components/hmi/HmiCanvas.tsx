@@ -47,12 +47,12 @@ export function HmiCanvas({
         doc={doc} path={path} mode={mode} selected={selected} onSelect={onSelect}
         beginMove={beginMove} beginResize={beginResize} snapshot={snapshot} snapshotFresh={snapshotFresh}
         connected={connected} spawn={spawn} history={history}
-        requestAction={requestAction} fallback={fallback}
+        requestAction={requestAction} fallback={fallback} actionError={actionError}
       />
       {!fallback && pending && <HmiConfirmDialog pending={pending} onCancel={cancel} onConfirm={confirm} />}
       {!fallback && actionError && (
         <div role="alert" className="shrink-0 border-t border-destructive/30 bg-background px-4 py-2 text-xs text-destructive">
-          {actionError}
+          {actionError.message}
         </div>
       )}
     </div>

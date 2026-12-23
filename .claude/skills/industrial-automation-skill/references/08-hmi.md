@@ -120,8 +120,8 @@ After a missing ACK reply, it rechecks the list without repeating the command),
 `line`/`polyline` also support `radius` for rounded orthogonal pipe corners,
 `casing: true` for double-wall process pipes, `arrow: true` for flow direction
 heads, and `bind.flow` for animated directional flow streaks).
-Coordinates live on a fixed grid (default 1280×800, snap 8) that every
-client letterboxes identically. `bind` maps a prop to a variable — a bare
+Arrange and Fit use the fixed document grid (default 1280×800, snap 8).
+Order the nodes for reading in Controls as well as placing them on the grid. `bind` maps a prop to a variable — a bare
 name in the common case, or `{"variable":"x_raw","expr":"x / 100",
 "format":"%.1f"}` for scaling; names resolve exactly like the Monitor's,
 including `instance.variable` on multi-PROGRAM runs. When the same bare
@@ -304,12 +304,25 @@ ops); to change a screen, edit it in the project and redeploy.
 
 ## Visual validation in the IDE
 
-Use **Fit** to inspect the entire authored screen, then **100%** to check text and
-controls at their authored size. Both axes must fit without a stray scrollbar;
-100% may scroll. In a narrow operator pane choose **Controls** for touch-sized
-actions, inputs and a vertically scrolling layout. Switch back to **Fit** for
-equipment and pipe geometry. A draft input or trend scale survives a resize or
-view switch. Set `"shared_scale":true` on a trend to start its pens on a
+Ordinary forms open in **Controls**. Mixed screens with framed equipment
+open in **Overview**. Check that the control sections reflow when the pane
+narrows. Supported frames become vertical process diagrams. Tap a device
+to inspect its sheet and verify command and feedback separately. The sheet
+reuses declared controls. When tanks share a reading, including case variants
+or bare and qualified names, verify that the meter keeps its setpoint
+controls. After closing and reopening a sheet, check
+the canvas for delayed errors from the previous action.
+Check the original drawing with Fit and verify
+that unsupported mixed diagrams can pan independently. For a verified linear
+model, the rectangle's optional `props.processPath` lists symbol IDs and
+`props.processFlows` lists existing arrow IDs, one per segment. Do not infer
+material flow from a command or placement. See docs/hmi-design.md.
+To keep a diagram together, put its static rectangle first and follow it with its contents,
+including the labels. Keep all extents inside the frame. Unframed or
+ambiguous drawings open in **Fit**. Choose **Controls** for touch-sized
+actions and readings without passive geometry. Choose **Fit** to inspect
+the authored screen, then **100%** to check actual sizes. Draft inputs and
+trend scale survive resizing and view changes. Set `"shared_scale":true` on a trend to start its pens on a
 common Y axis, for example a setpoint and feedback in the same units.
 Omit it for independent per-series scales. On a trend, tap a point or focus the plot and use the arrow keys.
 **Operate** permits configured writes, while **Arrange** only

@@ -550,43 +550,111 @@ input, textarea { font: inherit; }
 
 }
 
-/* The same mounted widgets serve the spatial canvas and the operator's
- * controls view. Switching views must preserve draft inputs and trend state. */
-.hmi-controls-view {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
-  align-items: start;
-  gap: 12px;
-  max-width: 72rem;
-  margin-inline: auto;
+/* Shared IDE / standalone operator surface. Only the original drawing and
+ * individual process diagrams use grid pixels. Size forms by pane width. */
+.hmi-view-bar {
+  display: flex;
+  flex-wrap: wrap;
+  flex: none;
+  align-items: center;
+  gap: 4px 12px;
+  padding-inline: 16px;
+  background: var(--background);
+  border-bottom: 1px solid var(--border);
 }
+.hmi-view-bar button {
+  min-width: 44px;
+  min-height: 44px;
+  padding-inline: 6px;
+  color: var(--muted-foreground);
+  border-radius: 0;
+  border-bottom: 2px solid transparent;
+}
+.hmi-view-bar button[aria-pressed="true"] { color: var(--foreground); border-color: var(--agent); }
+.hmi-operator { container: operator / size; background: var(--background); padding: 16px 16px max(16px, env(safe-area-inset-bottom)); }
+.hmi-sections {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
+  gap: 16px;
+  max-width: 78rem;
+  margin-inline: auto;
+  overflow-wrap: anywhere;
+}
+.hmi-block { min-width: 0; }
+.hmi-block:not([data-block="panel"]), .hmi-controls-empty { grid-column: 1 / -1; }
+.hmi-block[data-block="heading"] .hmi-controls-view { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; }
+.hmi-block[data-block="heading"] [data-hmi-style="section"] > div { font-size: 12px; font-weight: 400; color: var(--muted-foreground); }
+/* A lone panel expands into the available row. */
+.hmi-block[data-block="panel"]:where(:not(:has(+ [data-block="panel"])):not([data-block="panel"] + *)) {
+  grid-column: 1 / -1;
+}
+@container operator (min-width: 68rem) {
+  /* Pair a setpoint panel with the following process diagram and plot. */
+  .hmi-sections .hmi-block[data-block="panel"]:has(+ [data-block="diagram"]) { grid-column: span 1; }
+  .hmi-block[data-block="panel"]:has(+ [data-block="diagram"] + [data-content="trend"]) { grid-row: span 2; }
+  .hmi-block[data-block="panel"] + [data-block="diagram"],
+  .hmi-block[data-block="panel"] + [data-block="diagram"] + [data-content="trend"] { grid-column: span 2; }
+  .hmi-block[data-content="trend"]:has(+ [data-content="alarmlist"]) { grid-column: span 2; }
+  .hmi-block[data-content="trend"] + [data-content="alarmlist"] { grid-column: span 1; }
+}
+.hmi-block[data-block="diagram"] > div > button { min-width: 44px; min-height: 44px; }
+.hmi-block[data-block="diagram"] > .overflow-auto { overscroll-behavior-x: contain; }
+.hmi-drawing { position: relative; margin-inline: auto; overflow: clip; }
+.hmi-sections:has(.pd, .hmi-drawing, [data-hmi-type]:not([data-hmi-type="group"], [data-hmi-geometry])) .hmi-controls-empty,
+.hmi-block:not([data-block="diagram"]):not(:has([data-hmi-type]:not([data-hmi-type="group"], [data-hmi-geometry]))) { display: none; }
+
+.hmi-controls-view { display: grid; align-content: start; grid-template-columns: minmax(0, 1fr); gap: 8px 12px; }
+.hmi-block:is([data-block="rows"], [data-block="panel"]) {
+  padding: 12px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--card);
+}
+.hmi-block[data-block="rows"] .hmi-controls-view {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+}
+.hmi-block[data-block="panel"] .hmi-controls-view { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.hmi-block[data-block="panel"] [data-hmi-type]:not([data-hmi-type="button"], [data-hmi-type="nav"]),
+.hmi-controls-view [data-hmi-type="text"] { grid-column: 1 / -1; }
 .hmi-controls-view [data-hmi-type] { position: relative; min-width: 0; }
 .hmi-controls-view [data-hmi-type="group"] { display: contents; }
 .hmi-controls-view [data-hmi-geometry] { display: none; }
-.hmi-controls-view :is([data-hmi-type="text"], [data-hmi-type="trend"], [data-hmi-type="alarmbar"], [data-hmi-type="alarmlist"], [data-hmi-type="operation"]) { grid-column: 1 / -1; }
-.hmi-controls-view [data-hmi-type="trend"] { height: 200px; }
-.hmi-controls-view [data-hmi-type="alarmlist"] { max-height: 20rem; overflow: auto; }
-.hmi-controls-view [data-hmi-type="operation"] > section { max-height: max(280px, calc(100dvh - 8.5rem)); }
-.hmi-controls-view :is([data-hmi-type="value"], [data-hmi-type="input"], [data-hmi-type="symbol"][role="button"]) {
-  padding: 8px 12px;
-  background: var(--hmi-surface);
-  border: 1px solid var(--hmi-faint);
-  border-radius: 10px;
+.hmi-controls-view [data-hmi-style="section"] > div {
+  font: 600 14px/20px var(--font-heading);
+  text-transform: none;
+  letter-spacing: normal;
+  color: var(--foreground);
 }
-.hmi-controls-view [data-hmi-type="value"] > div { border-bottom: 0; }
-.hmi-controls-view [data-hmi-row]:not([data-hmi-geometry]) { display: flex; align-items: center; gap: 8px; min-height: 44px; }
-.hmi-controls-view [data-hmi-row] > :first-child { min-width: 0; flex: 1; height: auto; }
+.hmi-controls-view [data-hmi-type="trend"] { min-height: 236px; display: flex; flex-direction: column; }
+.hmi-controls-view [data-hmi-type="trend"] > div { height: 236px; }
+.hmi-controls-view [data-hmi-type="alarmlist"] { max-height: 20rem; overflow: auto; }
+.hmi-controls-view [data-hmi-type="operation"] > section { max-height: max(280px, 100cqh); }
+:is(.hmi-view-bar, .hmi-controls-view) :is(button, [role="button"]) { touch-action: manipulation; }
+.hmi-controls-view [data-hmi-type="value"] > div {
+  flex-wrap: wrap; height: auto; min-height: 40px; overflow: visible;
+  row-gap: 4px; border-color: var(--border);
+}
+.hmi-controls-view [data-hmi-type="value"] > div > span { white-space: normal; max-width: 100%; font-size: 14px; }
+.hmi-controls-view [data-hmi-row]:not([data-hmi-geometry]) { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-height: 44px; }
+.hmi-controls-view [data-hmi-row] > :first-child { min-width: 0; flex: 1 1 10rem; height: auto; flex-wrap: wrap; }
 .hmi-controls-view [data-hmi-type="symbol"][role="button"] {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  cursor: pointer;
+  display: flex; align-items: center; gap: 12px; padding: 8px 12px;
+  border: 1px solid var(--input); border-radius: var(--radius);
 }
 .hmi-controls-view [data-hmi-type="symbol"][role="button"]:not([data-hmi-row]) > :first-child { width: 52px; height: 52px; flex: none; }
 .hmi-controls-view :is(button, input, [role="button"], [data-hmi-type="alarmbar"] > div) { min-width: 44px; min-height: 44px; }
 .hmi-controls-view :is([data-hmi-type="button"] button, [data-hmi-type="nav"] > div, [data-hmi-type="input"] input) { font-size: 14px; }
-.hmi-controls-view [data-hmi-type="input"] > div { flex-wrap: wrap; overflow: visible; }
-.hmi-controls-view [data-hmi-type="input"] input { flex: 1 1 6rem; }
+.hmi-controls-view [data-hmi-type="input"] > div { flex-wrap: wrap; overflow: visible; height: auto; }
+.hmi-controls-view [data-hmi-type="input"] input { flex: 1 1 6rem; height: auto; }
+.hmi-controls-view [data-hmi-type="input"] .truncate { flex: 0 1 40%; font-size: 14px; }
+.hmi-controls-view [data-hmi-type="operation"] summary { min-height: 44px; padding-block: 12px; }
+.hmi-controls-view [data-hmi-type="operation"] details { border-top: 1px solid var(--border); }
+.hmi-controls-view [data-hmi-type="operation"] fieldset { min-inline-size: 0; }
 .hmi-controls-view [data-hmi-type="nav"] > div { min-height: 44px; }
 .hmi-controls-view .truncate, .hmi-controls-view button { overflow: visible; white-space: normal; overflow-wrap: anywhere; }
-.hmi-controls-view:has([data-hmi-type]:not([data-hmi-type="group"], [data-hmi-geometry])) .hmi-controls-empty { display: none; }
+.hmi-controls-view button { max-width: 100%; height: auto; }
+.hmi-controls-view [data-hmi-type="button"] { display: flex; flex-direction: column; gap: 4px; }
+.hmi-controls-view [data-hmi-type="button"] button { flex: 1; padding-block: 6px; }
+.hmi-controls-view [data-hmi-type="button"] [data-hmi-feedback-notice] { position: static; align-self: start; }
+.hmi-controls-view [data-hmi-type="alarmlist"] :is(li, div) { flex-wrap: wrap; }
+.hmi-controls-view [data-hmi-type="alarmlist"] li .truncate { flex-basis: 9rem; }

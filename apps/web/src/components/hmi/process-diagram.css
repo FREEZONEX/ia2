@@ -1,0 +1,80 @@
+.pd, .pd-sheet {
+  --pd-axis: clamp(92px, 26vw, 120px);
+  color: var(--foreground);
+  overflow-wrap: anywhere;
+}
+.pd { background:var(--hmi-surface); border:1px solid var(--hmi-faint); border-radius:10px; overflow:clip; }
+.pd > header,.pd-sheet > header {display:flex;align-items:center;justify-content:space-between;gap:8px}
+.pd > header {padding:12px 15px;border-bottom:1px solid var(--hmi-faint);font-size:15px}
+.pd > header strong,.pd-body strong,.pd-number {color:var(--foreground)}
+.pd > header span,.pd-body span {font-size:13px;color:var(--muted-foreground)}
+.pd-row {
+  display:grid; grid-template-columns:var(--pd-axis) minmax(0,1fr) 20px;
+  gap:10px; align-items:center; min-height:76px; width:100%;
+  padding:10px 12px 10px 0; text-align:start; touch-action:manipulation;
+}
+button.pd-row { cursor:pointer; }
+button.pd-row:focus-visible {outline:2px solid var(--ring);outline-offset:-3px}
+button.pd-row:active {background:var(--accent)}
+@media (hover:hover) {button.pd-row:hover {background:var(--accent)}}
+.pd-stage:not(:has(.pd-link)) + .pd-stage {border-top:1px solid var(--hmi-faint)}
+.pd-row > svg {color:var(--muted-foreground)}
+.pd-glyph {display:grid;place-items:center}
+.pd-glyph[data-symbol="tank"] svg > text {display:none}
+.pd-body {min-width:0;display:grid;gap:3px;line-height:1.4;font-variant-numeric:tabular-nums}
+.pd-body strong {font-size:16px;font-weight:550}
+.pd-body .pd-meta {display:inline-flex;align-items:center;gap:6px}
+.pd-body .pd-meta > span {color:inherit}
+.pd-body .pd-status {font-weight:500;color:var(--foreground)}
+.pd-status::before {content:"";flex:none;width:8px;height:8px;border-radius:100%;border:1px solid currentColor}
+.pd-status[data-state=on]::before {background:currentColor}
+.pd-body .pd-sp {color:var(--hmi-setpoint)}
+.pd-sp small {font-size:inherit;margin-left:3px}
+.pd-body .pd-alarm,.pd-alarm,.pd-number.pd-alarm {display:inline-flex;align-items:center;gap:5px;color:var(--hmi-alarm);font-weight:500}
+.pd-body .pd-stale,.pd-stale {color:var(--hmi-warn)}
+.pd-error {color:var(--destructive);font-size:13px}
+.pd-number {font:500 26px/1.18 "IBM Plex Mono",monospace;letter-spacing:-.04em}
+.pd-number small {font-size:14px;margin-left:4px;color:var(--muted-foreground)}
+.pd-scale {margin:4px 0 2px;max-width:16rem}
+.pd-track {position:relative;height:6px;border-radius:999px;background:var(--hmi-faint)}
+.pd-band {position:absolute;inset-block:0;background:var(--hmi-band)}
+.pd-fill {position:absolute;inset-block:0;left:0;border-radius:999px;background:var(--hmi-process-line)}
+.pd-fill-alarm {background:var(--hmi-alarm)}
+.pd-sp-tick {position:absolute;top:-4px;height:14px;width:2px;transform:translateX(-50%);background:var(--hmi-setpoint)}
+.pd-limits {display:flex;justify-content:space-between;margin-top:3px;font:10px/1.2 "IBM Plex Mono",monospace;color:var(--hmi-text-muted)}
+.pd-link {height:20px;position:relative}
+.pd-link i {position:absolute;left:calc(var(--pd-axis)/2 - 2px);top:-8px;bottom:-1px;width:4px;background:var(--hmi-line)}
+.pd-link i::after {content:"";position:absolute;bottom:-6px;left:-4px;border:6px solid transparent;border-bottom:0;border-top:7px solid var(--hmi-line-strong)}
+.pd-link[data-flow=on] i {background:repeating-linear-gradient(var(--hmi-process-line) 0 11px,var(--hmi-line) 11px 18px);background-size:100% 18px}
+.pd-link[data-flow=on] i::after {border-top-color:var(--hmi-process-line)}
+.pd-link span {padding-left:calc(var(--pd-axis) + 10px);color:var(--hmi-warn);font-size:12px}
+.pd-notes {padding:10px 16px}
+.pd-sheet[data-slot=dialog-content] {
+  top:auto; bottom:0; left:50%; translate:-50% 0; width:min(100%,32rem); max-width:100%; max-height:90dvh;
+  border-radius:10px 10px 0 0; padding:14px 18px max(20px,env(safe-area-inset-bottom));
+  gap:10px; overscroll-behavior:contain; background:var(--background);
+}
+.pd-sheet > header button {width:44px;height:44px;display:grid;place-items:center;border-radius:var(--radius);background:var(--muted);flex-shrink:0}
+.pd-sheet .pd-row {background:var(--hmi-surface);border-radius:var(--radius);grid-template-columns:var(--pd-axis) minmax(0,1fr)}
+.pd-sheet .hmi-controls-view [data-hmi-type=input] input {font-size:16px;min-height:48px}
+.pd-sheet .hmi-controls-view [role=button],.pd-sheet .hmi-controls-view button {min-height:48px}
+.pd-sheet .hmi-controls-view [role=button]:not([data-hmi-row]) {display:flex;align-items:center;gap:12px}
+.hmi-review {display:none}
+.pd-sheet .hmi-controls-view .hmi-review {display:block;min-width:54px;background:var(--foreground);color:var(--background);border-radius:var(--radius);padding:0 10px}
+@container operator (max-width:936px) {
+  .hmi-controls-view .hmi-review {display:block;min-width:54px;background:var(--foreground);color:var(--background);border-radius:var(--radius);padding:0 10px}
+  .hmi-controls-view [data-hmi-type=input] input {font-size:16px}
+}
+@media (pointer: coarse) {
+  .hmi-controls-view .hmi-review {display:block;min-width:54px;background:var(--foreground);color:var(--background);border-radius:var(--radius);padding:0 10px}
+  .hmi-controls-view [data-hmi-type=input] input {font-size:16px}
+}
+.hmi-controls-view .hmi-review:disabled,.pd-sheet .hmi-controls-view .hmi-review:disabled {background:var(--hmi-surface);color:var(--muted-foreground);border:1px solid var(--hmi-faint);opacity:.72}
+@media (max-height:500px) {
+  .pd-sheet[data-slot=dialog-content] {padding-top:10px;gap:8px}
+  .pd-sheet .pd-row {min-height:60px;padding-block:6px}
+}
+@media (prefers-reduced-motion:no-preference) {
+  .pd-sheet[data-state=open] {animation:pd-enter .2s ease-out}
+  @keyframes pd-enter {from {translate:-50% 100%}}
+}
