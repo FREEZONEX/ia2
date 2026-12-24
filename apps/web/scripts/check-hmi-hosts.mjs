@@ -79,13 +79,13 @@ async function readJson(url, init) {
   return response.json()
 }
 
-async function waitValue(origin, entry, expected) {
+async function waitValue(origin, entry, expected, name = 'level') {
   const path = entry === 'ide' ? '/api/runtime/snapshot' : '/status'
   let observed
   for (let attempt = 0; attempt < 50; attempt++) {
     const data = await readJson(origin + path)
     const snapshot = entry === 'ide' ? data : data.last_snapshot
-    observed = snapshot?.vars.find(variable => variable.name === 'level')
+    observed = snapshot?.vars.find(variable => variable.name === name)
     if (observed && Number(observed.value) === expected) return observed
     await delay(100)
   }
@@ -221,6 +221,9 @@ async function writeJourney(browser, entry, upstream, gateway) {
     await page.waitForFunction(() => document.documentElement.classList.contains('dark'))
     await visibleLevel('0')
     await waitFeedback(page, 'feedback', 'off')
+    await page.getByRole('button', { name: 'Controls', exact: true, pressed: true }).waitFor()
+    assert.equal(await page.getByTestId('hmi-screen').evaluate(el => el.style.transform), '')
+    if (evidence) await page.screenshot({ path: join(evidence, entry + '-controls.png') })
 
     gateway.setSnapshot(snapshot => updateFeedback(snapshot, { missing: true }))
     await waitFeedback(page, 'feedback', 'unknown')
@@ -434,6 +437,141 @@ async function writeJourney(browser, entry, upstream, gateway) {
   }
 }
 
+// Generate a real mixed drawing with the IDE, then open the exact file in
+// an isolated, device-free operator runtime. No fixture-specific screen IDs
+// are used by the layout planner.
+async function responsiveOverview(browser, ide) {
+  const project = join(profileDir, 'Documents/IA2/loop_overview')
+  await mkdir(join(project, 'pous'), { recursive: true })
+  for (const file of ['project.toml', 'tasks.toml', 'alarms.toml', 'pous/mixer.st']) {
+    await cp(join(root, 'examples/loop_overview', file), join(project, file))
+  }
+  const headers = { 'Content-Type': 'application/json' }
+  await readJson(ide + '/api/projects/open', { method: 'POST', headers, body: JSON.stringify({ path: project }) })
+  const doc = await readJson(ide + '/api/hmi/overview/generate', {
+    method: 'POST', headers: { ...headers, 'X-IA2-Project': 'loop_overview' }, body: JSON.stringify({ title: 'Blend vessel' }),
+  })
+  const origin = await startBackend(runtimeBinary, [
+    '--project-dir', project, '--state-dir', join(sandbox, 'overview-state'), '--static-dir', dist, '--bind', '127.0.0.1:0',
+  ], { cwd: profileDir }, resources)
+  const page = await browser.newPage({ reducedMotion: 'reduce', hasTouch: true })
+  page.setDefaultTimeout(8000)
+  const writes = []
+  page.on('request', request => { if (request.method() === 'POST') writes.push(request.url()) })
+  try {
+    await page.addInitScript(() => localStorage.setItem('ia2.theme', 'dark'))
+    await page.goto(origin + '/hmi/overview')
+    await page.getByRole('button', { name: 'Overview', pressed: true }).waitFor()
+    const field = page.getByRole('textbox', { name: 'tank_level_sp' })
+    const drawing = node(page, 'card_process_flow')
+    await drawing.waitFor()
+    await node(page, 'alarms').getByText('Running — no active faults').waitFor()
+    await page.waitForFunction(() => document.fonts.ready.then(() => true))
+    await node(page, 'trend_main').locator('polyline').first().waitFor({ state: 'attached' })
+    const sizes = []
+    const frame = doc.root.children.find(n => n.id === 'card_process_flow')
+    for (const [width, height, vertical] of [
+      [1440, 980, false], [1024, 768, false], [800, 480, false], [820, 1180, true],
+      [320, 640, true], [844, 390, false], [390, 844, true],
+    ]) {
+      await page.setViewportSize({ width, height })
+      await (vertical ? page.locator('.pd') : drawing).waitFor()
+      if (vertical) {
+        assert.equal(await button(page, 'Pan diagram right').count(), 0)
+        assert.equal(await page.locator('[data-device]').count(), 5)
+        assert.equal(await page.locator('.pd').evaluate(el => el.scrollWidth - el.clientWidth), 0)
+      }
+      if (width === 1024 || width === 800) {
+        await button(page, 'Pan diagram right').click()
+        await page.getByRole('button', { name: 'Pan diagram left', disabled: false }).waitFor()
+        await button(page, 'Pan diagram left').click()
+      }
+      const bounds = await field.boundingBox()
+      const metrics = await page.getByTestId('hmi-viewport').evaluate(el => ({
+        overflow: el.scrollWidth - el.clientWidth,
+        visible: Array.from(el.querySelectorAll('[data-hmi-id]')).filter(item => item.getClientRects().length).length,
+      }))
+      for (const item of doc.root.children) {
+        if (vertical && item.y >= frame.y && item.y < frame.y + frame.h) continue
+        if (item.type !== 'shape' || item.bind.flow) assert.ok(await node(page, item.id).isVisible(), item.id)
+      }
+      assert.equal(metrics.overflow, 0)
+      assert.ok(bounds.height >= 44 && bounds.width >= 44)
+      sizes.push({ width, height, vertical, bounds, ...metrics })
+      if (evidence) await page.screenshot({ path: join(evidence, 'overview-' + width + '.png') })
+    }
+    const sheet = page.locator('.pd-sheet')
+    await page.locator('[data-device="flow_tank_tank_level_pct"]').tap()
+    await sheet.waitFor()
+    const sheetBox = await sheet.boundingBox()
+    assert.ok(Math.abs(sheetBox.y + sheetBox.height - 844) < 2)
+    if (evidence) await page.screenshot({ path: join(evidence, 'equipment-sheet.png') })
+    const sheetInput = sheet.getByRole('textbox', { name: 'tank_level_sp' })
+    const sheetApply = sheet.getByRole('button', { name: 'Apply' })
+    assert.equal(await sheetApply.isDisabled(), true)
+    await sheetInput.fill('53.25')
+    assert.equal(await sheetApply.isDisabled(), false)
+    await sheetApply.tap()
+    await button(page, 'Cancel').tap()
+    // Cancelling confirmation preserves the typed draft until cleared or sheet closes.
+    assert.equal(await sheetInput.inputValue(), '53.25')
+    await sheetInput.press('Escape')
+    assert.equal(await sheetInput.inputValue(), '')
+    await sheet.getByRole('button', { name: 'Close' }).tap()
+    // Verify Light theme on narrow vertical overview (including WebKit inherited foreground contrast).
+    await setPanelTheme(page, 'panel', 'light')
+    await page.waitForFunction(() => {
+      const header = document.querySelector('header span.font-medium')
+      const title = document.querySelector('.pd-body strong')
+      return header && title &&
+        getComputedStyle(header).color === 'rgb(5, 11, 20)' &&
+        getComputedStyle(title).color === 'rgb(5, 11, 20)'
+    })
+    assert.equal(await page.getByTestId('hmi-viewport').evaluate(el => el.scrollWidth - el.clientWidth), 0)
+    if (evidence) await page.screenshot({ path: join(evidence, 'overview-390-light.png') })
+    await setPanelTheme(page, 'panel', 'dark')
+    await page.locator('[data-device="flow_valve_outlet_valve_open"]').tap()
+    await sheet.getByText(/Read only/).waitFor()
+    await sheet.getByRole('button', { name: 'Close' }).tap()
+    await page.locator('[data-device="flow_pump_inlet_pump_fb"]').tap()
+    await sheet.getByRole('button', { name: 'inlet_pump_cmd' }).tap()
+    await button(page, 'Cancel').tap()
+    await sheet.getByRole('button', { name: 'Close' }).tap()
+    await button(page, 'Controls').click()
+    await page.getByRole('button', { name: 'Controls', exact: true, pressed: true }).waitFor()
+    await page.waitForFunction(() => {
+      const btn = Array.from(document.querySelectorAll('.hmi-view-bar button')).find(b => b.textContent?.trim() === 'Controls')
+      return btn && getComputedStyle(btn).borderBottomColor !== 'rgba(0, 0, 0, 0)'
+    })
+    if (evidence) await page.screenshot({ path: join(evidence, 'controls-390.png') })
+    await button(page, 'Overview').click()
+    await field.fill('53.25')
+    for (const view of ['Controls', 'Fit', 'Overview']) {
+      await button(page, view).click()
+      assert.equal(await field.inputValue(), '53.25')
+      assert.equal(await drawing.isVisible(), view === 'Fit')
+      assert.equal(await page.locator('.pd').isVisible(), view === 'Overview')
+    }
+    assert.deepEqual(writes, [])
+    const navigationWrites = writes.length
+    // The sheet uses the same write contract as the full control. Exercise
+    // it on the isolated tank and verify the runtime, not just the draft.
+    await page.locator('[data-device="flow_tank_tank_level_pct"]').tap()
+    assert.equal(await sheetInput.inputValue(), '')
+    await sheetInput.fill('53.25')
+    await sheetApply.tap()
+    assert.deepEqual(writes, [])
+    await button(page.getByRole('dialog', { name: 'Confirm action' }), 'Confirm').tap()
+    const confirmed = await waitValue(origin, 'panel', 53.25, 'tank_level_sp')
+    await page.waitForFunction(() => document.querySelector('.pd-sheet input')?.value === '')
+    assert.deepEqual(writes, [origin + '/write'])
+    results.overview = { sizes, navigationWrites, writes, confirmed }
+    log('responsiveOverview', results.overview)
+  } finally {
+    await page.close()
+  }
+}
+
 async function editJourney(browser, origin, project) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' })
   page.setDefaultTimeout(8000)
@@ -629,6 +767,7 @@ try {
   await writeJourney(browser, 'ide', ide, ideGateway)
   await editJourney(browser, ideGateway.origin, project)
   await readJson(ide + '/api/stop', { method: 'POST', headers: { 'X-IA2-Project': 'hmi_browser' } })
+  await responsiveOverview(browser, ide)
   results.status = 'PASS'
 } catch (error) {
   results.status = 'FAIL'

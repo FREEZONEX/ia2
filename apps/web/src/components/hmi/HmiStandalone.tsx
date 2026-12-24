@@ -216,8 +216,8 @@ export function HmiStandalone() {
 
   return (
     <div className="flex h-dvh flex-col bg-background text-foreground">
-      <header className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-3 border-b border-border bg-background px-4 py-2">
-        <div className="flex min-w-0 items-baseline gap-2">
+      <header className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-border bg-background px-3 py-1.5">
+        <div className="flex min-w-0 flex-1 items-baseline gap-2">
           {slug ? (
             <button
               type="button"

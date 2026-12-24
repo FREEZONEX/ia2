@@ -1,4 +1,4 @@
-import { memo, useId, useState, type ReactNode } from "react"
+import { memo, useId, useRef, useState, type ReactNode } from "react"
 import { ChevronRight } from "lucide-react"
 import { roundedOrthoPath } from "@/components/editor/sfc/layout"
 import { parseCommitText } from "@/lib/hmi-action"
@@ -18,6 +18,7 @@ import { nodeWrites, type RequestHmiAction } from "./HmiCanvasActions"
 import type { CanvasMode } from "./canvas-viewport"
 import { HmiFeedbackNotice, HmiStaleSources, resolveNodeFeedback } from "./hmi-node-feedback"
 import { useHmiHost, type HmiHost } from "./host"
+import { diagramOnly } from "./operator-layout"
 import { OperationPanel } from "./OperationPanel"
 import { HmiSymbol, type SymbolLive } from "./symbols"
 import type { SpawnAnimations } from "./use-hmi-document"
@@ -92,6 +93,7 @@ export const HmiCanvasNode = memo(function HmiCanvasNode({
   // stalled stream, but never keep travelling streaks alive from an old bit.
   const body = renderKind(node, snapshot, history, onAction, host, mode, {
     fresh: snapshotFresh,
+    compactSymbol: controlsView && !rowSymbol,
     state: feedback,
     description: feedbackDescription,
     notice: inlineFeedback ? feedbackBadge : undefined,
@@ -116,8 +118,8 @@ export const HmiCanvasNode = memo(function HmiCanvasNode({
       data-hmi-id={node.id}
       data-hmi-type={node.type}
       data-hmi-row={rowSymbol || undefined}
-      data-hmi-geometry={node.type === "shape" || (node.type === "text" && node.props.geometry === true)
-        || (node.type === "symbol" && !tapAction && (!rowSymbol || node.props.geometry === true)) || undefined}
+      data-hmi-geometry={diagramOnly(node) || undefined}
+      data-hmi-style={node.type === "text" ? node.style : undefined}
       data-hmi-feedback={feedback}
       aria-label={keyboardActionable && node.type === "symbol" ? String(node.props.label ?? node.id) : undefined}
       aria-describedby={keyboardActionable ? feedbackDescription : undefined}
@@ -195,6 +197,7 @@ function renderKind(
   mode: CanvasMode,
   feedback: {
     fresh: boolean
+    compactSymbol: boolean
     state: StateFeedback | undefined
     description: string | undefined
     notice: ReactNode
@@ -284,13 +287,14 @@ function renderKind(
               SPARKLINE_WINDOW_S,
             ).map((p) => p.v)
           : undefined
+      const compact = feedback.compactSymbol
       return (
         <HmiSymbol
           symbol={node.symbol}
-          w={node.w || 48}
-          h={node.h || 48}
+          w={compact ? 52 : (node.w || 48)}
+          h={compact ? 52 : (node.h || 48)}
           live={live}
-          props={node.props}
+          props={compact ? { ...node.props, label: null } : node.props}
           feedback={feedback.state}
           feedbackBadge={feedback.notice}
           sourceBadge={feedback.sources}
@@ -361,7 +365,7 @@ function renderKind(
       )
     }
     case "input":
-      return <InputNode node={node} snapshot={snapshot} onAction={onAction}
+      return <InputNode key={JSON.stringify(node.action.commit)} node={node} snapshot={snapshot} onAction={onAction}
         sourceBadge={feedback.sources} feedbackDescription={feedback.description} />
     case "nav":
       return (
@@ -512,11 +516,21 @@ function InputNode({
 }) {
   const host = useHmiHost()
   const [text, setText] = useState("")
+  const edit = useRef(0)
   const commit = node.action["commit"]
   const b = node.bind["value"]
   // Display resolution (not resolveBinding): the placeholder echoes the
   // current value, which may legitimately be text (STRING var).
   const current = b !== undefined ? displayBinding(snapshot, b) : null
+  const draft = parseCommitText(text)
+  function review() {
+    if (!commit || disabled || draft === null) return
+    // A previous write can finish after another edit, even to the same value.
+    const revision = edit.current
+    onAction(node.id, commit, draft, () => {
+      if (revision === edit.current) setText("")
+    })
+  }
   const enBind = node.bind["enable"]
   const disabled =
     (enBind !== undefined && !resolveOn(snapshot, enBind)) ||
@@ -530,19 +544,25 @@ function InputNode({
       )}
       <input
         value={text}
+        inputMode={commit?.kind === "set_value" && commit.min != null && commit.min >= 0 ? "decimal" : undefined}
+        enterKeyHint="done"
         aria-label={node.label || (b === undefined ? node.id : bindingVariable(b))}
         aria-describedby={feedbackDescription}
         disabled={disabled}
-        onChange={(e) => setText(e.target.value)}
+        onChange={(e) => { edit.current++; setText(e.target.value) }}
         onClick={(e) => e.stopPropagation()}
         onPointerDown={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
-          if (e.key === "Enter" && commit && !disabled) {
+          if (e.key === "Escape" && text) {
+            e.preventDefault()
+            e.stopPropagation()
+            setText("")
+            return
+          }
+          if (e.key === "Enter" && !e.nativeEvent.isComposing && commit && !disabled) {
             // Number("") is 0, not NaN — an empty field must not commit.
             e.preventDefault()
-            const v = parseCommitText(text)
-            if (v !== null) onAction(node.id, commit, v)
-            setText("")
+            review()
           }
         }}
         placeholder={current == null ? "—" : String(current)}
@@ -551,6 +571,10 @@ function InputNode({
           disabled && "cursor-not-allowed opacity-40",
         )}
       />
+      {commit && <button type="button" className="hmi-review" disabled={disabled || draft === null}
+        onClick={e => { e.stopPropagation(); review() }}>
+        Apply
+      </button>}
       {node.unit && (
         <span className="font-mono text-[10px] text-hmi-text-muted">
           {node.unit}

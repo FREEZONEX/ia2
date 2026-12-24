@@ -78,7 +78,12 @@ both available dimensions so the entire authored screen is visible. At 100%,
 the document retains its authored size and the viewport scrolls. Trends,
 legends and axes stay inside their assigned node.
 
-In Operate, **Controls** places the same inputs, actions, readouts, trends and
+In Operate, **Overview** keeps framed drawings alongside responsive controls.
+On narrow panes it can arrange equipment vertically and open a device sheet
+with existing controls. Preserve the authored drawing when the connections
+are ambiguous. Opening a sheet never issues a command.
+
+**Controls** places the same inputs, actions, readouts, trends and
 alarms in a wrapping grid. Touch targets are at least 44 CSS px. Fit returns to
 the process drawing. Switching views or resizing preserves drafts and trend
 scale. Tap a trend to inspect a point or focus it and use the arrow keys.

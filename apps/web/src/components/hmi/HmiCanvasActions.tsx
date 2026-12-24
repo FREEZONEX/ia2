@@ -45,9 +45,14 @@ type PendingConfirm = {
   runId?: string
   feedGeneration: number
   freshnessGeneration: number
+  onDispatched?: () => void
+  reportError: (message: string) => void
 }
 
-export type RequestHmiAction = (nodeId: string, action: HmiAction, value?: number) => void
+export type RequestHmiAction = (
+  nodeId: string, action: HmiAction, value?: number, onDispatched?: () => void, sheet?: symbol,
+) => void
+export type HmiActionError = { nodeId: string; message: string; sheet?: symbol }
 
 type ActionContext = {
   host: HmiHost
@@ -61,7 +66,7 @@ type ActionContext = {
 export function useHmiActions(context: ActionContext) {
   const { host, path, mode, loaded } = context
   const [pending, setPending] = useState<PendingConfirm | null>(null)
-  const [actionError, setActionError] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<HmiActionError | null>(null)
   useEffect(() => { setPending(null) }, [mode, path])
 
   // A status request can outlive the screen that started it. Recheck the
@@ -123,7 +128,7 @@ export function useHmiActions(context: ActionContext) {
   // Pulse reset remains one runtime-side request, never a browser timer.
   const performWrite = useCallback(async (request: PendingConfirm) => {
     if (writing.current) {
-      setActionError("Another action is awaiting a response — action not sent")
+      request.reportError("Another action is awaiting a response — action not sent")
       return
     }
     writing.current = true
@@ -162,11 +167,12 @@ export function useHmiActions(context: ActionContext) {
         request.action.kind === "pulse" ? request.action.ms : undefined,
         request.runId,
       )
+      if (mounted.current) request.onDispatched?.()
       // A write that landed in the program but not on the bus is not a
       // failure and not a success — say exactly that, and never retry.
-      if (undelivered && mounted.current) setActionError(undelivered)
+      if (undelivered && mounted.current) request.reportError(undelivered)
     } catch (e) {
-      if (mounted.current) setActionError(String(e))
+      if (mounted.current) request.reportError(String(e))
     } finally {
       clearTimeout(timer)
       writing.current = false
@@ -180,30 +186,32 @@ export function useHmiActions(context: ActionContext) {
     }
   }, [checkWrite])
 
-  const requestAction = useCallback(
-    (nodeId: string, action: HmiAction, value?: number) => {
+  const requestAction = useCallback<RequestHmiAction>(
+    (nodeId, action, value, onDispatched, sheet) => {
       if (mode !== "operate") return
       setActionError(null)
+      // Retain the originating sheet through confirmation and asynchronous replies.
+      const reportError = (message: string) => setActionError({ nodeId, message, sheet })
       if (action.kind === "nav") {
         try {
           host.nav(action.target)
         } catch (e) {
-          setActionError(String(e))
+          reportError(String(e))
         }
         return
       }
       if (host.writesBlocked) {
-        setActionError(host.writesBlocked)
+        reportError(host.writesBlocked)
         return
       }
       const fresh = liveFeedStore.getFreshSnapshot()
       if (!fresh) {
-        setActionError(staleFeedReason())
+        reportError(staleFeedReason())
         return
       }
       const res = resolveActionWrite(fresh, action, value)
       if (!res.ok) {
-        setActionError(res.reason)
+        reportError(res.reason)
         return
       }
       if (!loaded) return
@@ -213,11 +221,12 @@ export function useHmiActions(context: ActionContext) {
         runId: fresh.run_id,
         feedGeneration: liveFeedStore.getGeneration(),
         freshnessGeneration: liveFeedStore.getFreshnessGeneration(),
+        onDispatched, reportError,
       }
       try {
         checkWrite(request)
       } catch (e) {
-        setActionError(String(e))
+        reportError(String(e))
         return
       }
       const needsConfirm =
@@ -226,7 +235,8 @@ export function useHmiActions(context: ActionContext) {
         setPending(request)
       } else {
         // A clamped no-confirm entry still writes — but never silently.
-        setActionError(clampNotice(res.write))
+        const notice = clampNotice(res.write)
+        if (notice) reportError(notice)
         void performWrite(request)
       }
     },

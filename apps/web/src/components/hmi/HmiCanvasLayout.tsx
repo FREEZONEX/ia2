@@ -1,12 +1,16 @@
-import { useCallback, useEffect, useRef, useState, type PointerEvent, type ReactNode } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from "react"
 import { Button } from "@/components/ui/button"
 import type { TimedSample } from "@/lib/var-history"
 import { cn } from "@/lib/utils"
 import type { HmiDoc } from "@/types/generated/HmiDoc"
 import type { HmiNode } from "@/types/generated/HmiNode"
 import type { VarSnapshot } from "@/types/generated/VarSnapshot"
+import { ProcessDiagram } from "./ProcessDiagram"
+import { processPlan } from "./process-layout"
+import { OperatorBlock } from "./OperatorBlock"
+import { operatorLayout, type OperatorView } from "./operator-layout"
 import { HmiCanvasNode } from "./HmiCanvasNode"
-import type { RequestHmiAction } from "./HmiCanvasActions"
+import type { HmiActionError, RequestHmiAction } from "./HmiCanvasActions"
 import { fitCanvasScale, type CanvasMode } from "./canvas-viewport"
 import type { SpawnAnimations } from "./use-hmi-document"
 
@@ -15,7 +19,7 @@ export type BeginHmiResize = (doc: HmiDoc, node: HmiNode) => (w: number, h: numb
 
 export function HmiCanvasLayout({
   doc, path, mode, selected, onSelect, beginMove, beginResize, snapshot, snapshotFresh,
-  connected, spawn, history, requestAction, fallback,
+  connected, spawn, history, requestAction, fallback, actionError,
 }: {
   doc: HmiDoc | null
   path: string
@@ -30,13 +34,24 @@ export function HmiCanvasLayout({
   spawn: SpawnAnimations
   history: Map<string, TimedSample[]>
   requestAction: RequestHmiAction
+  actionError?: HmiActionError | null
   fallback: ReactNode
 }) {
   // The scaled footprint owns scrolling; the transformed document is
   // positioned inside it so its unscaled box cannot create phantom overflow.
   const wrapRef = useRef<HTMLDivElement | null>(null)
-  const [zoom, setZoom] = useState<"fit" | "fit-width" | "controls" | number>("fit")
+  const layout = useMemo(() => operatorLayout(doc?.root.type === "group" ? doc.root.children : []), [doc])
   const [viewport, setViewport] = useState({ width: 0, height: 0 })
+  const compact = mode === "operate" && viewport.width > 0 &&
+    (viewport.width <= 720 || (viewport.width <= 936 && viewport.height >= viewport.width))
+  const plans = useMemo(() => compact ? layout.blocks.map(block => processPlan(block, layout.blocks)) : [], [compact, layout])
+  const initial = layout.framedOnly && compact && plans.every(Boolean) ? "overview" : layout.initial
+  type Zoom = OperatorView | "fit-width" | number
+  const [operatorZoom, setOperatorZoom] = useState<Zoom | null>(null)
+  const [editorZoom, setEditorZoom] = useState<Zoom>("fit")
+  const zoom = mode === "arrange" ? editorZoom
+    : operatorZoom === "overview" || operatorZoom === null ? initial : operatorZoom
+  const setZoom = mode === "arrange" ? setEditorZoom : setOperatorZoom
   const hasScreen = doc !== null && fallback === null
   useEffect(() => {
     const element = wrapRef.current
@@ -50,10 +65,11 @@ export function HmiCanvasLayout({
     observer?.observe(element)
     return () => observer?.disconnect()
   }, [hasScreen])
-  useEffect(() => { setZoom("fit") }, [path])
-  const controlsView = mode === "operate" && zoom === "controls"
-  const fitSelected = !controlsView && zoom === "fit"
-  const fitWidthSelected = !controlsView && zoom === "fit-width"
+  useEffect(() => {
+    setOperatorZoom(null)
+    setEditorZoom("fit")
+  }, [path])
+  const flow = zoom === "controls" || zoom === "overview"
   const gridW = doc && Number.isFinite(doc.grid.w) && doc.grid.w > 0 ? doc.grid.w : 1280
   const gridH = doc && Number.isFinite(doc.grid.h) && doc.grid.h > 0 ? doc.grid.h : 720
   const fit = doc ? fitCanvasScale(viewport.width, viewport.height, gridW, gridH) : 1
@@ -194,70 +210,85 @@ export function HmiCanvasLayout({
   // Readings may retain their last frame while the scan expires.
   const stale = snapshot != null && !snapshotFresh
 
-  const rootChildren =
-    doc.root.type === "group" ? doc.root.children : []
-
   return (
     <>
-      <div className="flex min-h-10 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-background px-3 py-1" role="group" aria-label="Canvas view controls">
-        <span className="text-xs text-warn">
-          {stale && (connected ? "Live feedback stale · waiting for a fresh scan" : "Live connection lost · values frozen")}
-        </span>
-        <div className="flex flex-wrap items-center gap-1 [&_button]:min-h-11 [&_button]:min-w-11 [&_button[aria-pressed=true]]:bg-accent [&_button[aria-pressed=true]]:ring-1 [&_button[aria-pressed=true]]:ring-inset [&_button[aria-pressed=true]]:ring-input">
-          {mode === "operate" && (
-            <Button size="sm" variant="ghost" aria-pressed={controlsView} onClick={() => setZoom("controls")}
-              title="Show controls and readings at touch size">Controls</Button>
-          )}
-          <Button size="sm" variant="ghost" aria-pressed={fitSelected} onClick={() => setZoom("fit")}
-            title="Fit the whole screen">Fit</Button>
-          <Button size="sm" variant="ghost" aria-pressed={fitWidthSelected} onClick={() => setZoom("fit-width")}
-            title="Fit screen width · scroll vertically">Width</Button>
-          <Button size="sm" variant="ghost" aria-pressed={zoom === 1} onClick={() => setZoom(1)}
-            title="Actual size · scroll to pan">100%</Button>
-          {!controlsView && (
-            <>
+      <div className="hmi-view-bar" role="group" aria-label="Screen view">
+        {mode === "operate" && initial === "overview" && (
+          <Button variant="ghost" aria-pressed={zoom === "overview"} onClick={() => setZoom("overview")}
+            title="Show the process diagram alongside controls and readings">Overview</Button>
+        )}
+        {mode === "operate" && (
+          <Button variant="ghost" aria-pressed={zoom === "controls"} onClick={() => setZoom("controls")}
+            title="Show controls and readings at touch size">Controls</Button>
+        )}
+        <Button variant="ghost" aria-pressed={zoom === "fit"} onClick={() => setZoom("fit")}
+          title="Fit the whole authored screen">Fit</Button>
+        {!flow && (
+          <>
+            <Button variant="ghost" aria-pressed={zoom === "fit-width"} onClick={() => setZoom("fit-width")}
+              title="Fit screen width · scroll vertically">Width</Button>
+            <Button variant="ghost" aria-pressed={zoom === 1} onClick={() => setZoom(1)}
+              title="Actual size · scroll to pan">100%</Button>
+            <div className="flex items-center">
               <Button size="icon-sm" variant="ghost" aria-label="Zoom out" disabled={scale <= 0.1}
                 onClick={() => setZoom(Math.max(0.1, Math.round((scale - 0.1) * 10) / 10))}>−</Button>
               <span className="min-w-10 text-center font-mono text-xs" aria-label="Canvas zoom">{Math.round(scale * 100)}%</span>
               <Button size="icon-sm" variant="ghost" aria-label="Zoom in" disabled={scale >= 2}
                 onClick={() => setZoom(Math.min(2, Math.round((scale + 0.1) * 10) / 10))}>+</Button>
-            </>
-          )}
-        </div>
+            </div>
+          </>
+        )}
+        {stale && <span role="status" className="ml-auto text-xs text-warn">
+          {connected ? "Live feedback stale · waiting for a fresh scan" : "Live connection lost · values frozen"}
+        </span>}
       </div>
-      <div ref={wrapRef} data-testid="hmi-viewport" className="relative min-h-0 min-w-0 flex-1 overflow-auto p-3" onPointerMove={onPointerMove} onPointerUp={onPointerUp}
+      <div ref={wrapRef} data-testid="hmi-viewport" className={cn("relative min-h-0 min-w-0 flex-1 overflow-auto p-3", flow && "hmi-operator")} onPointerMove={onPointerMove} onPointerUp={onPointerUp}
         onPointerCancel={cancelDrag}
         onLostPointerCapture={cancelDrag}
         onClick={event => { if (event.target === event.currentTarget) onSelect(null) }}>
-        <div data-testid="hmi-footprint" className="relative mx-auto" style={controlsView ? undefined : { width: gridW * scale, height: gridH * scale, overflow: "hidden" }}>
-          <div data-testid="hmi-screen" className={cn(controlsView ? "hmi-controls-view" : "absolute left-0 top-0 origin-top-left bg-hmi-canvas", !controlsView && mode === "arrange" && "ia2-diagram-grid", stale && "opacity-60")}
-            style={controlsView ? undefined : { width: gridW, height: gridH, transform: `scale(${scale})` }}
+        <div data-testid="hmi-footprint" className="relative mx-auto" style={flow ? undefined : { width: gridW * scale, height: gridH * scale, overflow: "hidden" }}>
+          <div data-testid="hmi-screen" className={cn(flow ? "hmi-sections" : "absolute left-0 top-0 origin-top-left bg-hmi-canvas", mode === "arrange" && "ia2-diagram-grid", stale && "opacity-60")}
+            style={flow ? undefined : { width: gridW, height: gridH, transform: `scale(${scale})` }}
             onClick={event => { if (event.target === event.currentTarget) onSelect(null) }}>
-            {controlsView && <p className="hmi-controls-empty text-sm text-muted-foreground">This screen has no controls or readings. Choose Fit to see the diagram.</p>}
-            {rootChildren.map((n) => {
-              const effNode = resizeSize ? applyResizeOverride(n, resizeSize) : n
-              // Static decoration needs no live bindings or history. Keep
-              // these memoized while data-bearing nodes follow the scan.
-              const staticArt = (n.type === "shape" || n.type === "text") && Object.keys(n.bind).length === 0
-              return (
-                <HmiCanvasNode
-                  key={n.id}
-                  node={effNode}
-                  snapshot={staticArt ? null : snapshot}
-                  snapshotFresh={staticArt || snapshotFresh}
-                  spawn={spawn}
-                  selected={selected}
-                  mode={mode}
-                  controlsView={controlsView}
-                  dragPos={dragPos}
-                  history={history}
-                  onPointerDown={onNodePointerDown}
-                  onAction={requestAction}
-                />
-              )
+            {flow && <p className="hmi-controls-empty text-sm text-muted-foreground">This screen has no controls or readings. Choose Fit to see the diagram.</p>}
+            {layout.blocks.map((block, index) => {
+              const diagram = zoom === "overview" && block.kind === "diagram"
+              const frame = block.nodes[0]
+              const plan = diagram ? plans[index] : null
+              if (plan) return <div key={frame.id} className="hmi-block" data-block="diagram">
+                <ProcessDiagram plan={plan} snapshot={snapshot} fresh={snapshotFresh} actionError={actionError}
+                  renderNode={(node, sheet) => <HmiCanvasNode key={node.id} node={node} snapshot={snapshot}
+                    snapshotFresh={snapshotFresh} spawn={spawn} selected={null} mode={mode}
+                    controlsView dragPos={null} history={history} onPointerDown={onNodePointerDown}
+                    onAction={sheet ? (id, action, value, done) => requestAction(id, action, value, done, sheet) : requestAction} />} />
+              </div>
+              return <OperatorBlock key={block.nodes[0].id} block={block} flow={flow} diagram={diagram}>
+                {block.nodes.map((n) => {
+                  const effNode = resizeSize ? applyResizeOverride(n, resizeSize) : n
+                  // Static decoration needs no live bindings or history. Keep
+                  // these memoized while data-bearing nodes follow the scan.
+                  const staticArt = (n.type === "shape" || n.type === "text") && Object.keys(n.bind).length === 0
+                  return (
+                    <HmiCanvasNode
+                      key={n.id}
+                      node={effNode}
+                      snapshot={staticArt ? null : snapshot}
+                      snapshotFresh={staticArt || snapshotFresh}
+                      spawn={spawn}
+                      selected={selected}
+                      mode={mode}
+                      controlsView={flow && !diagram}
+                      dragPos={dragPos}
+                      history={history}
+                      onPointerDown={onNodePointerDown}
+                      onAction={requestAction}
+                    />
+                  )
+                })}
+              </OperatorBlock>
             })}
             {/* Direct resize grips on the selected node in Arrange mode */}
-            {!controlsView && mode === "arrange" && selected && beginResize && (() => {
+            {mode === "arrange" && selected && beginResize && (() => {
               const hit = findNodeAbs(doc.root, selected, 0, 0)
               if (!hit) return null
               const { node: selNode, x: ax, y: ay } = hit

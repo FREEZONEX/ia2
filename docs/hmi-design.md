@@ -663,15 +663,69 @@ deployments rather than speculation now.
 
 ## Operator workspace controls
 
-The IDE and standalone HMI expose **Fit**, **100%**, and zoom controls above
-the scrollable canvas. Fit considers both width and height; 100% preserves the
-authored size with scrolling. **Controls** in Operate uses the panel's available
-width for actions, readings, text, trends and alarms. Passive process symbols
-and shapes belong to the spatial views. The same widgets keep their bindings,
-input drafts and trend scale when the view or window size changes. The screen
-file and authored coordinates remain the source for Arrange. Controls targets
-are at least 44 CSS px. Tap a plot to inspect a value or focus it and use the
-arrow keys. Trend plots stay within the bounds of their node.
+The IDE and standalone HMI choose an initial view from the document.
+**Controls** lays out forms, readings, trends and alarms in document order
+using the available pane width. Title and section labels start a panel.
+Control targets have a minimum size of 44 CSS px. Scroll operation receipts
+inside the form with its Stop header above the scrolling area.
+
+**Overview** combines responsive panels with embedded process drawings.
+The v1 renderer recognizes a static rectangle followed by consecutive nodes
+contained within it. The rectangle and ordinary divider lines on generated
+control cards become panel chrome. Wide panes keep the original equipment,
+signal paths and labels. Select **Controls** to omit passive geometry.
+Symbols with tap actions remain accessible there.
+
+The IDE and standalone panel share a vertical Overview for narrow or portrait
+operator panes (up to 720 CSS px after the viewport allowance, or up to 936 CSS
+px when portrait, keeping landscape industrial panels such as 800 × 480 in the
+locally pannable drawing). A framed drawing alone can open in Overview at these
+sizes if all frames can be projected. The renderer supports pumps, motors, fans,
+conveyors, valves, tanks and analog instruments. A tank without its own
+setpoint can share a touch target and scale with a meter when a direct value
+binding identifies one tank and one eligible meter in the frame. The binding
+names must match exactly. Another tank or eligible meter with a case variant
+or a possible bare/qualified alias makes the pairing ambiguous. In that case
+the meter retains its own setpoint controls. Distinct explicit instance
+prefixes keep readings separate.
+
+Tap a device to open its bottom sheet. Opening or closing the sheet sends
+no command. It uses the symbol's own tap action and existing controls whose
+exact write variable matches the incoming command signal or direct setpoint.
+A generated command arrow must join the indicator and device at unambiguous
+endpoints. Matching preserves instance prefixes. Missing controls give a
+read-only sheet. Inputs with a separate tap action remain on the main form.
+Existing enable checks, confirmation policy and run checks still apply.
+Cancelling a confirmation or refusing a write preserves the input draft.
+Escape clears it. A completed write clears only the submitted draft. Closing
+the sheet or reloading the document discards the sheet's local edits.
+A delayed failure remains visible on the canvas. Only the sheet that
+initiated the action can also display that failure.
+
+Generated command and feedback signals remain separate. Equipment without
+a material path follows drawing order (top to bottom, then left to right).
+Directed, axis-aligned, flow-bound lines through equipment can establish a
+single continuous path. For a signal-only frame with a known physical model,
+set two optional arrays on the rectangle's existing `props`. `processPath`
+lists distinct symbol IDs in flow order and `processFlows` lists one existing
+signal arrow ID per segment. Its `bind.flow` controls motion. Use only
+signals that represent flow in the model. See the
+[simulated tank](../examples/loop_overview/README.md). Stale or unresolved
+flow stops animation. Negative values reverse the animation as in the drawing.
+Static direction markers remain.
+
+Branches, cycles, ambiguous joins, visibility-bound equipment, invalid
+references and unsupported geometry keep the local drawing with pan controls
+in a mixed Overview. Standalone unsupported drawings, unframed geometry and
+uncertain bounds open in **Fit**.
+
+**Fit** shows the original layout in the available width and height.
+Select it to access **Width**, **100%** and zoom controls. Arrange has its
+own zoom and always uses authored coordinates. These views use the same
+mounted input and trend components so resizing and changing views preserve
+drafts and trend scale. Tap a plot to inspect a value or focus it and use
+the arrow keys. None of the responsive positions are saved to the document.
+The retired group layout values keep their existing validation semantics.
 
 **Operate** enables configured actions and locks the layout. **Arrange** enables
 layout editing and suppresses operator writes. Selecting an element opens its properties
